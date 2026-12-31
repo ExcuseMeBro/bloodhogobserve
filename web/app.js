@@ -1,10 +1,13 @@
 // The pages work without this. It adds tooltips to charts, live events, and shortcuts.
 const $ = (s, el = document) => el.querySelector(s), all = (s, el = document) => [...el.querySelectorAll(s)];
-const number = new Intl.NumberFormat('en');
+const number = new Intl.NumberFormat('en', { maximumSignificantDigits: 6 });
+
+// On a phone the menu is a strip. Show the part with this page.
+{ const here = $('nav [aria-current]'), nav = $('nav'); if (here && nav.scrollWidth > nav.clientWidth) nav.scrollLeft = here.offsetLeft - nav.clientWidth / 2 + here.offsetWidth / 2; }
 
 // A chart says in data-chart what it shows: labels, values, and the values of the period before.
 for (const el of all('[data-chart]')) {
-  const d = JSON.parse(el.dataset.chart), n = d.values.length;
+  const d = JSON.parse(el.dataset.chart), n = d.labels.length;
   if (!n) continue;
   const cross = document.createElement('div'), tip = document.createElement('div');
   cross.className = 'cross'; tip.className = 'tip';
@@ -12,9 +15,15 @@ for (const el of all('[data-chart]')) {
     const box = el.getBoundingClientRect(), x = n > 1 ? i / (n - 1) * box.width : box.width / 2;
     cross.style.left = x - 1 + 'px';
     tip.replaceChildren();
-    const value = document.createElement('b'), when = document.createElement('div');
-    value.textContent = number.format(d.values[i]) + (d.unit ? ' ' + d.unit : ''); when.textContent = d.labels[i];
-    tip.append(value, when);
+    const when = document.createElement('div'); when.textContent = d.labels[i];
+    if (d.lines) {
+      tip.append(when);
+      for (const [k, l] of d.lines.entries()) { const row = document.createElement('div'); row.className = 'c c' + k; row.append(document.createElement('i'), `${number.format(l.values[i])} ${l.name}`); tip.append(row, document.createElement('br')); }
+      tip.lastChild.remove();
+    } else {
+      const value = document.createElement('b'); value.textContent = (d.money ? '$' : '') + number.format(d.values[i]) + (d.unit ? ' ' + d.unit : '');
+      tip.append(value, when);
+    }
     if (d.before?.[i] != null) { const b = document.createElement('div'); b.textContent = number.format(d.before[i]) + ' in the period before'; tip.append(b); }
     el.append(cross, tip);
     tip.style.top = '14px';

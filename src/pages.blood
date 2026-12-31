@@ -3,12 +3,17 @@ namespace bloodstat
 
 priv fn wordmark() -> str { "<svg viewBox=\"3 -69 433 71\" role=\"img\" aria-label=\"Bloodstat\"><path d=\"$NAME_PATH\"/></svg>" }
 
+/// The pages in the menu, with a little room between groups: what happens, who does it, what you try out, and what breaks or costs money.
+const MENU: [(str, str); 18] = [
+    ("/", "Overview"), ("/events", "Events"), ("/funnels", "Funnels"), ("/retention", "Retention"), ("/heatmaps", "Heatmaps"), ("/replays", "Replays"), ("", ""),
+    ("/people", "People"), ("/cohorts", "Cohorts"), ("", ""), ("/flags", "Flags"), ("/experiments", "Experiments"), ("/surveys", "Surveys"), ("", ""),
+    ("/errors", "Errors"), ("/ai", "AI"), ("/sql", "SQL"), ("/setup", "Set up"),
+]
+
 priv fn page(title: str, here: str, body: str) -> http.Response needs { Store } {
     let t = Store.totals()
     let nav = ""
-    for (to, name) in [("/", "Overview"), ("/events", "Events"), ("/people", "People"), ("/replays", "Replays"), ("/heatmaps", "Heatmaps"), ("/errors", "Errors"), ("/sql", "SQL"), ("/setup", "Set up")] {
-        nav.push("<a class=\"to\" href=\"$to\"${if to == here { " aria-current=\"page\"" } else { "" }}>$name</a>")
-    }
+    for (to, name) in MENU { nav.push(if to.len() == 0 { "<hr>" } else { "<a class=\"to\" href=\"$to\"${if to == here { " aria-current=\"page\"" } else { "" }}>$name</a>" }) }
     let size = if t.bytes >= 1_000_000_000 { "${one_decimal(t.bytes.to_f64() / 1_000_000_000.0)} GB" } else { "${with_commas((t.bytes + 999_999) / 1_000_000)} MB" }
     let rest = if t.events == 0 { "Nothing counted yet" } else { "${with_commas(t.events)} events<br>$size on disk" }
     whole(title, "<nav><a class=\"mark\" href=\"/\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</a>$nav<p class=\"rest\">$rest</p></nav><main>$body</main>")
@@ -40,6 +45,8 @@ pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, 
         "/" => overview(ask)
         "/events" => events_page(ask)
         "/events/new" => http.Response.text(200, event_rows(ask)).with_content_type("text/html; charset=utf-8").with_added_header("Cache-Control", "no-store")
+        "/funnels" => funnels_page(ask)
+        "/retention" => retention_page(ask)
         "/people" => people_page(ask)
         "/person" => person_page(ask)
         "/replays" => replays_page(ask)
@@ -332,7 +339,13 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
     if desk.charts.len() > 0 {
         out.push("<div class=\"lists\" style=\"grid-template-columns:repeat(auto-fit,minmax(380px,1fr))\">")
         for c in desk.charts {
-            out.push("<section><header><h2>${esc(c.title)}</h2><form method=\"post\" action=\"/chart\"><input type=\"hidden\" name=\"remove\" value=\"${c.id}\"><a href=\"/sql?q=${encode(c.sql)}&as=${c.kind}\">SQL</a> <button class=\"quiet\" style=\"padding:2px 8px;font-size:13px\">Remove</button></form></header>")
+            out.push("<section><header><h2>${esc(c.title)}</h2><form method=\"post\" action=\"/chart\"><input type=\"hidden\" name=\"remove\" value=\"${c.id}\">${if c.is_insight() { insight_link(c) } else { "<a href=\"/sql?q=${encode(c.sql)}&as=${c.kind}\">SQL</a>" }} <button class=\"quiet\" style=\"padding:2px 8px;font-size:13px\">Remove</button></form></header>")
+            if c.is_insight() {
+                let q = source_of(c.sql)
+                out.push(match run_insight(q, ask.now) { .Ok(i) => draw_insight(i, q), .Err(why) => "<p class=\"wrong\">${esc(why)}</p>" })
+                out.push("</section>")
+                continue
+            }
             let r = try bloodstat.ask(c.sql, ask.now)
             match r {
                 .Ok(a) => out.push(draw(a, c.kind))
@@ -344,6 +357,12 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
         out.push("</div>")
     }
     page("Overview", "/", out)
+}
+
+/// Back to the page that made a chart, if one of ours did.
+priv fn insight_link(c: Chart) -> str {
+    let to = (Fields.read(c.sql) ?? Fields {}).text("bloodstat_page")
+    if to.starts_with("/funnels?") || to.starts_with("/retention?") { "<a href=\"${esc(to)}\">Open</a>" } else { "" }
 }
 
 priv fn right_now(ask: Ask) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {

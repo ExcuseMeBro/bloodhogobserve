@@ -162,6 +162,39 @@ pub fn line_chart(s: Series) -> str {
     out
 }
 
+/// How many lines still can be told apart.
+const LINES_MAX: u64 = 5
+
+/// Several lines in one chart, with their names above it.
+pub fn many_lines(lines: Vec<(str, Vec<f64>)>, labels: Vec<str>, marks: Vec<(u64, str)>) -> str {
+    let n = labels.len()
+    if n < 2 || lines.len() == 0 { return "<p class=\"soft\">There is too little to draw a line.</p>" }
+    let count = std.num.min(lines.len(), LINES_MAX)
+    let max: f64 = 0.0
+    for i in 0..count { for v in lines[i].1 { max = std.f64.max(max, v) } }
+    let top = round_up(max)
+    let xs: Vec<f64> = [i.to_f64() * 1000.0 / (n - 1).to_f64() for i in 0..n]
+    let names = "<p class=\"keys\">"
+    let paths = ""
+    let data = ""
+    for i in 0..count {
+        let (name, values) = lines[i]
+        names.push("<span class=\"c$i\"><i></i>${esc(name)}</span>")
+        paths.push("<path class=\"stroke c$i\" d=\"M${curve(xs, [176.0 - v / top * 152.0 for v in values])}\"/>")
+        data.push("${if i > 0 { "," } else { "" }}{\"name\":${std.json.encode(name)},\"values\":[${std.text.join([show_num(v) for v in values], ",")}]}")
+    }
+    if lines.len() > count { names.push("<span class=\"soft\">and ${lines.len() - count} more</span>") }
+    names.push("</p>")
+    let out = "$names<figure class=\"chart\" style=\"margin:0\" data-chart=\"${esc("{\"labels\":${std.json.encode(labels)},\"lines\":[$data]}")}\" role=\"img\" aria-label=\"${count} lines over time, at most ${pretty(top)}\"><svg viewBox=\"0 0 1000 200\" preserveAspectRatio=\"none\"><path class=\"rule\" d=\"M0 24H1000M0 176H1000\"/>$paths</svg><span class=\"tick\">${short(top)}</span>"
+    for k in 0..marks.len() {
+        let (i, name) = marks[k]
+        let edge = if i == 0 { " first" } else if i == n - 1 { " last" } else { "" }
+        out.push("<span class=\"day k${k % 4}$edge\" style=\"left:${coord(i.to_f64() * 100.0 / (n - 1).to_f64())}%\">${esc(name)}</span>")
+    }
+    out.push("</figure>")
+    out
+}
+
 /// Columns the size of a word.
 pub fn spark(values: [f64]) -> str {
     let max: f64 = 1.0

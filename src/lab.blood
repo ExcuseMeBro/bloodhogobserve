@@ -1,0 +1,263 @@
+/// Pages about more than one number: funnels as blood samples, and who comes back.
+namespace bloodstat
+
+/// Every value that an address or a form has under one name.
+pub fn values_under(query: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < query.len() {
+        let p: Option<std.url.Param> = try std.url.next_param(query, mut at)
+        let .Some(x) = p else { break }
+        if x.key == key { out.push(x.value.trim().clone()) }
+    }
+    out
+}
+
+pub fn form_all(req: http.Request, key: str) -> Vec<str> { values_under(std.text.from_utf8_lossy(req.body_bytes()), key) }
+
+/// The links that choose a stretch of time on a page.
+priv fn range_tabs(path: str, chosen: str, rest: str) -> str {
+    let out = "<div class=\"ranges\">"
+    for (id, name) in SPANS { out.push("<a href=\"$path?range=$id$rest\"${if id == chosen { " aria-current=\"true\"" } else { "" }}>$name</a>") }
+    out.push("</div>")
+    out
+}
+
+/// A stretch of time the way PostHog's queries say it.
+priv fn since(range: str) -> str { if range == "all" { "all" } else { "-$range" } }
+
+/// The events and pages that people can choose from, by how often they happen.
+priv fn event_choices(now: i64) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT event, count() AS n FROM events WHERE timestamp > now() - INTERVAL 30 DAY GROUP BY event ORDER BY n DESC LIMIT 100", now)
+    let b = table("SELECT properties.$$pathname AS page, count() AS n FROM events WHERE event = '$$pageview' AND timestamp > now() - INTERVAL 30 DAY GROUP BY page ORDER BY n DESC LIMIT 60", now)
+    let out = "<datalist id=\"events\">"
+    for r in a.rows { out.push("<option value=\"${esc(r[0].show())}\">${esc(event_name(r[0].show()))}</option>") }
+    for r in b.rows { if r[0].show().starts_with("/") { out.push("<option value=\"${esc(r[0].show())}\">Page</option>") } }
+    out.push("</datalist>")
+    out
+}
+
+/// A step that somebody typed: an event, or a page if it starts with a slash.
+priv fn step_json(text: str) -> str {
+    if text.starts_with("/") { return "{\"kind\":\"EventsNode\",\"event\":\"$$pageview\",\"name\":${js(text)},\"properties\":[{\"key\":\"$$pathname\",\"value\":[${js(text)}],\"operator\":\"exact\",\"type\":\"event\"}]}" }
+    "{\"kind\":\"EventsNode\",\"event\":${js(text)},\"name\":${js(text)}}"
+}
+
+priv fn step_title(name: str) -> str { if name.starts_with("/") { name.clone() } else { event_name(name) } }
+
+priv fn percent(part: f64, whole: f64) -> str {
+    if whole <= 0.0 { return "–" }
+    let p = part * 100.0 / whole
+    "${if p > 0.0 && p < 0.1 { "<0.1" } else { one_decimal(if p >= 10.0 { p.round() } else { p }) }}%"
+}
+
+/// A form that puts what a page shows on the overview. `back` is the page.
+priv fn keep_form(query: str, back: str, name: str) -> str {
+    let q = Fields.read(query) ?? Fields {}
+    q.set("bloodstat_page", js(back))
+    "<form method=\"post\" action=\"/chart\" class=\"line\"><input type=\"hidden\" name=\"sql\" value=\"${esc(q.json())}\"><input type=\"hidden\" name=\"kind\" value=\"insight\"><input name=\"title\" value=\"${esc(name)}\" aria-label=\"Title of the chart\" required size=\"22\"><button class=\"quiet\">Add to overview</button></form>"
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Funnels
+
+/// A row of tubes. Each holds as much as there is left of the people who began.
+priv fn tubes(f: Funnel, stopped: Vec<str>) -> str {
+    let first = f.steps[0].people.to_f64()
+    let out = "<ol class=\"tubes${if stopped.len() == 0 { " few" } else { "" }}\">"
+    for k in 0..f.steps.len() {
+        let s = f.steps[k]
+        let n = s.people.to_f64()
+        let full = if first > 0.0 { n * 100.0 / first } else { 0.0 }
+        out.push("<li><h3>${esc(step_title(s.name))}</h3><div class=\"tube\" role=\"img\" aria-label=\"${percent(n, first)} of the people who began\"><span><i style=\"height:${one_decimal(full)}%\"></i></span></div><p><b>${short(n)}</b> <span>${percent(n, first)}</span></p>")
+        if k > 0 {
+            let before = f.steps[k - 1].people.to_f64()
+            out.push("<p class=\"soft\">${percent(n, before)} went on${if s.middle is .Some(t) { "<br>in ${length(t)}" } else { "" }}</p>")
+        }
+        if k + 1 < f.steps.len() && k < stopped.len() {
+            let left = s.people - f.steps[k + 1].people
+            if left > 0 { out.push("<p><a class=\"soft\" href=\"/sql?q=${encode(stopped[k])}\">${short(left.to_f64())} stopped here</a></p>") }
+        }
+        out.push("</li>")
+    }
+    out.push("</ol>")
+    out
+}
+
+/// What people usually do on this site: a page view, and the app's own events by how many people do them.
+priv fn usual_steps(now: i64) -> Vec<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT event, uniq(person_id) AS n FROM events WHERE timestamp > now() - INTERVAL 30 DAY AND (event = '$$pageview' OR event NOT LIKE '$$%') GROUP BY event ORDER BY n DESC, event LIMIT 3", now)
+    [r[0].show() for r in a.rows]
+}
+
+const WINDOWS: [(str, str, str, u64); 6] = [("30m", "30 minutes", "minute", 30), ("1h", "1 hour", "hour", 1), ("1d", "1 day", "day", 1), ("7d", "7 days", "day", 7), ("14d", "14 days", "day", 14), ("30d", "30 days", "day", 30)]
+
+const SPLITS: [(str, str); 6] = [("", "Everybody"), ("$$browser", "Browser"), ("$$device_type", "Device"), ("$$os", "System"), ("$$referring_domain", "Source"), ("utm_source", "Campaign")]
+
+pub fn funnels_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = span_of(ask)
+    let steps = [clip(x, 200) for x in values_under(ask.query, "s") if x.len() > 0]
+    let mine = steps.len() > 0
+    if !mine { steps = usual_steps(ask.now) }
+    steps.truncate(12)
+    let asked = ask.get("within")
+    let within = WINDOWS[WINDOWS.find_index({ w => w.0 == asked }) ?? 4]
+    let by = ask.get("by")
+    if !SPLITS.any({ x => x.0 == by }) { by = "" }
+    let rest = "&within=${within.0}&by=${encode(by)}"
+    for x in steps { rest.push("&s=${encode(x)}") }
+
+    let fields = ""
+    for i in 0..std.num.min(steps.len() + 1, 12) { fields.push("<li><input name=\"s\" list=\"events\" value=\"${if i < steps.len() { esc(steps[i]) } else { "" }}\" aria-label=\"Step ${i + 1}\" placeholder=\"${if i == 0 { "An event, or a page such as /pricing" } else { "Next step" }}\"></li>") }
+    let windows = ""
+    for (id, name, _, _) in WINDOWS { windows.push("<option value=\"$id\"${if id == within.0 { " selected" } else { "" }}>$name</option>") }
+    let splits = ""
+    for (id, name) in SPLITS { splits.push("<option value=\"${esc(id)}\"${if id == by { " selected" } else { "" }}>$name</option>") }
+    let form = "<form class=\"ask\"><input type=\"hidden\" name=\"range\" value=\"${s.name}\"><ol>$fields</ol><div class=\"line\"><label>All within <select name=\"within\">$windows</select></label><label>Split by <select name=\"by\">$splits</select></label><button>Show</button></div>${event_choices(ask.now)}</form>"
+    let top = "<div class=\"top\"><h1>Funnels</h1>${range_tabs("/funnels", s.name, rest)}</div>"
+    if steps.len() == 0 { return page("Funnels", "/funnels", "$top<div class=\"stack\"><p>Which steps do people take? Choose the first one, and then what should come after it.</p>$form</div>") }
+
+    let q = "{\"kind\":\"FunnelsQuery\",\"series\":[${std.text.join([step_json(x) for x in steps], ",")}],\"dateRange\":{\"date_from\":\"${since(s.name)}\"},\"funnelsFilter\":{\"funnelWindowInterval\":${within.3},\"funnelWindowIntervalUnit\":\"${within.2}\"}}"
+    let made = match run_insight(source_of(q), ask.now) { .Ok(.Funnels(all)) => all, .Ok(_) => [], .Err(why) => return page("Funnels", "/funnels", "$top<div class=\"stack\"><p class=\"wrong\">${esc(why)}</p>$form</div>") }
+    if made.len() == 0 || made[0].steps.len() == 0 { return page("Funnels", "/funnels", "$top$form") }
+    // Who did a step, and not the next one.
+    let stopped: Vec<str> = []
+    let does: Vec<str> = []
+    for x in steps { does.push(if x.starts_with("/") { "(event = '$$pageview' AND properties.$$pathname = ${quote(x)})" } else { "event = ${quote(x)}" }) }
+    let unit: u64 = match within.2 { "minute" => 60, "hour" => 3600, _ => 86_400 }
+    for k in 1..steps.len() { stopped.push("SELECT any(distinct_id) AS person, any(person.properties.name) AS name, max(timestamp) AS last_seen\nFROM events\nWHERE timestamp >= ${time_of(s.from)} AND (${std.text.join(does, " OR ")})\nGROUP BY person_id\nHAVING windowFunnel(${within.3 * unit})(timestamp, ${std.text.join(does, ", ")}) = $k\nORDER BY last_seen DESC\nLIMIT 100") }
+    let f = made[0]
+    let last = f.steps[f.steps.len() - 1].people
+    let sum = if f.steps[0].people == 0 { "<p class=\"soft\">Nobody did the first step in this period</p>" } else if f.steps.len() == 1 { "<p class=\"say\"><b>${pretty(f.steps[0].people.to_f64())}</b> people did this. Add a step to see who goes on.</p>" } else { "<p class=\"say\"><b>${percent(last.to_f64(), f.steps[0].people.to_f64())}</b> of ${pretty(f.steps[0].people.to_f64())} people got to the end</p>" }
+    let parts = ""
+    if by.len() > 0 && steps.len() > 1 {
+        let split = Fields.read(q) ?? Fields {}
+        split.set("breakdownFilter", "{\"breakdown\":${js(by)},\"breakdown_type\":\"event\",\"breakdown_limit\":25}")
+        if run_insight(split, ask.now) is .Ok(.Funnels(all)) {
+            parts = "<div class=\"scroll\"><table class=\"table\"><thead><tr><th>${esc(key_name(by))}</th>"
+            for x in steps { parts.push("<th class=\"n\">${esc(step_title(x))}</th>") }
+            parts.push("<th class=\"n\">To the end</th></tr></thead><tbody>")
+            for one in all {
+                parts.push("<tr><td>${esc(value_name(by, one.part ?? ""))}</td>")
+                for x in one.steps { parts.push("<td class=\"n\">${pretty(x.people.to_f64())}</td>") }
+                parts.push("<td class=\"n\"><b>${percent(one.steps[one.steps.len() - 1].people.to_f64(), one.steps[0].people.to_f64())}</b></td></tr>")
+            }
+            parts.push("</tbody></table></div>")
+        }
+    }
+    let name = "From ${step_title(steps[0]).ascii_lower_str()} to ${step_title(steps[steps.len() - 1]).ascii_lower_str()}"
+    page("Funnels", "/funnels", "$top<div class=\"pair wide\"><div class=\"stack\">$sum<div class=\"scroll\">${tubes(f, stopped)}</div>$parts</div><div class=\"stack\">$form${keep_form(q, "/funnels?range=${s.name}$rest", name)}</div></div>")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Who comes back
+
+/// A table that is redder where more people came back.
+priv fn kept_table(every: str, rows: Vec<Kept>) -> str {
+    let n = rows.len()
+    if n == 0 { return "" }
+    let unit = every.ascii_lower_str()
+    let out = "<div class=\"scroll\"><table class=\"kept\"><thead><tr><th>First came</th><th class=\"n\">People</th>"
+    for k in 1..n { out.push("<th>$k ${if k == 1 { unit } else { "${unit}s" }}</th>") }
+    out.push("</tr></thead><tbody>")
+    // Everybody together: only those who had the time to come back count.
+    let sums: Vec<(u64, u64)> = Vec.filled(n, (0, 0))
+    for r in rows { for k in 1..r.people.len() { if k + 1 < r.people.len() {
+        sums[k].0 += r.people[k]
+        sums[k].1 += r.people[0]
+    } } }
+    let all: u64 = 0
+    for r in rows { all += r.people[0] }
+    out.push("<tr><th>All together</th><td class=\"n\">${pretty(all.to_f64())}</td>")
+    for k in 1..n { out.push(if sums[k].1 == 0 { "<td></td>" } else { kept_cell(sums[k].0, sums[k].1, false) }) }
+    out.push("</tr>")
+    for r in rows {
+        out.push("<tr><th>${if unit == "hour" { hour_name(r.start) } else if unit == "month" { "${MONTHS[Civil.of(r.start).month.to_u64() - 1]} ${Civil.of(r.start).year}" } else { day_name(r.start) }}</th><td class=\"n\">${pretty(r.people[0].to_f64())}</td>")
+        for k in 1..n { out.push(if k >= r.people.len() { "<td></td>" } else if r.people[0] == 0 { "<td class=\"soft\">–</td>" } else { kept_cell(r.people[k], r.people[0], k + 1 == r.people.len()) }) }
+        out.push("</tr>")
+    }
+    out.push("</tbody></table></div>")
+    out
+}
+
+priv fn kept_cell(came: u64, of: u64, open_end: bool) -> str {
+    let share = came.to_f64() / of.to_f64()
+    // Half of the people is already a lot. The colour follows the root, so that small differences show.
+    let tint = (share.sqrt() * 100.0).round()
+    "<td class=\"k${if tint > 74.0 { " deep" } else { "" }}${if open_end { " open" } else { "" }}\" style=\"--k:${show_num(tint)}%\" title=\"${pretty(came.to_f64())} of ${pretty(of.to_f64())} people${if open_end { ", so far" } else { "" }}\">${percent(came.to_f64(), of.to_f64())}</td>"
+}
+
+const PERIODS: [(str, str, u64); 3] = [("Day", "Days", 14), ("Week", "Weeks", 9), ("Month", "Months", 7)]
+
+pub fn retention_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let asked = ask.get("every")
+    let every = PERIODS[PERIODS.find_index({ p => p.0 == asked }) ?? 1]
+    let first = clip(ask.get("first").trim(), 200)
+    let again = clip(ask.get("again").trim(), 200)
+    let usual = usual_steps(ask.now)
+    if first.len() == 0 { first = if usual.len() == 0 { "$$pageview" } else { usual[0].clone() } }
+    if again.len() == 0 { again = first.clone() }
+    let rest = "&first=${encode(first)}&again=${encode(again)}"
+    let tabs = "<div class=\"ranges\">"
+    for (id, name, _) in PERIODS { tabs.push("<a href=\"/retention?every=$id$rest\"${if id == every.0 { " aria-current=\"true\"" } else { "" }}>$name</a>") }
+    tabs.push("</div>")
+    let q = "{\"kind\":\"RetentionQuery\",\"retentionFilter\":{\"period\":\"${every.0}\",\"totalIntervals\":${every.2},\"retentionType\":\"retention_first_time\",\"targetEntity\":${entity_json(first)},\"returningEntity\":${entity_json(again)}}}"
+    let body = match run_insight(source_of(q), ask.now) {
+        .Ok(.Retention { every, rows }) => "${kept_table(every, rows)}<p class=\"soft\">The last one of each row is still going on.</p>"
+        .Ok(_) => ""
+        .Err(why) => "<p class=\"wrong\">${esc(why)}</p>"
+    }
+    let form = "<form class=\"line\"><input type=\"hidden\" name=\"every\" value=\"${every.0}\"><label>People who first did <input name=\"first\" list=\"events\" value=\"${esc(first)}\" size=\"18\"></label><label>and came back for <input name=\"again\" list=\"events\" value=\"${esc(again)}\" size=\"18\"></label><button>Show</button>${event_choices(ask.now)}</form>"
+    page("Retention", "/retention", "<div class=\"top\"><h1>Retention</h1>$tabs</div><div class=\"stack\"><div class=\"line\" style=\"justify-content:space-between\">$form${keep_form(q, "/retention?every=${every.0}$rest", "Who comes back")}</div>$body</div>")
+}
+
+priv fn entity_json(text: str) -> str {
+    if !text.starts_with("/") { return "{\"id\":${js(text)},\"type\":\"events\"}" }
+    "{\"id\":\"$$pageview\",\"type\":\"events\",\"properties\":[{\"key\":\"$$pathname\",\"value\":[${js(text)}],\"operator\":\"exact\",\"type\":\"event\"}]}"
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The same on the overview
+
+/// Draws a trend, a funnel or retention that somebody kept.
+pub fn draw_insight(i: Insight, q: Fields) -> str {
+    match i {
+        .Funnels(all) => if all.len() == 0 { "" } else if all.len() == 1 { "<div class=\"scroll\">${tubes(all[0], [])}</div>" } else {
+            let rows: Vec<(str, f64, str)> = []
+            for f in all { rows.push(((f.part ?? "").clone(), if f.steps[0].people == 0 { 0.0 } else { f.steps[f.steps.len() - 1].people.to_f64() / f.steps[0].people.to_f64() }, percent(f.steps[f.steps.len() - 1].people.to_f64(), f.steps[0].people.to_f64()))) }
+            bars(rows)
+        }
+        .Retention { every, rows } => kept_table(every, rows)
+        .Trends { starts, every, lines } => {
+            let show = (Fields.read(q.raw("trendsFilter")) ?? Fields {}).text("display")
+            if show == "BoldNumber" { return "<div class=\"big\">${pretty(if lines.len() > 0 { lines[0].total } else { 0.0 })}</div><div class=\"soft\">${if lines.len() > 0 { esc(event_name(lines[0].label)) } else { "" }}</div>" }
+            if is_one_of(["ActionsBarValue", "ActionsPie", "ActionsTable", "WorldMap"], show) {
+                let rows: Vec<(str, f64, str)> = [(line_name(t, lines), t.total, pretty(t.total)) for t in lines]
+                rows.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) } }
+                return bars(rows)
+            }
+            let labels = [if every == "hour" || every == "minute" { "${day_name(t)}, ${show_time(t)[11..16]}" } else { day_name(t) } for t in starts]
+            let marks: Vec<(u64, str)> = []
+            for k in 0..labels.len() { if k == 0 || k + 1 == labels.len() || k == labels.len() / 2 { marks.push((k, labels[k].clone())) } }
+            if lines.len() == 1 { return line_chart(Series { unit: event_name(lines[0].label), labels, marks, values: lines[0].values.clone() }) }
+            let named: Vec<(str, Vec<f64>)> = [(line_name(t, lines), t.values.clone()) for t in lines]
+            many_lines(named, labels, marks)
+        }
+    }
+}
+
+priv fn line_name(t: Trend, all: Vec<Trend>) -> str {
+    let part = t.part ?? return event_name(t.label)
+    let shown = if part.len() == 0 { "(none)" } else { part.clone() }
+    if all.any({ x => x.label != t.label }) { "${event_name(t.label)}, $shown" } else { shown }
+}
+
+/// Rows with a line below them that fills up.
+pub fn bars(rows: Vec<(str, f64, str)>) -> str {
+    let max: f64 = 0.0
+    for r in rows { max = std.f64.max(max, r.1) }
+    let out = "<ol class=\"rows\">"
+    for r in rows { out.push("<li><div class=\"row\" style=\"--w:${one_decimal(if max > 0.0 { std.f64.max(r.1, 0.0) / max * 100.0 } else { 0.0 })}%\"><span>${if r.0.len() == 0 { "(none)" } else { esc(r.0) }}</span><b>${r.2}</b></div></li>") }
+    out.push("</ol>")
+    out
+}
