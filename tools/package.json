@@ -1,0 +1,7 @@
+{
+  "name": "bloodstat-tools",
+  "private": true,
+  "type": "module",
+  "description": "Only needed to rebuild src/assets.blood after changing web/",
+  "devDependencies": { "@rrweb/replay": "2.4.2", "esbuild": "0.27.2", "posthog-js": "1.468.0", "posthog-node": "6.15.0", "playwright-core": "1.65.2" }
+}

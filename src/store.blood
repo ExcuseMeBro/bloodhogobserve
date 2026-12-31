@@ -1,0 +1,527 @@
+/// Where events live. A request is added to a table in memory and to a log on disk. A full table becomes a
+/// part file, and its log goes away. After a crash, the logs say what was in memory.
+namespace bloodstat
+
+/// There are this many tables. One is enough for most sites: a request takes the first that is free, so
+/// the others only fill up when many requests come in at once.
+const SHARDS: u64 = 16
+/// A log of this size closes its table, so that a restart never has to read more.
+const LOG_BYTES: u64 = 128_000_000
+/// A table that gets nothing for this many seconds gives its memory back, if a part file is worth it.
+const QUIET: u64 = 60
+const QUIET_ROWS: u64 = 10_000
+
+pub struct Look {
+    /// The events in memory.
+    pub hot: Vec<Part>
+    /// What to read from the part files, oldest first.
+    pub plans: Vec<PartPlan>
+}
+
+pub struct Totals {
+    pub events: u64 = 0
+    pub bytes: u64 = 0
+    pub parts: u64 = 0
+    pub first: i64 = 0
+    pub last: i64 = 0
+}
+
+pub enum AddError { Upload(BadUpload), Disk(std.sys.IoError) }
+
+pub shareable service Store {
+    /// Adds the events of a request, all or none.
+    fn add(body: [u8], a: Arrival, want_ids: bool) -> Added fails { AddError }
+    /// Everything between two times, as far as these columns go.
+    fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look
+    /// Puts what came in on the disk for good. The server does this every second.
+    fn sync() fails { std.sys.IoError }
+    /// Closes tables that filled up in a rush and are quiet now. The server asks this every second as well.
+    fn rest() fails { std.sys.IoError, BadPart }
+    /// Closes every table that has events.
+    fn flush() fails { std.sys.IoError, BadPart }
+    /// Forgets everything from before this time. Questions don't see it any more, and a file goes when all of
+    /// its events are that old. Returns how many events those files had.
+    fn forget(before: i64) -> u64 fails { std.sys.IoError }
+    /// Everything from before this time is forgotten.
+    fn oldest() -> i64
+    /// The names of all properties, with how many events have them.
+    fn properties() -> Vec<(str, u64)>
+    fn totals() -> Totals
+    fn seed() -> u64
+}
+
+priv struct Shard {
+    hot: Hot
+    gen: u64 = 1
+    logged: u64 = 0
+    dirty: bool = false
+    quiet: u64 = 0
+    /// The last request, unzipped.
+    json: Vec<u8> = []
+}
+
+priv struct Tables {
+    dir: str
+    seed: u64
+    shards: Vec<std.sync.CachePadded<Mutex<Shard>>>
+    parts: Mutex<Vec<PartInfo>>
+    recent: Mutex<Recent>
+    oldest: std.sync.Atomic<i64>
+}
+
+/// The newest events, by a number for each. An app that got no answer sends its events again, with the same ids,
+/// and then they shouldn't count twice.
+priv struct Recent { new: Set<u64> = Set.new(), old: Set<u64> = Set.new() }
+
+const RECENT: u64 = 200_000
+
+/// Whether this event came by before. It is remembered from now on.
+priv fn Recent.again(mut r: Recent, event: u64) -> bool {
+    if r.new.contains(event) || r.old.contains(event) { return true }
+    if r.new.len() >= RECENT { r.old = std.mem.replace(mut r.new, Set.new()) }
+    let _ = r.new.insert(event)
+    false
+}
+
+priv fn Recent.forget(mut r: Recent, event: u64) {
+    let _ = r.new.remove(event)
+    let _ = r.old.remove(event)
+}
+
+/// The number of an event: its id, its name and who did it, as PostHog does it.
+priv fn number_of(t: Hot, r: u64) -> u64 {
+    let h = std.hash.wyhash(t.uuids.view_range(r * 16, r * 16 + 16), t.seed)
+    for c in [COL_EVENT, COL_PERSON] { if r < t.cols[c].codes.len() && t.cols[c].codes[r] != 0 { h = std.hash.wyhash(t.cols[c].dict.entry(t.cols[c].codes[r].to_u64()), h) } }
+    h
+}
+
+/// Runs `f` with one table, which nobody else can use until it is done.
+priv fn Tables.with<R>(t: Tables, i: u64, f: (mut Shard) -> R from { f }) -> R {
+    let shards = t.shards.view_linear()
+    std.sync.Mutex.with(shards[i].value, f)
+}
+
+/// The same, unless someone is using it now.
+priv fn Tables.try_with<R>(t: Tables, i: u64, f: (mut Shard) -> R from { f }) -> Option<R> {
+    let shards = t.shards.view_linear()
+    std.sync.Mutex.try_with(shards[i].value, f)
+}
+
+priv fn drop_shards(move shards: Vec<std.sync.CachePadded<Mutex<Shard>>>) {
+    shards.drain_with { move p =>
+        let _ = std.sync.Mutex.into_inner(std.sync.CachePadded.into_inner(move p))
+    }
+}
+
+priv fn part_path(dir: str, shard: u64, gen: u64) -> str { "$dir/parts/${two(shard)}-$gen.part" }
+priv fn log_path(dir: str, shard: u64, gen: u64) -> str { "$dir/logs/${two(shard)}-$gen.log" }
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// The table and generation in a file name like `03-17.part`.
+priv fn parse_name(name: str, ending: str) -> Option<(u64, u64)> {
+    let stem: Option<str> = try name.strip_suffix(ending)
+    let parts = (stem ?? return .None).split("-")
+    if parts.len() != 2 { return .None }
+    let shard: Option<u64> = try std.num.parse_u64(parts[0])
+    let gen: Option<u64> = try std.num.parse_u64(parts[1])
+    .Some((shard ?? return .None, gen ?? return .None))
+}
+
+const LOG_HEAD: u64 = 28
+
+/// One request in the log: how long it is, a checksum, when it came, when the SDK sent it, which of its events were
+/// here already, and the body as it came.
+priv fn log_record(body: [u8], a: Arrival, twice: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(LOG_HEAD + twice.len() * 4 + body.len())
+    out.push_u32_le((twice.len() * 4 + body.len()).to_u32())
+    out.push_u32_le(0)
+    out.push_u64_le(a.now.to_u64())
+    out.push_u64_le((a.sent ?? std.i64.MIN).to_u64())
+    out.push_u32_le(twice.len().to_u32())
+    for r in twice { out.push_u32_le(r.to_u32()) }
+    out.push_bytes(body)
+    let sum = std.hash.crc32c(out.view_range(8, out.len()))
+    for i in 0..4u64 { out[4 + i] = (sum >> (i * 8).to_u32()).to_u8() }
+    out
+}
+
+/// What became of a request, and the tables that were closed on the way.
+priv struct Outcome { added: Result<Added, AddError>, closed: Vec<PartInfo> = [] }
+
+priv fn Shard.add(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want_ids: bool) -> Outcome needs { std.sys.Fs, People } {
+    let o = Outcome { added: try s.take(t, i, body, a, want_ids) }
+    // It may only have been too much for what was left of this table.
+    if o.added is .Err(AddError.Upload(.TooMany)) && s.hot.rows() > 0 {
+        if s.close_into(t.dir, i, mut o) { o.added = try s.take(t, i, body, a, want_ids) } else { o.added = .Err(AddError.Disk(std.sys.IoError { path: t.dir.clone(), kind: .Invalid })) }
+    }
+    if s.hot.rows() > 0 && (s.hot.is_full() || s.logged >= LOG_BYTES) { let _ = s.close_into(t.dir, i, mut o) }
+    o
+}
+
+priv fn Shard.close_into(mut s: Shard, dir: str, i: u64, mut o: Outcome) -> bool needs { std.sys.Fs, People } {
+    let info: Option<PartInfo> = try s.close(dir, i)
+    let .Some(p) = move info else { return false }
+    o.closed.push(move p)
+    true
+}
+
+/// Adds a request to the table and to the log, or to neither.
+priv fn Shard.take(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want_ids: bool) -> Added needs { std.sys.Fs, People } fails { AddError } {
+    if !body_json(body, mut s.json) { fail AddError.Upload(.Malformed) }
+    let before = s.hot.mark()
+    let rows = s.hot.rows()
+    let added = s.hot.read(s.json, a, want_ids) catch { e => fail AddError.Upload(e) }
+    if s.json.cap() > 4_000_000 { s.json = [] }
+    if added.events == 0 { return added }
+    let numbers: Vec<u64> = [number_of(s.hot, r) for r in rows..s.hot.rows()]
+    let twice: Vec<u64> = t.recent.with({ mut r =>
+        let twice: Vec<u64> = []
+        for k in 0..numbers.len() { if r.again(numbers[k]) { twice.push(k) } }
+        twice
+    })
+    if twice.len() == numbers.len() {
+        s.hot.undo(before)
+        added.events = 0
+        return added
+    }
+    s.hot.leave_out([rows + k for k in twice])
+    let record = log_record(body, a, twice)
+    append(log_path(t.dir, i, s.gen), record) catch { e => {
+        s.hot.undo(before)
+        // The app will send them again.
+        t.recent.with({ mut r => for k in 0..numbers.len() { if !twice.contains(k) { r.forget(numbers[k]) } } })
+        fail AddError.Disk(e)
+    } }
+    for j in added.joins { People.join(People.person(j.id), j.person, j.force) }
+    added.events -= twice.len()
+    s.logged += record.len()
+    s.dirty = true
+    s.quiet = 0
+    added
+}
+
+/// Adds bytes to the end of a file. If that fails, the file is as it was: a piece of a write would hide what comes
+/// after it.
+pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Append)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let was = std.sys.Fs.size(fd)?
+    std.sys.Fs.write_all(fd, bytes) catch { e => {
+        std.sys.Fs.truncate(fd, was) ?? ()
+        fail e
+    } }
+}
+
+/// Writes the table as a part file and starts an empty one.
+priv fn Shard.close(mut s: Shard, dir: str, i: u64) -> PartInfo needs { std.sys.Fs, People } fails { std.sys.IoError, BadPart } {
+    // The part has the numbers of its people, so those have to be on disk first.
+    People.save()?
+    let path = part_path(dir, i, s.gen)
+    let temp = "$path.tmp"
+    errdefer std.sys.Fs.remove(temp) ?? ()
+    if true {
+        let fd = std.sys.Fs.open(temp, .Truncate)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.write_all(fd, encode_part(s.hot))?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.Fs.rename(temp, path)?
+    let info = open_part(path)?
+    info.shard = i
+    info.gen = s.gen
+    // From here on the part counts. If the log stays behind, the next start removes it.
+    std.sys.Fs.remove(log_path(dir, i, s.gen)) ?? ()
+    s.gen += 1
+    s.hot = new_table(s.hot.seed, i, s.gen)
+    s.logged = 0
+    s.dirty = false
+    info
+}
+
+priv fn new_table(seed: u64, shard: u64, gen: u64) -> Hot {
+    let t = Hot.new(seed)
+    t.salt = std.hash.mix64(seed ^ (shard << 56) ^ gen)
+    t
+}
+
+/// What the logs say about who is who, with the time it was said.
+priv struct Replayed { joins: Vec<(i64, Join)> = [], recent: Recent = Recent {} }
+
+/// Reads a log back into the table. A record that was cut off by a crash ends it.
+priv fn Shard.replay(mut s: Shard, path: str, mut all: Replayed, write: bool) needs { std.sys.Fs, People } fails { std.sys.IoError } {
+    let log = std.sys.Fs.read(path)?
+    let at: u64 = 0
+    while at + LOG_HEAD <= log.len() {
+        let len = std.bytes.load_u32_le(log, at).to_u64()
+        let end = at + LOG_HEAD + len
+        if end > log.len() || std.hash.crc32c(log.view_range(at + 8, end)) != std.bytes.load_u32_le(log, at + 4) { break }
+        let now = std.bytes.load_u64_le(log, at + 8).to_i64()
+        let sent = std.bytes.load_u64_le(log, at + 16).to_i64()
+        let n = std.bytes.load_u32_le(log, at + 24).to_u64()
+        let a = Arrival { now, sent: if sent == std.i64.MIN { .None } else { .Some(sent) }, trusted: true }
+        if body_json(log.view_range(at + LOG_HEAD + n * 4, end), mut s.json) {
+            let rows = s.hot.rows()
+            let r: Option<Added> = try s.hot.read(s.json, a, false)
+            s.hot.leave_out([rows + std.bytes.load_u32_le(log, at + LOG_HEAD + k * 4).to_u64() for k in 0..n])
+            if r is .Some(added) { for j in added.joins { all.joins.push((now, j)) } }
+            for r in rows..s.hot.rows() { let _ = all.recent.again(number_of(s.hot, r)) }
+        }
+        at = end
+    }
+    if at < log.len() && write {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.Fs.close(move fd) ?? ()
+        std.sys.Fs.truncate(fd, at)?
+    }
+    s.logged = at
+}
+
+/// The number that hashes start from. It is made once, so nobody outside can guess which ids collide.
+priv fn read_seed(dir: str) -> u64 needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = "$dir/seed"
+    if std.sys.Fs.exists(path)? {
+        let b = std.sys.Fs.read(path)?
+        if b.len() == 8 { return std.bytes.load_u64_le(b, 0) }
+    }
+    let b = std.sys.Random.bytes(8) ?? fail std.sys.IoError { path: "random numbers", kind: .Invalid }
+    append_synced(path, b)?
+    std.bytes.load_u64_le(b, 0)
+}
+
+/// Opens a folder. Without `write` it only looks, and leaves every file as it is.
+priv fn open_tables(dir: str, write: bool) -> Shared<Tables> needs { std.sys.Fs, std.sys.Random, People } fails { std.sys.IoError, BadPart } {
+    if write {
+        std.sys.Fs.make_dir_all("$dir/parts")?
+        std.sys.Fs.make_dir_all("$dir/logs")?
+    }
+    let seed = read_seed(dir)?
+    let parts: Vec<PartInfo> = []
+    let gens: Vec<u64> = Vec.filled(SHARDS, 1)
+    for f in std.sys.Fs.list("$dir/parts")? {
+        if f.name.ends_with(".tmp") {
+            if write { std.sys.Fs.remove("$dir/parts/${f.name}")? }
+            continue
+        }
+        let .Some((shard, gen)) = parse_name(f.name, ".part") else { continue }
+        let info = open_part("$dir/parts/${f.name}")?
+        info.shard = shard
+        info.gen = gen
+        parts.push(move info)
+        if shard < SHARDS && gen >= gens[shard] { gens[shard] = gen + 1 }
+    }
+    // The part before a log can be gone: `--keep` deletes parts, and people move damaged ones away.
+    let logs: Vec<(u64, u64)> = []
+    for f in std.sys.Fs.list("$dir/logs")? {
+        let .Some((shard, gen)) = parse_name(f.name, ".log") else { continue }
+        if shard >= SHARDS { continue }
+        logs.push((shard, gen))
+        if gen > gens[shard] { gens[shard] = gen }
+    }
+    let all = Replayed {}
+    let shards: Vec<std.sync.CachePadded<Mutex<Shard>>> = Vec.with_capacity(SHARDS)
+    errdefer drop_shards(move shards)
+    for i in 0..SHARDS {
+        let s = Shard { hot: new_table(seed, i, gens[i]), gen: gens[i] }
+        if logs.contains((i, gens[i])) { s.replay(log_path(dir, i, s.gen), mut all, write)? }
+        shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move s)))
+    }
+    // An older log was only waiting to be removed, because its events are in a part. If that part was damaged and
+    // moved away, the log makes a new one.
+    if write { for (shard, gen) in logs {
+        if gen >= gens[shard] { continue }
+        if parts.any({ p => p.shard == shard && p.gen == gen }) {
+            std.sys.Fs.remove(log_path(dir, shard, gen))?
+            continue
+        }
+        let s = Shard { hot: new_table(seed, shard, gen), gen }
+        s.replay(log_path(dir, shard, gen), mut all, true)?
+        if s.hot.rows() > 0 { parts.push(s.close(dir, shard)?) }
+    } }
+    // Who is who, in the order in which it was said.
+    all.joins.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, j) in all.joins { People.join(People.person(j.id), j.person, j.force) }
+    std.sync.Shared.new(Tables { dir: dir.clone(), seed, shards, parts: std.sync.Mutex.new(move parts), recent: std.sync.Mutex.new(move all.recent), oldest: std.sync.Atomic.new<i64>(0) })
+}
+
+priv fn close_tables(move t: Shared<Tables>) {
+    std.sync.Shared.release_with(move t) { move x =>
+        let Tables { shards, parts, recent, .. } = move x
+        drop_shards(move shards)
+        let _ = std.sync.Mutex.into_inner(move parts)
+        let _ = std.sync.Mutex.into_inner(move recent)
+    }
+}
+
+priv fn Tables.add(t: Tables, body: [u8], a: Arrival, want_ids: bool) -> Added needs { std.sys.Fs, People } fails { AddError } {
+    let done: Option<Outcome> = .None
+    for i in 0..SHARDS {
+        done = t.try_with(i, { mut s => s.add(t, i, body, a, want_ids) })
+        if done is .Some(_) { break }
+    }
+    // If all are busy, wait for one.
+    let any = std.hash.mix64(std.perf.now_ns()) % SHARDS
+    let o = match move done { .Some(o) => move o, .None => t.with(any, { mut s => s.add(t, any, body, a, want_ids) }) }
+    for info in o.closed { t.parts.with({ mut ps => ps.push(info.clone()) }) }
+    o.added?
+}
+
+priv fn Tables.look(t: Tables, keys: [str], from: i64, to: i64, extras: Extras) -> Look {
+    // Memory first, then the files. A table that is closed in between is skipped as a file, because its
+    // events are in the answer already.
+    let hot: Vec<Part> = []
+    let gens: Vec<u64> = []
+    for i in 0..SHARDS {
+        let (gen, part) = t.with(i, { s => (s.gen, s.hot.part(keys, extras)) })
+        gens.push(gen)
+        if part.rows > 0 && part.max_ts >= from && part.min_ts < to { hot.push(move part) }
+    }
+    let plans = t.parts.with({ ps =>
+        let hints: Vec<u64> = Vec.filled(keys.len(), 0)
+        let plans: Vec<PartPlan> = []
+        for p in ps {
+            if p.max_ts < from || p.min_ts >= to || (p.shard < SHARDS && p.gen >= gens[p.shard]) { continue }
+            plans.push(p.plan(keys, mut hints))
+        }
+        plans
+    })
+    plans.sort_by { a, b => a.min_ts.cmp(b.min_ts) }
+    Look { hot, plans }
+}
+
+priv fn Tables.sync(t: Tables) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..SHARDS {
+        let done = t.with(i, { mut s => try s.sync(t.dir, i) })
+        done?
+    }
+}
+
+priv fn Shard.sync(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !s.dirty { return }
+    let fd = std.sys.Fs.open(log_path(dir, i, s.gen), .ReadWrite)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.sync(fd, .Ordered)?
+    s.dirty = false
+}
+
+/// Closes the tables with at least this many rows that were quiet for this long.
+priv fn Tables.flush(t: Tables, rows: u64, quiet: u64) needs { std.sys.Fs, People } fails { std.sys.IoError, BadPart } {
+    for i in 0..SHARDS {
+        let closed: Option<PartInfo> = t.with(i, { mut s =>
+            s.quiet += 1
+            if s.hot.rows() < rows || s.quiet < quiet { .None } else { try s.close(t.dir, i) }
+        })
+        if move closed is .Some(info) { t.parts.with({ mut ps => ps.push(move info) }) }
+    }
+}
+
+priv fn Tables.forget(t: Tables, before: i64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    t.oldest.store(before, .Relaxed)
+    let gone = t.parts.with({ mut ps =>
+        let gone: Vec<(str, u64)> = []
+        for p in ps { if p.max_ts < before { gone.push((p.path.clone(), p.rows)) } }
+        ps.retain({ p => p.max_ts >= before })
+        gone
+    })
+    let events: u64 = 0
+    for (path, rows) in gone {
+        std.sys.Fs.remove(path)?
+        events += rows
+    }
+    events
+}
+
+priv fn Tables.properties(t: Tables) -> Vec<(str, u64)> {
+    let counts: Map<str, u64> = Map.new()
+    t.parts.with({ ps => for p in ps { for c in p.cols { count_up(mut counts, c.key, c.filled.to_u64()) } } })
+    for i in 0..SHARDS {
+        t.with(i, { s => for c in s.hot.cols { if c.dict.len() > 0 { count_up(mut counts, c.key, c.codes.len()) } } })
+    }
+    let out: Vec<(str, u64)> = []
+    for (key, n) in move counts.into_entries() { if n > 0 && !key.starts_with(".") { out.push((move key, n)) } }
+    out.sort_by { a, b => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    out
+}
+
+priv fn count_up(mut counts: Map<str, u64>, key: str, n: u64) {
+    counts.insert(key.clone(), (counts.get_cloned(key) ?? 0) + n)
+}
+
+priv fn Tables.totals(t: Tables) -> Totals {
+    let sum = Totals { first: std.i64.MAX, last: std.i64.MIN }
+    t.parts.with({ ps => for p in ps {
+        sum.events += p.rows
+        sum.bytes += p.size
+        sum.parts += 1
+        sum.first = std.num.min(sum.first, p.min_ts)
+        sum.last = std.num.max(sum.last, p.max_ts)
+    } })
+    for i in 0..SHARDS {
+        t.with(i, { s =>
+            sum.events += s.hot.rows()
+            sum.bytes += s.logged
+            for ts in s.hot.ts {
+                sum.first = std.num.min(sum.first, ts)
+                sum.last = std.num.max(sum.last, ts)
+            }
+        })
+    }
+    if sum.events == 0 { Totals {} } else { sum }
+}
+
+/// Keeps everything in one folder.
+pub layer Store.Disk(move dir: str): Store needs { std.sys.Fs, std.sys.Random, People } fails { std.sys.IoError, BadPart } {
+    let tables: Shared<Tables> = open_tables(dir, true)?
+    defer close_tables(move tables)
+
+    fn add(body: [u8], a: Arrival, want_ids: bool) -> Added fails { AddError } {
+        let done = std.sync.Shared.with(tables, { t => try t.add(body, a, want_ids) })
+        done?
+    }
+    fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look { std.sync.Shared.with(tables, { t => t.look(keys, from, to, extras) }) }
+    fn sync() fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.sync() })
+        done?
+    }
+    fn rest() fails { std.sys.IoError, BadPart } {
+        let done: Option<()> = std.sync.Shared.with(tables, { t => try t.flush(QUIET_ROWS, QUIET) })
+        if done is .None { fail BadPart { path: "rest" } }
+    }
+    fn flush() fails { std.sys.IoError, BadPart } {
+        let done: Option<()> = std.sync.Shared.with(tables, { t => try t.flush(1, 0) })
+        if done is .None { fail BadPart { path: "flush" } }
+    }
+    fn forget(before: i64) -> u64 fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.forget(before) })
+        done?
+    }
+    fn oldest() -> i64 { std.sync.Shared.with(tables, { t => t.oldest.load(.Relaxed) }) }
+    fn properties() -> Vec<(str, u64)> { std.sync.Shared.with(tables, { t => t.properties() }) }
+    fn totals() -> Totals { std.sync.Shared.with(tables, { t => t.totals() }) }
+    fn seed() -> u64 { std.sync.Shared.with(tables, { t => t.seed }) }
+}
+
+/// The same folder, to look at only. Another program may be writing in it.
+pub layer Store.Look(move dir: str): Store needs { std.sys.Fs, std.sys.Random, People } fails { std.sys.IoError, BadPart } {
+    let tables: Shared<Tables> = open_tables(dir, false)?
+    defer close_tables(move tables)
+
+    fn add(_body: [u8], _a: Arrival, _want_ids: bool) -> Added fails { AddError } { fail AddError.Upload(.Malformed) }
+    fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look { std.sync.Shared.with(tables, { t => t.look(keys, from, to, extras) }) }
+    fn sync() fails { std.sys.IoError } {}
+    fn rest() fails { std.sys.IoError, BadPart } {}
+    fn flush() fails { std.sys.IoError, BadPart } {}
+    fn forget(_before: i64) -> u64 fails { std.sys.IoError } { 0 }
+    fn oldest() -> i64 { 0 }
+    fn properties() -> Vec<(str, u64)> { std.sync.Shared.with(tables, { t => t.properties() }) }
+    fn totals() -> Totals { std.sync.Shared.with(tables, { t => t.totals() }) }
+    fn seed() -> u64 { std.sync.Shared.with(tables, { t => t.seed }) }
+}
+
+/// What a folder looks like from the outside. It changes when a table becomes a file.
+pub fn folder_state(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names: Vec<str> = []
+    for sub in ["parts", "logs"] { for f in std.sys.Fs.list("$dir/$sub")? { names.push(f.name.clone()) } }
+    names.sort()
+    for f in ["people.ids", "sessions.ids", "people.merges"] { if std.sys.Fs.exists("$dir/$f")? { names.push("${std.sys.Fs.stat("$dir/$f")?.len}") } }
+    std.text.join(names, " ")
+}

@@ -1,0 +1,318 @@
+/// A made-up shop with made-up visitors, for people who want to look around first and for measuring.
+/// Every event has the same properties, in the same order, as one from posthog-js.
+namespace bloodstat
+
+priv struct Dice { x: u64 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice) -> u64 {
+    d.x += 0x9e3779b97f4a7c15
+    std.hash.mix64(d.x)
+}
+
+/// A number below `n`.
+priv fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+
+/// Whether something with this chance, in thousandths, happens.
+priv fn Dice.chance(mut d: Dice, per_mille: u64) -> bool { d.below(1000) < per_mille }
+
+/// One of a few choices. Each has a weight.
+priv fn Dice.pick(mut d: Dice, weights: [u64]) -> u64 {
+    let sum: u64 = 0
+    for w in weights { sum += w }
+    let at = d.below(sum)
+    for i in 0..weights.len() {
+        if at < weights[i] { return i }
+        at -= weights[i]
+    }
+    0
+}
+
+pub const SHOP_HOST: str = "vanhelsing.example"
+
+const PAGES: [(str, str, str); 12] = [
+    ("/", "Van Helsing Supplies", "Shop the night kit"),
+    ("/garlic", "Garlic, by the braid", "Add to basket"),
+    ("/stakes", "Stakes in ash and oak", "Add to basket"),
+    ("/mirrors", "Mirrors that tell the truth", "Try it on yourself"),
+    ("/holy-water", "Holy water, 50 cl", "Add to basket"),
+    ("/crossbows", "Crossbows", "Add to basket"),
+    ("/night-kit", "The night kit", "Add to basket"),
+    ("/guides/first-castle", "Your first castle: what to bring", "See the night kit"),
+    ("/guides/how-to-spot-one", "How to spot one at a dinner party", "Shop mirrors"),
+    ("/pricing", "Bulk prices for villages", "Ask for a quote"),
+    ("/basket", "Your basket", "Go to checkout"),
+    ("/checkout", "Checkout", "Pay now"),
+]
+
+/// Where visitors come from: address, host, chance, and the campaign if there is one.
+const SOURCES: [(str, str, str); 10] = [
+    ("$$direct", "$$direct", ""),
+    ("https://www.google.com/", "www.google.com", ""),
+    ("https://news.ycombinator.com/", "news.ycombinator.com", ""),
+    ("https://www.reddit.com/", "www.reddit.com", ""),
+    ("https://chatgpt.com/", "chatgpt.com", "chatgpt.com"),
+    ("https://t.co/", "t.co", ""),
+    ("https://www.bing.com/", "www.bing.com", ""),
+    ("$$direct", "$$direct", "newsletter"),
+    ("https://duckduckgo.com/", "duckduckgo.com", ""),
+    ("https://transylvania.example/", "transylvania.example", ""),
+]
+
+const SOURCE_WEIGHTS: [u64; 10] = [310, 290, 70, 60, 85, 45, 30, 60, 25, 25]
+
+const ZONES: [(str, str, str, i64); 12] = [
+    ("America/New_York", "en-US", "en", 300), ("America/Los_Angeles", "en-US", "en", 480), ("Europe/London", "en-GB", "en", 0),
+    ("Europe/Amsterdam", "nl-NL", "nl", -60), ("Europe/Berlin", "de-DE", "de", -60), ("Europe/Bucharest", "ro-RO", "ro", -120),
+    ("Asia/Kolkata", "en-IN", "en", -330), ("Europe/Paris", "fr-FR", "fr", -60), ("America/Sao_Paulo", "pt-BR", "pt", 180),
+    ("Australia/Sydney", "en-AU", "en", -660), ("Asia/Tokyo", "ja-JP", "ja", -540), ("America/Toronto", "en-CA", "en", 300),
+]
+
+const ZONE_WEIGHTS: [u64; 12] = [190, 120, 110, 90, 95, 60, 85, 65, 50, 35, 45, 55]
+
+/// System, its version, browser, kind of device, browser version, screen, and the text browsers send.
+const DEVICES: [(str, str, str, str, u64, u64, u64, str); 8] = [
+    ("Mac OS X", "10.15.7", "Chrome", "Desktop", 143, 1512, 982, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"),
+    ("Windows", "10.0", "Chrome", "Desktop", 143, 1920, 1080, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"),
+    ("iOS", "18.6.0", "Mobile Safari", "Mobile", 26, 402, 874, "Mozilla/5.0 (iPhone; CPU iPhone OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"),
+    ("Android", "10", "Chrome", "Mobile", 143, 412, 915, "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36"),
+    ("Mac OS X", "10.15.7", "Safari", "Desktop", 26, 1728, 1117, "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Safari/605.1.15"),
+    ("Windows", "10.0", "Microsoft Edge", "Desktop", 143, 1536, 864, "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0"),
+    ("Linux", "", "Firefox", "Desktop", 146, 2560, 1440, "Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0"),
+    ("iOS", "18.6.0", "Mobile Safari", "Tablet", 26, 820, 1180, "Mozilla/5.0 (iPad; CPU OS 18_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.1 Mobile/15E148 Safari/604.1"),
+]
+
+const DEVICE_WEIGHTS: [u64; 8] = [240, 210, 230, 160, 70, 45, 25, 20]
+
+const NAMES: [str; 24] = ["Mina", "Lucy", "Jonathan", "Abraham", "Quincey", "Arthur", "Carmilla", "Laura", "Irina", "Bram", "Vera", "Radu", "Ilona", "Emil", "Noor", "Tess", "Omar", "Yuki", "Priya", "Lars", "Sofia", "Mateo", "Anouk", "Femi"]
+
+/// Traffic by the hour, for people who live near London.
+const HOURS: [u64; 24] = [20, 14, 11, 9, 10, 14, 22, 34, 48, 58, 62, 64, 66, 70, 72, 74, 72, 68, 66, 70, 72, 62, 46, 30]
+const WEEKDAYS: [u64; 7] = [104, 110, 112, 108, 98, 80, 86]
+
+/// How much traffic an hour has compared to others, in thousandths. The shop grows, has a good day on
+/// Hacker News, and does well in the week before Halloween.
+priv fn weight(at: i64, start: i64, end: i64) -> u64 {
+    let c = Civil.of(at)
+    let growth = 600 + ((at - start) * 700 / std.num.max(end - start, 1)).to_u64()
+    let w = HOURS[c.hour.to_u64()] * WEEKDAYS[c.weekday.to_u64() - 1] * growth / 1000
+    if c.month == 10 && c.day >= 25 { w = w * 17 / 10 }
+    let since = (at - (start + (end - start) * 62 / 100)) / 3_600_000
+    if since >= 0 && since < 40 { w = w * (100 + (40 - since).to_u64() * 6) / 100 }
+    // No two days are the same.
+    w * (880 + std.hash.mix64((at / DAY_MS).to_u64()) % 240) / 1000
+}
+
+priv struct Visit {
+    distinct: str
+    device_id: str
+    session: str
+    window: str
+    device: u64
+    zone: u64
+    source: u64
+    entry: str
+    known: bool
+    start: i64
+}
+
+priv fn uuid_at(ms: i64, mut d: Dice) -> str {
+    let b: [u8; 16] = [0; 16]
+    for i in 0..6u64 { b[i] = (ms.to_u64() >> (40 - i * 8)).to_u8() }
+    let r = d.roll()
+    let q = d.roll()
+    b[6] = 0x70 | (r & 15).to_u8()
+    b[7] = (r >> 8).to_u8()
+    b[8] = 0x80 | ((r >> 16) & 63).to_u8()
+    for i in 9..16u64 { b[i] = (q >> ((i - 9) * 8)).to_u8() }
+    let out = std.bytes.Bytes.with_capacity(36)
+    push_uuid(mut out, b)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn iso(ms: i64) -> str {
+    let s = show_time(ms).replace(" ", "T")
+    s.push(".")
+    push_padded(mut s, ms - floor_div(ms, 1000) * 1000, 3)
+    s.push("Z")
+    s
+}
+
+priv fn three(n: i64) -> str {
+    let out = ""
+    push_padded(mut out, n, 3)
+    out
+}
+
+/// The properties that every event of a visit has.
+priv fn push_common(mut o: std.bytes.Bytes, v: Visit, url: str, path: str, title: str, at: i64, pageview: str, mut d: Dice) {
+    let (os, os_version, browser, kind, version, w, h, agent) = DEVICES[v.device]
+    let (zone, language, prefix, offset) = ZONES[v.zone]
+    let (referrer, domain, campaign) = SOURCES[v.source]
+    let utm = if campaign.len() > 0 { "\"$campaign\"" } else { "null" }
+    o.push_str("\"$$os\":\"$os\",\"$$os_version\":\"$os_version\",\"$$browser\":\"$browser\",\"$$device_type\":\"$kind\",\"$$raw_user_agent\":\"$agent\",\"$$browser_version\":$version,")
+    o.push_str("\"$$timezone\":\"$zone\",\"$$timezone_offset\":$offset,\"$$current_url\":\"$url\",\"$$host\":\"$SHOP_HOST\",\"$$pathname\":\"$path\",\"$$browser_language\":\"$language\",\"$$browser_language_prefix\":\"$prefix\",")
+    o.push_str("\"$$screen_height\":$h,\"$$screen_width\":$w,\"$$viewport_height\":${h - h / 9},\"$$viewport_width\":$w,\"$$lib\":\"web\",\"$$lib_version\":\"1.468.0\",\"$$insert_id\":\"")
+    o.push_hex(d.roll(), 16, .Lower)
+    o.push_str("\",\"$$time\":${at / 1000}.${three(at % 1000)},\"$$sdk_dist_channel\":\"npm\",\"$$initialization_time\":\"${iso(v.start)}\",\"$$configured_session_timeout_ms\":1800000,\"distinct_id\":\"${v.distinct}\",\"$$device_id\":\"${v.device_id}\",")
+    o.push_str("\"$$autocapture_disabled_server_side\":false,\"$$web_vitals_enabled_server_side\":true,\"$$web_vitals_allowed_metrics\":null,\"$$dead_clicks_enabled_server_side\":false,\"$$exception_capture_enabled_server_side\":true,\"$$debug_first_full_snapshot_timestamp\":${v.start},")
+    if v.known { o.push_str("\"$$user_id\":\"${v.distinct}\",") }
+    o.push_str("\"$$sdk_debug_extensions_init_method\":\"synchronous\",\"$$sdk_debug_extensions_init_time_ms\":1,\"li_fat_id\":null,\"utm_source\":$utm,\"utm_medium\":${if campaign == "newsletter" { "\"email\"" } else { "null" }},\"utm_campaign\":null,\"utm_content\":null,\"utm_term\":null,\"gad_source\":null,\"mc_cid\":null,\"gclid\":null,\"gclsrc\":null,\"dclid\":null,\"gbraid\":null,\"wbraid\":null,\"fbclid\":null,\"msclkid\":null,\"twclid\":null,\"igshid\":null,\"ttclid\":null,\"rdt_cid\":null,\"epik\":null,\"qclid\":null,\"sccid\":null,\"oppref\":null,\"bfcid\":null,\"irclid\":null,\"_kx\":null,")
+    o.push_str("\"$$referrer\":\"$referrer\",\"$$referring_domain\":\"$domain\",\"title\":\"$title\",\"token\":\"phc_demo\",\"$$config_defaults\":\"2025-11-30\",\"$$session_id\":\"${v.session}\",\"$$window_id\":\"${v.window}\",\"$$session_entry_referrer\":\"$referrer\",\"$$session_entry_referring_domain\":\"$domain\",\"$$session_entry_url\":\"https://$SHOP_HOST${v.entry}\",\"$$session_entry_host\":\"$SHOP_HOST\",\"$$session_entry_pathname\":\"${v.entry}\",")
+    o.push_str("\"$$recording_status\":\"active\",\"$$sdk_debug_replay_internal_buffer_length\":${d.below(40)},\"$$sdk_debug_replay_flushed_size\":${d.below(90000)},\"$$lib_custom_api_host\":\"https://stats.$SHOP_HOST\",\"$$pageview_id\":\"$pageview\",\"$$is_identified\":${v.known},\"$$process_person_profile\":${v.known},\"$$lib_rate_limit_remaining_tokens\":${90 + d.below(10)}")
+}
+
+priv struct Batch { out: std.bytes.Bytes, n: u64 = 0 }
+
+priv fn Batch.open(mut b: Batch, name: str, at: i64, mut d: Dice) {
+    b.out.push_str(if b.n == 0 { "{\"api_key\":\"phc_demo\",\"historical_migration\":true,\"batch\":[" } else { "," })
+    b.n += 1
+    b.out.push_str("{\"uuid\":\"${uuid_at(at, mut d)}\",\"event\":\"$name\",\"timestamp\":\"${iso(at)}\",\"properties\":{")
+}
+
+/// The body of a request with the events so far, and an empty batch again.
+priv fn Batch.close(mut b: Batch) -> Vec<u8> {
+    b.out.push_str("]}")
+    b.n = 0
+    std.mem.replace(mut b.out, std.bytes.Bytes.with_capacity(700_000)).into_vec()
+}
+
+/// Takes the requests that the made-up visitors send, from several threads at once.
+pub shareable service Visitors { fn send(body: [u8]) }
+
+/// Everything that visitors do in one hour.
+priv fn hour(at: i64, visits: u64, seed: u64, visitors: u64) needs { Visitors } {
+    let d = Dice { x: seed ^ std.hash.mix64(at.to_u64()) }
+    let b = Batch { out: std.bytes.Bytes.with_capacity(700_000) }
+    for _ in 0..visits {
+        visit(mut b, at + d.below(3_600_000).to_i64(), visitors, mut d)
+        if b.n >= 200 { Visitors.send(b.close()) }
+    }
+    if b.n > 0 { Visitors.send(b.close()) }
+}
+
+priv fn visit(mut b: Batch, start: i64, visitors: u64, mut d: Dice) {
+    // Who it is decides the device and the place, so that somebody who comes back is the same person.
+    let who = if d.chance(380) { d.below(d.below(visitors) + 1) } else { d.below(visitors) }
+    let own = Dice { x: who * 7919 + 17 }
+    let device = own.pick(DEVICE_WEIGHTS)
+    let zone = own.pick(ZONE_WEIGHTS)
+    let anon = uuid_at(1_788_000_000_000 + who.to_i64() * 1000, mut own)
+    let signs_in = own.chance(210)
+    let name = NAMES[own.below(24)]
+    let user = "vh_${10_000 + who}"
+    let source = d.pick(SOURCE_WEIGHTS)
+    let first = d.pick([420, 90, 80, 110, 40, 30, 60, 90, 120, 25, 0, 0])
+    let v = Visit { distinct: anon.clone(), device_id: anon, session: uuid_at(start, mut d), window: uuid_at(start, mut d), device, zone, source, entry: PAGES[first].0.clone(), known: false, start }
+    let at = start
+    let page = first
+    let basket: u64 = 0
+    let pages = 1 + d.pick([430, 200, 130, 90, 60, 40, 25, 15, 10])
+    for step in 0..pages {
+        let (path, title, button) = PAGES[page]
+        let url = "https://$SHOP_HOST$path"
+        let pageview = uuid_at(at, mut d)
+        b.open("$$pageview", at, mut d)
+        push_common(mut b.out, v, url, path, title, at, pageview, mut d)
+        b.out.push_str("}}")
+        if d.chance(300) {
+            b.open("$$web_vitals", at + 900, mut d)
+            push_common(mut b.out, v, url, path, title, at + 900, pageview, mut d)
+            b.out.push_str(",\"$$web_vitals_LCP_value\":${400 + d.below(d.below(4000) + 200)},\"$$web_vitals_FCP_value\":${200 + d.below(d.below(1800) + 100)},\"$$web_vitals_CLS_value\":0.0${d.below(90)}}}")
+        }
+        let stay = 4_000 + d.below(d.below(90_000) + 3_000).to_i64()
+        if d.chance(550) {
+            let t = at + stay * 6 / 10
+            b.open("$$autocapture", t, mut d)
+            push_common(mut b.out, v, url, path, title, t, pageview, mut d)
+            b.out.push_str(",\"$$event_type\":\"click\",\"$$elements_chain\":\"button.btn.btn-primary:attr__class=\\\"btn btn-primary\\\"attr__type=\\\"button\\\"nth-child=\\\"3\\\"nth-of-type=\\\"1\\\"text=\\\"$button\\\";div.actions:attr__class=\\\"actions\\\"nth-child=\\\"4\\\"nth-of-type=\\\"2\\\";main:nth-child=\\\"2\\\"nth-of-type=\\\"1\\\";body:nth-child=\\\"2\\\"nth-of-type=\\\"1\\\"\",\"$$el_text\":\"$button\"}}")
+        }
+        // Mirrors have a problem with some customers.
+        if path == "/mirrors" && d.chance(90) {
+            let t = at + stay * 7 / 10
+            b.open("$$exception", t, mut d)
+            push_common(mut b.out, v, url, path, title, t, pageview, mut d)
+            b.out.push_str(",\"$$exception_list\":[{\"type\":\"TypeError\",\"value\":\"Cannot read properties of null (reading 'reflection')\",\"mechanism\":{\"type\":\"onerror\",\"handled\":false,\"synthetic\":false},\"stacktrace\":{\"type\":\"raw\",\"frames\":[{\"platform\":\"web:javascript\",\"filename\":\"https://$SHOP_HOST/assets/app.js\",\"function\":\"onTryItOn\",\"in_app\":true,\"lineno\":212,\"colno\":18},{\"platform\":\"web:javascript\",\"filename\":\"https://$SHOP_HOST/assets/mirror.js\",\"function\":\"lookIntoMirror\",\"in_app\":true,\"lineno\":13,\"colno\":31}]}}],\"$$exception_level\":\"error\"}}")
+        }
+        if path == "/checkout" && d.chance(35) {
+            let t = at + stay * 7 / 10
+            b.open("$$exception", t, mut d)
+            push_common(mut b.out, v, url, path, title, t, pageview, mut d)
+            b.out.push_str(",\"$$exception_list\":[{\"type\":\"PaymentError\",\"value\":\"Card declined for order ${40_000 + d.below(50_000)}: silver not accepted\",\"mechanism\":{\"type\":\"generic\",\"handled\":true,\"synthetic\":false},\"stacktrace\":{\"type\":\"raw\",\"frames\":[{\"platform\":\"web:javascript\",\"filename\":\"https://$SHOP_HOST/assets/checkout.js\",\"function\":\"pay\",\"in_app\":true,\"lineno\":88,\"colno\":11}]}}],\"$$exception_level\":\"error\"}}")
+        }
+        if page >= 1 && page <= 6 && d.chance(260) {
+            let t = at + stay * 8 / 10
+            basket += 900 + d.below(9_000)
+            b.open("added to basket", t, mut d)
+            push_common(mut b.out, v, url, path, title, t, pageview, mut d)
+            b.out.push_str(",\"product\":\"${path[1..]}\",\"price\":${basket / 100}.${basket % 100 / 10}}}")
+        }
+        if path == "/checkout" && !v.known {
+            let t = at + stay * 5 / 10
+            v.known = true
+            v.distinct = user.clone()
+            b.open("$$identify", t, mut d)
+            push_common(mut b.out, v, url, path, title, t, pageview, mut d)
+            b.out.push_str(",\"$$anon_distinct_id\":\"${v.device_id}\"},\"$$set\":{\"name\":\"$name\",\"email\":\"${name.ascii_lower_str()}$who@village.example\",\"village\":\"${["Whitby", "Bistrita", "Borgo Pass", "Purfleet", "Hoorn"][who % 5]}\"},\"$$set_once\":{\"$$initial_referring_domain\":\"${SOURCES[source].1}\",\"$$initial_pathname\":\"${v.entry}\"}}")
+        }
+        if path == "/checkout" && d.chance(640) {
+            let t = at + stay * 9 / 10
+            b.open("order paid", t, mut d)
+            push_common(mut b.out, v, url, path, title, t, pageview, mut d)
+            b.out.push_str(",\"amount\":${basket / 100}.${basket % 100 / 10},\"currency\":\"EUR\",\"plan\":\"${["single", "single", "village"][d.below(3)]}\"}}")
+            basket = 0
+        }
+        at += stay
+        let next = if basket > 0 && page != 10 && d.chance(480) { 10 } else if page == 10 && d.chance(700) { 11 } else { d.pick([80, 120, 110, 120, 70, 50, 110, 60, 60, 40, 0, 0]) }
+        if step + 1 == pages && page == 10 && basket > 0 && d.chance(650) { next = 11 }
+        if step + 1 == pages || !d.chance(930) {
+            b.open("$$pageleave", at, mut d)
+            push_common(mut b.out, v, url, path, title, at, pageview, mut d)
+            b.out.push_str(",\"$$prev_pageview_pathname\":\"$path\",\"$$prev_pageview_duration\":${stay / 1000}.${stay % 1000 / 100},\"$$prev_pageview_max_scroll_percentage\":0.${20 + d.below(79)}}}")
+            break
+        }
+        page = next
+    }
+}
+
+/// Makes about this many events, spread over the days before `end`.
+pub fn make_demo(events: u64, days: u64, end: i64, seed: u64) needs { Visitors, std.tasks.Tasks } {
+    let start = end - days.to_i64() * DAY_MS
+    let sum: u64 = 0
+    let hours = days * 24
+    for h in 0..hours { sum += weight(start + h.to_i64() * 3_600_000, start, end) }
+    // A visit is between five and six events.
+    let visits = events * 100 / 560
+    let visitors = std.num.max(visits * 58 / 100, 10)
+    // Day by day, so that events come in more or less in order.
+    let h: u64 = 0
+    while h < hours {
+        let day = std.num.min(24, hours - h)
+        std.tasks.for_n_unordered(day, std.num.max(std.tasks.Tasks.width(), 1), { i =>
+            let at = start + (h + i).to_i64() * 3_600_000
+            let w = weight(at, start, end)
+            // The part after the dot has a chance to become one more visit.
+            let exact = visits * w * 1000 / sum
+            let n = exact / 1000 + (if std.hash.mix64(at.to_u64() ^ seed) % 1000 < exact % 1000 { 1 } else { 0 })
+            if n > 0 { hour(at, n, seed, visitors) }
+        })
+        h += day
+    }
+}
+
+/// Visitors of this very server, without a network in between.
+pub layer Visitors.Here(end: i64): Visitors needs { Store } {
+    fn send(body: [u8]) { let _: Option<Added> = try Store.add(body, Arrival { now: end, trusted: true }, false) }
+}
+
+/// Visitors whose requests are written to the terminal, one on a line.
+pub layer Visitors.Print: Visitors needs { std.sys.Stdio } {
+    let turn: Shared<Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn send(body: [u8]) {
+        std.sync.Shared.with_mutex(turn, { mut n =>
+            std.sys.Stdio.write_out(body) ?? ()
+            std.sys.Stdio.write_out("\n") ?? ()
+            n += 1
+        })
+    }
+}

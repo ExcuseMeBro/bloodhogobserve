@@ -1,0 +1,94 @@
+/// How long visits last, and how many people leave at once. A visit can be spread over several parts, so this
+/// first looks at the visits within each part, and then puts the pieces of each visit together.
+namespace bloodstat
+
+pub struct VisitStats {
+    pub visits: u64 = 0
+    /// Visits with one page view at most.
+    pub bounces: u64 = 0
+    pub ms: f64 = 0.0
+}
+
+/// The average length in seconds.
+pub fn VisitStats.average(s: VisitStats) -> f64 { if s.visits == 0 { 0.0 } else { s.ms / s.visits.to_f64() / 1000.0 } }
+pub fn VisitStats.bounce(s: VisitStats) -> f64 { if s.visits == 0 { 0.0 } else { s.bounces.to_f64() / s.visits.to_f64() } }
+
+/// What one part has of one visit: its number, its first and last moment, and its page views.
+@derive(Copy)
+priv struct Bit { visit: u32, views: u32, first: i64, last: i64 }
+
+@overflow(wrap)
+priv fn bits_of(part: Part, sel: [u16]) -> Vec<Bit> {
+    let visits = part.cols[1]
+    if visits.codes.len() == 0 { return [] }
+    let n = visits.values()
+    let first: Vec<i64> = Vec.filled(n + 1, 0)
+    let last: Vec<i64> = Vec.filled(n + 1, 0)
+    let views: Vec<u32> = Vec.filled(n + 1, 0)
+    let there: Vec<bool> = Vec.filled(n + 1, false)
+    // The code of the page view in this part.
+    let view: u16 = 0
+    for code in 1..part.cols[0].values() + 1 { if std.bytes.eq(part.cols[0].entry(code), "s$$pageview") { view = code.to_u16() } }
+    for r in sel {
+        let row = r.to_u64()
+        let v = visits.codes[row].to_u64()
+        if v == 0 { continue }
+        // Rows are sorted by time, so the first one seen is the first moment.
+        let t = part.time(row)
+        if !there[v] {
+            there[v] = true
+            first[v] = t
+        }
+        last[v] = t
+        if view != 0 && part.cols[0].codes[row] == view { views[v] = views[v] + 1 }
+    }
+    let out: Vec<Bit> = []
+    for v in 1..n + 1 { if there[v] { out.push(Bit { visit: visits.numbers[v - 1], views: views[v], first: first[v], last: last[v] }) } }
+    out
+}
+
+/// The visits in some rows of a part.
+priv fn visits_in(part: Part, sel: [u16]) -> Vec<u32> {
+    let visits = part.cols[1]
+    if visits.codes.len() == 0 { return [] }
+    let there: Vec<bool> = Vec.filled(visits.values() + 1, false)
+    for r in sel { there[visits.codes[r.to_u64()].to_u64()] = true }
+    [visits.numbers[v - 1] for v in 1..there.len() if there[v]]
+}
+
+/// Looks at all visits that have an event for which the filter holds, such as `WHERE timestamp >= …`. With a filter
+/// on a page or a source these are whole visits, also what happened on other pages.
+pub fn visit_stats(filter: str, now: i64) -> VisitStats needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let made: Option<Plan> = try plan_for(filter, [".event", "$$session_id"], now)
+    let .Some(p) = move made else { return VisitStats {} }
+    let look = Store.look(p.keys, p.from, p.to, Extras {})
+    let bits: Vec<(Vec<Bit>, Vec<u32>)> = std.tasks.par_map_dynamic(look.plans, 1, { plan =>
+        let loaded: Option<Part> = try plan.load(Extras {})
+        if loaded is .Some(part) { (bits_of(part, p.in_time(part)), if p.is_picky() { visits_in(part, p.choose(part)) } else { [] }) } else { ([], []) }
+    })
+    for h in look.hot { bits.push((bits_of(h, p.in_time(h)), if p.is_picky() { visits_in(h, p.choose(h)) } else { [] })) }
+    let (_, count) = People.counts()
+    let wanted: Vec<bool> = Vec.filled(count, !p.is_picky())
+    for (_, list) in bits { for v in list { if v.to_u64() < count { wanted[v.to_u64()] = true } } }
+    // For each visit, by its number: page views, first moment and last moment.
+    let views: Vec<u32> = Vec.filled(count, 0)
+    let first: Vec<i64> = Vec.filled(count, std.i64.MAX)
+    let last: Vec<i64> = Vec.filled(count, 0)
+    for (list, _) in bits {
+        for b in list {
+            let i = b.visit.to_u64()
+            if i >= count { continue }
+            first[i] = std.num.min(first[i], b.first)
+            last[i] = std.num.max(last[i], b.last)
+            views[i] += b.views
+        }
+    }
+    let s = VisitStats {}
+    for i in 0..count {
+        if first[i] == std.i64.MAX || !wanted[i] { continue }
+        s.visits += 1
+        s.ms += (last[i] - first[i]).to_f64()
+        if views[i] <= 1 { s.bounces += 1 }
+    }
+    s
+}

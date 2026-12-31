@@ -1,0 +1,249 @@
+/// The newest events, in memory and in columns. When it is full it becomes a part file.
+namespace bloodstat
+
+/// A table with this many events is full.
+pub const PART_ROWS: u64 = 60_000
+/// A table never has more, not even after a large request, so a value's number always fits in 16 bits.
+pub const MAX_ROWS: u64 = 65_534
+/// A part with this many different properties, or bytes of values, is closed early, to keep memory small.
+const PART_COLUMNS: u64 = 1_500
+const PART_BYTES: u64 = 64_000_000
+/// A request that names more properties than this, together with those in the table, is refused.
+pub const MAX_COLUMNS: u64 = 5_000
+/// A column can number this many values with 16 bits.
+const MAX_VALUES: u32 = 65_535
+
+/// Columns that every part has, in this order. The dot keeps them apart from properties with that name.
+pub const COL_EVENT: u64 = 0
+pub const COL_PERSON: u64 = 1
+pub const COL_SESSION: u64 = 2
+pub const FIXED_COLUMNS: [str; 3] = [".event", ".distinct_id", "$$session_id"]
+
+/// What to do with the values of a property when an event comes in.
+@derive(Copy, Eq)
+pub enum Role { Keep, Drop, Token, Person, Anon, Alias, Errors, Merge }
+
+/// Properties that only help PostHog find faults in its own SDK, or that say something twice.
+priv fn role_of(key: str) -> Role {
+    match key {
+        "token" | "$$token" => .Token
+        "distinct_id" => .Person
+        "$$anon_distinct_id" => .Anon
+        "alias" => .Alias
+        "$$exception_list" => .Errors
+        "$$set" | "$$set_once" => .Merge
+        "$$insert_id" | "$$time" | "$$lib_rate_limit_remaining_tokens" | "$$initialization_time" | "$$config_defaults" | "$$sdk_dist_channel"
+        | "$$configured_session_timeout_ms" | "$$autocapture_disabled_server_side" | "$$web_vitals_enabled_server_side"
+        | "$$web_vitals_allowed_metrics" | "$$dead_clicks_enabled_server_side" | "$$exception_capture_enabled_server_side" => .Drop
+        _ => if key.starts_with("$$sdk_debug_") || key.starts_with("$$debug_") { .Drop } else { .Keep }
+    }
+}
+
+pub struct Column {
+    /// The name of the property, as it is written in JSON.
+    pub key: str
+    pub dict: Dict = Dict {}
+    /// The number of each row's value. Rows past the end have none.
+    pub codes: Vec<u16> = []
+    /// The global number of each value, for people and sessions only.
+    pub numbers: Vec<u32> = []
+    pub role: Role = .Keep
+    priv last: u16 = 0
+    /// The column that came after this one in the event before.
+    priv next: u32 = 0
+}
+
+pub struct Hot {
+    /// When each event happened, in milliseconds since 1970.
+    pub ts: Vec<i64> = []
+    pub uuids: Vec<u8> = []
+    pub cols: Vec<Column> = []
+    /// Bytes of all values together.
+    pub size: u64 = 0
+    pub seed: u64 = 0
+    /// A number that no other table has, for the ids of events that come without one.
+    pub salt: u64 = 0
+    /// How many of those ids there are.
+    pub made: u64 = 0
+    /// Some column has more values than it can number. The request that did this has to go.
+    pub over: bool = false
+    priv by_key: Map<str, u32> = Map.new()
+}
+
+/// How a table was before a request, to go back to.
+pub struct Mark { rows: u64, size: u64, made: u64, values: Vec<u32> }
+
+pub fn Hot.new(seed: u64) -> Hot {
+    let t = Hot { seed }
+    for key in FIXED_COLUMNS { let _ = t.add_column(key.clone()) }
+    t
+}
+
+@inline
+pub fn Hot.rows(t: Hot) -> u64 { t.ts.len() }
+
+pub fn Hot.is_full(t: Hot) -> bool { t.ts.len() >= PART_ROWS || t.cols.len() >= PART_COLUMNS || t.size >= PART_BYTES }
+
+priv fn Hot.add_column(mut t: Hot, move key: str) -> u64 {
+    let i = t.cols.len()
+    t.by_key.insert(key.clone(), i.to_u32())
+    let role = role_of(key)
+    t.cols.push(Column { key, role })
+    i
+}
+
+/// The column for a property. Events of one kind name their properties in the same order, so the
+/// column after `prev` is nearly always the one that came after it last time.
+pub fn Hot.column(mut t: Hot, prev: u64, key: [u8]) -> u64 {
+    let guess = t.cols[prev].next.to_u64()
+    // The columns with a dot are ours. A property with such a name gets another one.
+    if guess >= COL_SESSION && std.bytes.eq(t.cols[guess].key, key) { return guess }
+    let name = std.json.key_str(key) ?? std.text.from_utf8_lossy(key)
+    if name.starts_with(".") { name = ".$name" }
+    let at = match t.by_key.lookup(name) {
+        .Some(i) => i.to_u64()
+        .None => t.add_column(move name)
+    }
+    t.cols[prev].next = at.to_u32()
+    at
+}
+
+/// Starts the row of an event. Its values follow with `put`.
+pub fn Hot.begin(mut t: Hot, ts: i64, uuid: [u8]) {
+    t.ts.push(ts)
+    t.uuids.push_bytes(uuid)
+}
+
+/// Sets a value of the newest row. Returns whether the value is new in this column.
+@overflow(wrap)
+pub fn Hot.put(mut t: Hot, col: u64, tag: u8, text: [u8]) -> bool {
+    let row = t.ts.len() - 1
+    let had = t.cols[col].dict.len()
+    let last = t.cols[col].last
+    let code = if last != 0 && t.cols[col].dict.is(last.to_u64(), tag, text) {
+        last
+    } else {
+        let n = t.cols[col].dict.intern(tag, text, t.seed)
+        if n > MAX_VALUES { t.over = true }
+        if n > MAX_VALUES { 0 } else { n.to_u16() }
+    }
+    t.cols[col].last = code
+    let n = t.cols[col].codes.len()
+    if n == row {
+        t.cols[col].codes.push(code)
+    } else if n > row {
+        t.cols[col].codes[row] = code
+    } else {
+        pad(mut t.cols[col].codes, row)
+        t.cols[col].codes.push(code)
+    }
+    let is_new = t.cols[col].dict.len() != had
+    if is_new { t.size += text.len() + 16 }
+    is_new
+}
+
+/// Takes the newest events out again, down to `rows`. Their values may stay in the tables, unused.
+pub fn Hot.truncate(mut t: Hot, rows: u64) {
+    t.ts.truncate(rows)
+    t.uuids.truncate(rows * 16)
+    for c in mut t.cols {
+        c.codes.truncate(rows)
+        c.last = 0
+    }
+}
+
+pub fn Hot.mark(t: Hot) -> Mark { Mark { rows: t.rows(), size: t.size, made: t.made, values: [c.dict.len().to_u32() for c in t.cols] } }
+
+/// Goes back to how the table was: without the events, the properties and the values that came after.
+pub fn Hot.undo(mut t: Hot, m: Mark) {
+    t.truncate(m.rows)
+    let cols = m.values.len()
+    while t.cols.len() > cols {
+        let last = t.cols.len() - 1
+        let _ = t.by_key.remove(t.cols[last].key.clone())
+        t.cols.truncate(last)
+    }
+    for i in 0..cols {
+        if t.cols[i].next.to_u64() >= cols { t.cols[i].next = 0 }
+        t.cols[i].dict.cut(m.values[i].to_u64())
+        t.cols[i].numbers.truncate(m.values[i].to_u64())
+    }
+    t.size = m.size
+    t.made = m.made
+    t.over = false
+}
+
+/// Takes rows out of the middle. `gone` says which, in order.
+pub fn Hot.leave_out(mut t: Hot, gone: [u64]) {
+    if gone.len() == 0 { return }
+    let stay: Vec<u64> = []
+    let k: u64 = 0
+    for r in gone[0]..t.rows() { if k < gone.len() && gone[k] == r { k += 1 } else { stay.push(r) } }
+    for i in 0..t.cols.len() {
+        let n = gone[0]
+        for r in stay {
+            if r >= t.cols[i].codes.len() { break }
+            t.cols[i].codes[n] = t.cols[i].codes[r]
+            n += 1
+        }
+        t.cols[i].codes.truncate(n)
+        t.cols[i].last = 0
+    }
+    for k in 0..stay.len() {
+        t.ts[gone[0] + k] = t.ts[stay[k]]
+        for j in 0..16u64 { t.uuids[(gone[0] + k) * 16 + j] = t.uuids[stay[k] * 16 + j] }
+    }
+    t.ts.truncate(gone[0] + stay.len())
+    t.uuids.truncate((gone[0] + stay.len()) * 16)
+}
+
+/// Fills up with "no value" until there are `len` rows.
+pub fn pad(mut codes: Vec<u16>, len: u64) {
+    codes.reserve(len - codes.len())
+    while codes.len() < len { codes.push(0) }
+}
+
+priv fn add_row(mut t: Hot, name: str, n: u64) {
+    t.begin(n.to_i64(), [0; 16])
+    let _ = t.put(COL_EVENT, TAG_STR, name)
+    let c = t.column(COL_EVENT, "n")
+    let _ = t.put(c, TAG_NUM, "$n")
+    if n % 2 == 0 {
+        let even = t.column(c, "even$n")
+        let _ = t.put(even, TAG_BOOL, "true")
+    }
+}
+
+test "going back leaves nothing of a request, and rows can go from the middle" {
+    let t = Hot.new(1)
+    for i in 0..5u64 { add_row(mut t, "a", i) }
+    let before = t.mark()
+    let size = t.size
+    for i in 5..9u64 { add_row(mut t, "b$i", i) }
+    t.undo(before)
+    assert t.rows() == 5 && t.size == size && t.cols.len() == 7 && t.cols[COL_EVENT].dict.len() == 1
+    add_row(mut t, "c", 9)
+    assert t.cols[COL_EVENT].codes == [1, 1, 1, 1, 1, 2] && entry_text(t.cols[3].dict.entry(6)) == "9"
+    t.leave_out([1, 4])
+    assert t.ts == [0, 2, 3, 9] && t.cols[COL_EVENT].codes == [1, 1, 1, 2] && t.cols[3].codes == [1, 3, 4, 6] && t.uuids.len() == 64
+    // More values than a column can number.
+    for i in 0..66_000u64 { let _ = t.put(3, TAG_NUM, "$i") }
+    assert t.over
+}
+
+test "rows line up when some events miss a property" {
+    let t = Hot.new(1)
+    let uuid: [u8; 16] = [0; 16]
+    for i in 0..10u64 {
+        t.begin(i.to_i64(), uuid)
+        let _ = t.put(COL_EVENT, TAG_STR, "$$pageview")
+        if i % 4 == 3 {
+            let c = t.column(COL_EVENT, "plan")
+            let _ = t.put(c, TAG_STR, if i == 3 { "free" } else { "pro" })
+        }
+    }
+    let plan = t.column(0, "plan")
+    assert plan == 3
+    assert t.cols[plan].codes == [0, 0, 0, 1, 0, 0, 0, 2]
+    assert t.cols[COL_EVENT].codes.len() == 10 && t.cols[COL_EVENT].dict.len() == 1
+}

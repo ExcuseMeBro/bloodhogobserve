@@ -1,0 +1,810 @@
+/// The SQL people and agents ask questions in. It is a part of HogQL, which is a part of ClickHouse SQL.
+namespace bloodstat
+
+pub struct SqlError {
+    pub why: str
+    /// Where in the text it went wrong.
+    pub at: u64 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Field { Event, Time, DistinctId, Person, Session, Uuid, Millis }
+
+pub enum Expr {
+    Lit(Value)
+    Field(Field)
+    /// A property of the event.
+    Prop(str)
+    /// The latest value of a property of the person.
+    PersonProp(str)
+    /// A name that has a meaning in this question only: an alias, or a column of the question inside.
+    Name(str)
+    Call { f: Func, args: Vec<Expr> }
+    Agg { f: Agg, args: Vec<Expr>, only: Vec<Expr>, param: f64 }
+    Star
+    /// After planning: a value the rows were grouped by, a number that was counted, a loaded column.
+    Group(u64)
+    Total(u64)
+    Column(u64)
+}
+
+@derive(Copy, Eq)
+pub enum Func {
+    And, Or, Not, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Neg, In, NotIn, Like, NotLike, ILike, NotILike, Match,
+    IsNull, IsNotNull, If, MultiIf, Coalesce, NullIf, Empty, NotEmpty,
+    ToText, ToNum, ToInt, ToDate, ToTime, StartOf, Truncate, HourOf, MinuteOf, WeekdayOf, DayOf, MonthOf, YearOf, DateDiff, Unix, UnixMilli, Span,
+    Now, Today, Yesterday,
+    Lower, Upper, Length, Concat, Substring, Replace, ReplaceOne, Trim, StartsWith, EndsWith, Position, Domain, BareDomain, Path, CutQuery, CutAll, Split,
+    Round, Floor, Ceil, Abs, Sqrt, Log, Least, Greatest, IntDiv, Pow, Json
+}
+
+@derive(Copy, Eq)
+pub enum Agg { Count, Uniq, Sum, Avg, Min, Max, Any, ArgMax, ArgMin, Quantile, List, UniqList }
+
+pub struct Item { pub expr: Expr, pub name: str }
+
+/// `Nothing` is a question without FROM, which has one row.
+pub enum Source { Events, Sub(Box<Query>), Table(str), Nothing }
+
+pub struct Query {
+    pub items: Vec<Item> = []
+    pub from: Source = .Events
+    pub filter: Option<Expr> = .None
+    pub groups: Vec<Expr> = []
+    pub having: Option<Expr> = .None
+    /// What to sort by, and whether the largest comes first.
+    pub order: Vec<(Expr, bool)> = []
+    pub limit: Option<u64> = .None
+    pub offset: u64 = 0
+    pub distinct: bool = false
+}
+
+@derive(Eq)
+priv enum Tok { Word(str), Quoted(str), Text(str), Num(f64), Sym(str), End }
+
+priv struct Lexed { tok: Tok, at: u64, end: u64 }
+
+priv fn lex(s: str) -> Vec<Lexed> fails { SqlError } {
+    let b: [u8] = s
+    let out: Vec<Lexed> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let at = i
+        if c == ' ' || c == '\n' || c == '\t' || c == '\r' || c == ';' {
+            i += 1
+        } else if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+        } else if is_word_start(c) {
+            while i < b.len() && (is_word_start(b[i]) || (b[i] >= '0' && b[i] <= '9')) { i += 1 }
+            out.push(Lexed { tok: .Word(s[at..i].clone()), at, end: i })
+        } else if c >= '0' && c <= '9' || (c == '.' && i + 1 < b.len() && b[i + 1] >= '0' && b[i + 1] <= '9') {
+            while i < b.len() && (b[i] >= '0' && b[i] <= '9' || b[i] == '.' || b[i] == '_') { i += 1 }
+            if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                i += 1
+                if i < b.len() && (b[i] == '-' || b[i] == '+') { i += 1 }
+                while i < b.len() && b[i] >= '0' && b[i] <= '9' { i += 1 }
+            }
+            let digits = s[at..i].clone()
+            let x = std.num.parse_f64(digits.replace("_", "")) ?? fail SqlError { why: "This isn't a number: $digits", at }
+            out.push(Lexed { tok: .Num(x), at, end: i })
+        } else if c == '\'' || c == '"' || c == '`' {
+            let text = std.bytes.Bytes.new()
+            i += 1
+            loop {
+                if i >= b.len() { fail SqlError { why: "A quote is opened here and never closed.", at } }
+                if b[i] == '\\' && i + 1 < b.len() {
+                    // LIKE needs to see that this isn't any letter: 'a\_b'.
+                    if b[i + 1] == '_' || b[i + 1] == '%' { text.push_byte('\\') }
+                    text.push_byte(match b[i + 1] { 'n' => '\n', 't' => '\t', x => x })
+                    i += 2
+                } else if b[i] == c {
+                    if i + 1 < b.len() && b[i + 1] == c {
+                        text.push_byte(c)
+                        i += 2
+                    } else {
+                        i += 1
+                        break
+                    }
+                } else {
+                    text.push_byte(b[i])
+                    i += 1
+                }
+            }
+            let t = std.bytes.Bytes.into_str_lossy(move text)
+            out.push(Lexed { tok: if c == '\'' { .Text(move t) } else { .Quoted(move t) }, at, end: i })
+        } else {
+            let two = if i + 2 <= b.len() { std.text.from_utf8_lossy(b[i..i + 2]) } else { "" }
+            i += if two == "<=" || two == ">=" || two == "!=" || two == "<>" || two == "==" || two == "||" || two == "::" { 2 } else { 1 }
+            let sym = std.text.from_utf8_lossy(b[at..i])
+            if !"()[],.*+-/%=<>".contains(sym) && sym.len() == 1 { fail SqlError { why: "This sign has no meaning here: $sym", at } }
+            out.push(Lexed { tok: .Sym(move sym), at, end: i })
+        }
+    }
+    out.push(Lexed { tok: .End, at: b.len(), end: b.len() })
+    out
+}
+
+priv fn is_word_start(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || c == '$' || c >= 128 }
+
+priv struct Parser {
+    text: str
+    toks: Vec<Lexed>
+    i: u64 = 0
+    /// Names for the table that people put before a column, such as `e` in `e.event`.
+    tables: Vec<str> = []
+    depth: u64 = 0
+}
+
+/// Reads one question.
+pub fn parse_sql(text: str) -> Query fails { SqlError } {
+    let p = Parser { text: text.clone(), toks: lex(text)? }
+    let q = p.query()?
+    if !(p.toks[p.i].tok is .End) { fail p.wrong("I expected the question to end here") }
+    q
+}
+
+/// Reads one expression, such as a filter.
+pub fn parse_expr(text: str) -> Expr fails { SqlError } {
+    let p = Parser { text: text.clone(), toks: lex(text)? }
+    let e = p.expr(0)?
+    if !(p.toks[p.i].tok is .End) { fail p.wrong("I expected this to end here") }
+    e
+}
+
+priv fn Parser.wrong(p: Parser, why: str) -> SqlError {
+    let l = p.toks[p.i]
+    let found = if l.tok is .End { "the end" } else { "`${p.text[l.at..l.end]}`" }
+    SqlError { why: "$why, but found $found.", at: l.at }
+}
+
+priv fn Parser.is_word(p: Parser, w: str) -> bool { p.word_at(p.i, w) }
+
+priv fn Parser.word_at(p: Parser, i: u64, w: str) -> bool {
+    if i >= p.toks.len() { return false }
+    p.toks[i].tok is .Word(x) && x.eq_ignore_ascii_case(w)
+}
+
+priv fn Parser.is_sym(p: Parser, s: str) -> bool { p.toks[p.i].tok is .Sym(x) && x == s }
+
+priv fn Parser.take_word(mut p: Parser, w: str) -> bool {
+    let yes = p.is_word(w)
+    if yes { p.i += 1 }
+    yes
+}
+
+priv fn Parser.take_sym(mut p: Parser, s: str) -> bool {
+    let yes = p.is_sym(s)
+    if yes { p.i += 1 }
+    yes
+}
+
+priv fn Parser.need_word(mut p: Parser, w: str) fails { SqlError } { if !p.take_word(w) { fail p.wrong("I expected $w") } }
+priv fn Parser.need_sym(mut p: Parser, s: str) fails { SqlError } { if !p.take_sym(s) { fail p.wrong("I expected `$s`") } }
+
+priv fn Parser.query(mut p: Parser) -> Query fails { SqlError } {
+    p.depth += 1
+    if p.depth > 8 { fail p.wrong("There are too many questions inside each other") }
+    let q = Query {}
+    p.need_word("SELECT")?
+    q.distinct = p.take_word("DISTINCT")
+    // The names of tables come after the columns that use them.
+    let start = p.i
+    p.find_tables()
+    p.i = start
+    loop {
+        let at = p.toks[p.i].at
+        let e = p.expr(0)?
+        let end = p.toks[p.i - 1].end
+        let name = if p.take_word("AS") { p.name()? } else if p.toks[p.i].tok is .Word(w) && !is_clause(w) { p.name()? } else { title_of(e, p.text[at..end]) }
+        q.items.push(Item { expr: e, name })
+        if !p.take_sym(",") { break }
+    }
+    if p.take_word("FROM") {
+        if p.take_sym("(") {
+            let inner = p.query()?
+            p.need_sym(")")?
+            q.from = .Sub(Box.new(move inner))
+        } else {
+            let table = p.name()?
+            q.from = match table.ascii_lower_str() { "events" => .Events, t => .Table(t.clone()) }
+        }
+        if p.take_word("AS") || (p.toks[p.i].tok is .Word(w) && !is_clause(w)) { let _ = p.name()? }
+    } else {
+        q.from = .Nothing
+    }
+    if p.take_word("WHERE") || p.take_word("PREWHERE") { q.filter = .Some(p.expr(0)?) }
+    if p.take_word("GROUP") {
+        p.need_word("BY")?
+        loop {
+            q.groups.push(p.expr(0)?)
+            if !p.take_sym(",") { break }
+        }
+    }
+    if p.take_word("HAVING") { q.having = .Some(p.expr(0)?) }
+    if p.take_word("ORDER") {
+        p.need_word("BY")?
+        loop {
+            let e = p.expr(0)?
+            let down = p.take_word("DESC")
+            if !down { let _ = p.take_word("ASC") }
+            if p.take_word("NULLS") && !p.take_word("LAST") { p.need_word("FIRST")? }
+            q.order.push((e, down))
+            if !p.take_sym(",") { break }
+        }
+    }
+    if p.take_word("LIMIT") {
+        q.limit = .Some(p.count()?)
+        if p.take_sym(",") {
+            q.offset = q.limit ?? 0
+            q.limit = .Some(p.count()?)
+        }
+    }
+    if p.take_word("OFFSET") { q.offset = p.count()? }
+    p.depth -= 1
+    q
+}
+
+/// Notes the short names of tables, as in `FROM events e`.
+priv fn Parser.find_tables(mut p: Parser) {
+    let deep: u64 = 0
+    p.tables.push("events")
+    while !(p.toks[p.i].tok is .End) {
+        if p.is_sym("(") { deep += 1 }
+        if p.is_sym(")") {
+            if deep == 0 { return }
+            deep -= 1
+        }
+        if deep == 0 && p.is_word("FROM") {
+            p.i += 1
+            if p.is_sym("(") {
+                let open: u64 = 0
+                loop {
+                    if p.is_sym("(") { open += 1 }
+                    if p.is_sym(")") { open -= 1 }
+                    if open == 0 || p.toks[p.i].tok is .End { break }
+                    p.i += 1
+                }
+            }
+            if p.toks[p.i].tok is .End { return }
+            p.i += 1
+            let _ = p.take_word("AS")
+            if p.toks[p.i].tok is .Word(w) && !is_clause(w) { p.tables.push(w.clone()) }
+            return
+        }
+        p.i += 1
+    }
+}
+
+priv fn is_clause(w: str) -> bool {
+    match w.ascii_upper_str() {
+        "FROM" | "WHERE" | "PREWHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "AS" | "ASC" | "DESC" | "AND" | "OR" | "NOT" | "IN" | "IS"
+        | "LIKE" | "ILIKE" | "BETWEEN" | "THEN" | "ELSE" | "END" | "WHEN" | "NULLS" | "UNION" | "JOIN" | "LEFT" | "INNER" => true
+        _ => false
+    }
+}
+
+priv fn Parser.name(mut p: Parser) -> str fails { SqlError } {
+    let name = match p.toks[p.i].tok {
+        .Word(w) => w.clone()
+        .Quoted(w) => w.clone()
+        .Text(w) => w.clone()
+        _ => fail p.wrong("I expected a name")
+    }
+    p.i += 1
+    name
+}
+
+priv fn Parser.count(mut p: Parser) -> u64 fails { SqlError } {
+    let n = if p.toks[p.i].tok is .Num(x) { x } else { fail p.wrong("I expected a number") }
+    p.i += 1
+    std.num.max(round_off(n, FAR), 0).to_u64()
+}
+
+/// What a column is called if nobody named it.
+priv fn title_of(e: Expr, text: str) -> str {
+    match e {
+        .Prop(k) | .PersonProp(k) => k.clone()
+        .Field(.Time) => "timestamp"
+        _ => text.trim()
+    }
+}
+
+/// Reads an expression. `least` is how tightly an operator has to bind to belong to it.
+priv fn Parser.expr(mut p: Parser, least: u64) -> Expr fails { SqlError } {
+    p.depth += 1
+    if p.depth > 60 { fail p.wrong("This is too deep") }
+    let left = p.start()?
+    loop {
+        let (f, power): (Func, u64) = match p.toks[p.i].tok {
+            .Word(w) => match w.ascii_upper_str() {
+                "OR" => (Func.Or, 1u64)
+                "AND" => (Func.And, 2)
+                "IS" => (Func.IsNull, 4)
+                "IN" => (Func.In, 4)
+                "LIKE" => (Func.Like, 4)
+                "ILIKE" => (Func.ILike, 4)
+                "BETWEEN" => (Func.Ge, 4)
+                "NOT" => (Func.Not, 4)
+                "DIV" => (Func.IntDiv, 6)
+                _ => break
+            }
+            .Sym(s) => match s {
+                "=" | "==" => (Func.Eq, 4)
+                "!=" | "<>" => (Func.Ne, 4)
+                "<" => (Func.Lt, 4)
+                "<=" => (Func.Le, 4)
+                ">" => (Func.Gt, 4)
+                ">=" => (Func.Ge, 4)
+                "||" => (Func.Concat, 5)
+                "+" => (Func.Add, 5)
+                "-" => (Func.Sub, 5)
+                "*" => (Func.Mul, 6)
+                "/" => (Func.Div, 6)
+                "%" => (Func.Mod, 6)
+                _ => break
+            }
+            _ => break
+        }
+        if power <= least { break }
+        if p.toks[p.i].tok is .Word(_) && power == 4 {
+            left = p.worded(move left)?
+            continue
+        }
+        p.i += 1
+        let right = p.expr(power)?
+        left = .Call { f, args: [move left, move right] }
+    }
+    p.depth -= 1
+    left
+}
+
+/// `IS NULL`, `[NOT] IN`, `[NOT] LIKE`, `[NOT] BETWEEN`.
+priv fn Parser.worded(mut p: Parser, move left: Expr) -> Expr fails { SqlError } {
+    if p.take_word("IS") {
+        let not = p.take_word("NOT")
+        p.need_word("NULL")?
+        return .Call { f: if not { .IsNotNull } else { .IsNull }, args: [move left] }
+    }
+    let not = p.take_word("NOT")
+    if p.take_word("IN") {
+        let args: Vec<Expr> = [move left]
+        if p.take_sym("(") {
+            loop {
+                if p.is_word("SELECT") { fail p.wrong("I can't look in another question here yet") }
+                args.push(p.expr(0)?)
+                if !p.take_sym(",") { break }
+            }
+            p.need_sym(")")?
+        } else if p.take_sym("[") {
+            loop {
+                args.push(p.expr(0)?)
+                if !p.take_sym(",") { break }
+            }
+            p.need_sym("]")?
+        } else {
+            args.push(p.expr(4)?)
+        }
+        return .Call { f: if not { .NotIn } else { .In }, args }
+    }
+    if p.take_word("LIKE") {
+        let right = p.expr(4)?
+        return .Call { f: if not { .NotLike } else { .Like }, args: [move left, move right] }
+    }
+    if p.take_word("ILIKE") {
+        let right = p.expr(4)?
+        return .Call { f: if not { .NotILike } else { .ILike }, args: [move left, move right] }
+    }
+    if p.take_word("BETWEEN") {
+        let low = p.expr(4)?
+        p.need_word("AND")?
+        let high = p.expr(4)?
+        let a: Expr = .Call { f: .Ge, args: [left.clone(), move low] }
+        let b: Expr = .Call { f: .Le, args: [move left, move high] }
+        let both: Expr = .Call { f: .And, args: [move a, move b] }
+        return if not { .Call { f: .Not, args: [move both] } } else { both }
+    }
+    fail p.wrong("I expected IN, LIKE or BETWEEN")
+}
+
+priv fn Parser.start(mut p: Parser) -> Expr fails { SqlError } {
+    let e = p.simple()?
+    loop {
+        if p.take_sym("::") {
+            let kind = p.name()?
+            e = cast(move e, kind) ?? fail p.wrong("I don't know the type $kind")
+        } else if p.is_sym("[") || p.is_sym(".") {
+            // A value inside JSON, as in properties.address.city or properties['address']['city'].
+            if !(e is .Prop(_) | .PersonProp(_) | .Call { f: .Json, .. } | .Name(_)) { break }
+            let dot = p.take_sym(".")
+            if !dot { p.need_sym("[")? }
+            let key: Expr = if p.toks[p.i].tok is .Num(n) { .Lit(.Num(n)) } else { .Lit(.Text(p.toks_name()?)) }
+            if p.toks[p.i].tok is .Num(_) { p.i += 1 }
+            if !dot { p.need_sym("]")? }
+            e = .Call { f: .Json, args: [move e, move key] }
+        } else {
+            break
+        }
+    }
+    e
+}
+
+priv fn Parser.toks_name(mut p: Parser) -> str fails { SqlError } { p.name()? }
+
+priv fn cast(move e: Expr, kind: str) -> Option<Expr> {
+    let k = kind.ascii_lower_str()
+    let f: Func = if k.starts_with("int") || k.starts_with("uint") || k == "bigint" { .ToInt } else if k.starts_with("float") || k == "double" || k.starts_with("decimal") || k == "numeric" { .ToNum } else if k == "date" { .ToDate } else if k.starts_with("datetime") || k == "timestamp" { .ToTime } else if k == "string" || k == "text" || k == "varchar" { .ToText } else { return .None }
+    .Some(.Call { f, args: [move e] })
+}
+
+priv fn Parser.simple(mut p: Parser) -> Expr fails { SqlError } {
+    if p.take_sym("(") {
+        if p.is_word("SELECT") { fail p.wrong("I can't use another question as a value yet") }
+        let e = p.expr(0)?
+        p.need_sym(")")?
+        return e
+    }
+    if p.take_sym("-") {
+        let e = p.expr(6)?
+        return .Call { f: .Neg, args: [move e] }
+    }
+    if p.take_sym("+") { return p.expr(6)? }
+    if p.take_sym("*") { return .Star }
+    let word = match p.toks[p.i].tok {
+        .Num(x) => {
+            p.i += 1
+            return .Lit(.Num(x))
+        }
+        .Text(t) => {
+            let v: Value = .Text(t.clone())
+            p.i += 1
+            return .Lit(move v)
+        }
+        .Quoted(t) => {
+            let name = t.clone()
+            p.i += 1
+            return p.column(move name)?
+        }
+        .Word(w) => w.clone()
+        _ => fail p.wrong("I expected a value")
+    }
+    let next_is_call = p.i + 1 < p.toks.len() && p.toks[p.i + 1].tok == .Sym("(")
+    let upper = word.ascii_upper_str()
+    if is_clause(word) && upper != "NOT" { fail p.wrong("I expected a value") }
+    p.i += 1
+    match upper {
+        "NOT" => {
+            let e = p.expr(3)?
+            return .Call { f: .Not, args: [move e] }
+        }
+        "NULL" => return .Lit(.Null)
+        "TRUE" => return .Lit(.Bool(true))
+        "FALSE" => return .Lit(.Bool(false))
+        "INTERVAL" => return p.interval()?
+        "CASE" => return p.case()?
+        "TODAY" if !next_is_call => return .Call { f: .Today, args: [] }
+        _ => {}
+    }
+    if next_is_call { return p.call(word)? }
+    p.column(move word)?
+}
+
+/// `INTERVAL 7 DAY`, or `INTERVAL '7 days'`.
+priv fn Parser.interval(mut p: Parser) -> Expr fails { SqlError } {
+    if p.toks[p.i].tok is .Text(t) {
+        let parts = t.trim().split(" ")
+        let n: Option<f64> = try std.num.parse_f64(parts[0])
+        if n is .Some(x) && parts.len() == 2 {
+            let unit: Expr = .Lit(.Text(parts[1].clone()))
+            p.i += 1
+            return .Call { f: .Span, args: [.Lit(.Num(x)), move unit] }
+        }
+        fail p.wrong("I expected something like '7 days'")
+    }
+    let n = p.expr(6)?
+    let unit = p.name()?
+    .Call { f: .Span, args: [move n, .Lit(.Text(move unit))] }
+}
+
+priv fn Parser.case(mut p: Parser) -> Expr fails { SqlError } {
+    let on: Option<Expr> = if p.is_word("WHEN") { .None } else { .Some(p.expr(0)?) }
+    let args: Vec<Expr> = []
+    while p.take_word("WHEN") {
+        let when = p.expr(0)?
+        args.push(if on is .Some(x) { .Call { f: .Eq, args: [x.clone(), move when] } } else { move when })
+        p.need_word("THEN")?
+        args.push(p.expr(0)?)
+    }
+    args.push(if p.take_word("ELSE") { p.expr(0)? } else { .Lit(.Null) })
+    p.need_word("END")?
+    .Call { f: .MultiIf, args }
+}
+
+/// A column by its name.
+priv fn Parser.column(mut p: Parser, move name: str) -> Expr fails { SqlError } {
+    // Leave out the name of the table.
+    if p.is_sym(".") && p.tables.contains(name) && name != "person" && name != "properties" {
+        p.i += 1
+        if p.take_sym("*") { return .Star }
+        name = p.name()?
+    }
+    match name.ascii_lower_str() {
+        "event" => return .Field(.Event)
+        "timestamp" => return .Field(.Time)
+        "distinct_id" => return .Field(.DistinctId)
+        "person_id" => return .Field(.Person)
+        "uuid" => return .Field(.Uuid)
+        "$$session_id" | "session_id" => return .Field(.Session)
+        "elements_chain" => return .Prop("$$elements_chain")
+        "properties" => {
+            if p.is_sym(".") || p.is_sym("[") {
+                let key = p.key()?
+                return property(move key)
+            }
+            return .Prop("*")
+        }
+        "person" => {
+            if p.take_sym(".") {
+                if p.is_word("id") {
+                    p.i += 1
+                    return .Field(.Person)
+                }
+                p.need_word("properties")?
+                return .PersonProp(p.key()?)
+            }
+            return .Field(.Person)
+        }
+        _ => {}
+    }
+    if name.starts_with("$$") { return property(move name) }
+    .Name(move name)
+}
+
+/// `.key` or `['key']`.
+priv fn Parser.key(mut p: Parser) -> str fails { SqlError } {
+    if p.take_sym(".") { return p.name()? }
+    p.need_sym("[")?
+    let key = p.name()?
+    p.need_sym("]")?
+    key
+}
+
+priv fn property(move key: str) -> Expr {
+    if key == "$$session_id" { return .Field(.Session) }
+    if key == "distinct_id" { return .Field(.DistinctId) }
+    .Prop(if key.starts_with(".") { ".$key" } else { key })
+}
+
+/// A function and what is between its parentheses.
+priv fn Parser.call(mut p: Parser, name: str) -> Expr fails { SqlError } {
+    let low = name.ascii_lower_str()
+    let at = p.toks[p.i - 1].at
+    p.need_sym("(")?
+    // extract(hour FROM timestamp)
+    if low == "extract" && p.i + 1 < p.toks.len() && p.word_at(p.i + 1, "FROM") {
+        let unit = p.name()?.ascii_lower_str()
+        p.i += 1
+        let e = p.expr(0)?
+        p.need_sym(")")?
+        let f: Func = match unit { "hour" => .HourOf, "minute" => .MinuteOf, "day" => .DayOf, "month" => .MonthOf, "year" => .YearOf, "dow" => .WeekdayOf, _ => fail SqlError { why: "I can't take the $unit of a time.", at } }
+        return .Call { f, args: [move e] }
+    }
+    if low == "cast" {
+        let e = p.expr(0)?
+        if !p.take_word("AS") { p.need_sym(",")? }
+        let kind = p.name()?
+        p.need_sym(")")?
+        return cast(move e, kind) ?? fail SqlError { why: "I don't know the type $kind.", at }
+    }
+    let distinct = p.take_word("DISTINCT")
+    let args: Vec<Expr> = []
+    if !p.is_sym(")") {
+        loop {
+            args.push(p.expr(0)?)
+            if !p.take_sym(",") { break }
+        }
+    }
+    p.need_sym(")")?
+    if aggregate(low) is .Some((f, has_if, fixed)) {
+        let param = fixed
+        let n = args.len()
+        // quantile(0.9)(x)
+        if f == .Quantile && p.is_sym("(") {
+            if args.len() == 1 && args[0] is .Lit(.Num(x)) { param = x } else { fail SqlError { why: "quantile needs a number between 0 and 1, as in quantile(0.9)(x).", at } }
+            p.i += 1
+            args = [p.expr(0)?]
+            if has_if {
+                p.need_sym(",")?
+                args.push(p.expr(0)?)
+            }
+            p.need_sym(")")?
+            n = args.len()
+        }
+        let only: Vec<Expr> = []
+        if has_if {
+            if n == 0 { fail SqlError { why: "$name needs a condition.", at } }
+            only.push(args.pop() ?? .Star)
+        }
+        if low.starts_with("anylast") && args.len() == 1 { args.push(.Field(.Time)) }
+        let kind: Agg = if f == .Count && distinct { .Uniq } else { f }
+        if kind == .Count && args.len() == 1 && args[0] is .Star { args = [] }
+        let need: u64 = match kind { .Count => args.len(), .ArgMax | .ArgMin => 2, .Uniq => std.num.max(args.len(), 1), _ => 1 }
+        if args.len() != need { fail SqlError { why: "$name needs ${if need == 1 { "one value" } else { "$need values" }}.", at } }
+        return .Agg { f: kind, args, only, param }
+    }
+    if starts_at(low) is .Some(unit) {
+        if args.len() == 0 { fail SqlError { why: "$name needs a time.", at } }
+        let time = args[0].clone()
+        // Weeks start on Sunday, as in PostHog, unless a second value says Monday.
+        let sunday = low == "tostartofweek" && !(args.len() > 1 && args[1] is .Lit(.Num(mode)) && mode.to_i64() % 2 == 1)
+        return .Call { f: .StartOf, args: [move time, .Lit(.Text(if sunday { "week from sunday" } else { unit.clone() }))] }
+    }
+    let .Some((f, least, most)) = function(low) else { fail SqlError { why: "I don't know the function $name.", at } }
+    if args.len() < least || args.len() > most { fail SqlError { why: "$name needs ${if least == most { "$least" } else { "$least to $most" }} values.", at } }
+    if low == "datetrunc" || low == "date_trunc" { args.reverse() }
+    if low == "tofloatorzero" || low == "tointorzero" { return .Call { f: .Coalesce, args: [.Call { f, args }, .Lit(.Num(0.0))] } }
+    // The moment itself, and not what the clock says. That matters in the night when the clock goes back.
+    if args.len() == 1 && args[0] is .Field(.Time) && f == .UnixMilli { return .Field(.Millis) }
+    if args.len() == 1 && args[0] is .Field(.Time) && f == .Unix { return .Call { f: .IntDiv, args: [.Field(.Millis), .Lit(.Num(1000.0))] } }
+    .Call { f, args }
+}
+
+priv fn aggregate(low: str) -> Option<(Agg, bool, f64)> {
+    let has_if = low.ends_with("if") && low != "if" && low != "multiif" && low != "nullif"
+    let base = if has_if { low[0..low.len() - 2].clone() } else { low.clone() }
+    let (f, param): (Agg, f64) = match base {
+        "count" => (.Count, 0.0)
+        "uniq" | "uniqexact" | "uniqhll12" | "uniqcombined" => (.Uniq, 0.0)
+        "sum" => (.Sum, 0.0)
+        "avg" => (.Avg, 0.0)
+        "min" => (.Min, 0.0)
+        "max" => (.Max, 0.0)
+        "any" | "any_value" => (.Any, 0.0)
+        "anylast" => (.ArgMax, 0.0)
+        "argmax" => (.ArgMax, 0.0)
+        "argmin" => (.ArgMin, 0.0)
+        "median" | "quantile" | "quantileexact" | "p50" => (.Quantile, 0.5)
+        "p75" => (.Quantile, 0.75)
+        "p90" => (.Quantile, 0.9)
+        "p95" => (.Quantile, 0.95)
+        "p99" => (.Quantile, 0.99)
+        "grouparray" | "array_agg" => (.List, 0.0)
+        "groupuniqarray" => (.UniqList, 0.0)
+        _ => return .None
+    }
+    .Some((f, has_if, param))
+}
+
+priv fn starts_at(low: str) -> Option<str> {
+    match low {
+        "tostartofminute" => .Some("minute")
+        "tostartoffiveminutes" | "tostartoffiveminute" => .Some("5 minutes")
+        "tostartoftenminutes" => .Some("10 minutes")
+        "tostartoffifteenminutes" => .Some("15 minutes")
+        "tostartofhour" => .Some("hour")
+        "tostartofday" => .Some("day")
+        "tostartofweek" | "tomonday" => .Some("week")
+        "tostartofmonth" => .Some("month")
+        "tostartofquarter" => .Some("quarter")
+        "tostartofyear" => .Some("year")
+        _ => .None
+    }
+}
+
+/// A function by its name in small letters, with the fewest and most values it takes.
+priv fn function(low: str) -> Option<(Func, u64, u64)> {
+    .Some(match low {
+        "and" => (Func.And, 2u64, 99u64)
+        "or" => (.Or, 2, 99)
+        "not" => (.Not, 1, 1)
+        "equals" => (.Eq, 2, 2)
+        "notequals" => (.Ne, 2, 2)
+        "less" => (.Lt, 2, 2)
+        "greater" => (.Gt, 2, 2)
+        "plus" => (.Add, 2, 2)
+        "minus" => (.Sub, 2, 2)
+        "multiply" => (.Mul, 2, 2)
+        "divide" => (.Div, 2, 2)
+        "modulo" | "mod" => (.Mod, 2, 2)
+        "intdiv" => (.IntDiv, 2, 2)
+        "like" => (.Like, 2, 2)
+        "ilike" => (.ILike, 2, 2)
+        "match" => (.Match, 2, 2)
+        "isnull" => (.IsNull, 1, 1)
+        "isnotnull" => (.IsNotNull, 1, 1)
+        "if" => (.If, 3, 3)
+        "multiif" => (.MultiIf, 3, 99)
+        "coalesce" | "ifnull" => (.Coalesce, 1, 99)
+        "nullif" => (.NullIf, 2, 2)
+        "empty" => (.Empty, 1, 1)
+        "notempty" => (.NotEmpty, 1, 1)
+        "tostring" => (.ToText, 1, 1)
+        "tofloat" | "tofloat64" | "tofloat32" | "todecimal" | "tofloatorzero" | "tofloatornull" => (.ToNum, 1, 2)
+        "toint" | "toint64" | "toint32" | "touint64" | "touint32" | "tointorzero" => (.ToInt, 1, 1)
+        "todate" | "date" => (.ToDate, 1, 2)
+        "todatetime" | "todatetime64" | "parsedatetimebesteffort" => (.ToTime, 1, 3)
+        "datetrunc" | "date_trunc" => (.StartOf, 2, 2)
+        "tohour" => (.HourOf, 1, 1)
+        "tominute" => (.MinuteOf, 1, 1)
+        "todayofweek" => (.WeekdayOf, 1, 2)
+        "todayofmonth" => (.DayOf, 1, 1)
+        "tomonth" => (.MonthOf, 1, 1)
+        "toyear" => (.YearOf, 1, 1)
+        "datediff" | "date_diff" => (.DateDiff, 3, 3)
+        "tounixtimestamp" => (.Unix, 1, 1)
+        "tounixtimestamp64milli" => (.UnixMilli, 1, 1)
+        "now" => (.Now, 0, 1)
+        "today" => (.Today, 0, 0)
+        "yesterday" => (.Yesterday, 0, 0)
+        "lower" => (.Lower, 1, 1)
+        "upper" => (.Upper, 1, 1)
+        "length" => (.Length, 1, 1)
+        "concat" => (.Concat, 1, 99)
+        "substring" | "substr" => (.Substring, 2, 3)
+        "replace" | "replaceall" => (.Replace, 3, 3)
+        "replaceone" => (.ReplaceOne, 3, 3)
+        "trim" => (.Trim, 1, 1)
+        "startswith" => (.StartsWith, 2, 2)
+        "endswith" => (.EndsWith, 2, 2)
+        "position" => (.Position, 2, 2)
+        "domain" => (.Domain, 1, 1)
+        "domainwithoutwww" => (.BareDomain, 1, 1)
+        "path" => (.Path, 1, 1)
+        "cutquerystring" => (.CutQuery, 1, 1)
+        "cutquerystringandfragment" => (.CutAll, 1, 1)
+        "splitbychar" | "splitbystring" => (.Split, 2, 2)
+        "round" => (.Round, 1, 2)
+        "floor" => (.Floor, 1, 1)
+        "ceil" | "ceiling" => (.Ceil, 1, 1)
+        "abs" => (.Abs, 1, 1)
+        "sqrt" => (.Sqrt, 1, 1)
+        "log" | "ln" => (.Log, 1, 1)
+        "least" => (.Least, 1, 99)
+        "greatest" => (.Greatest, 1, 99)
+        "pow" | "power" => (.Pow, 2, 2)
+        "jsonextractstring" | "jsonextractraw" | "jsonextractfloat" | "jsonextractint" | "jsonextractbool" | "jsonextract" => (.Json, 1, 9)
+        _ => return .None
+    })
+}
+
+test "a question with everything in it" {
+    let q = parse_sql("SELECT toStartOfDay(e.timestamp) AS day, properties.$$browser, countIf(event = '$$pageview') views, uniq(person_id) FROM events e WHERE e.timestamp >= now() - INTERVAL 7 DAY AND properties['plan'] IN ('pro', 'team') GROUP BY day, 2 HAVING views > 10 ORDER BY day DESC, views LIMIT 50 OFFSET 5 -- done")?
+    assert q.items.len() == 4 && q.items[0].name == "day" && q.items[1].name == "$$browser" && q.items[2].name == "views" && q.items[3].name == "uniq(person_id)"
+    assert q.items[0].expr is .Call { f: .StartOf, .. }
+    assert q.items[2].expr is .Agg { f: .Count, .. }
+    assert q.groups.len() == 2 && q.order.len() == 2 && q.order[0].1 && !q.order[1].1
+    assert q.limit == .Some(50) && q.offset == 5 && q.having is .Some(_)
+}
+
+test "what binds first" {
+    let e = parse_expr("a + 2 * 3 = 7 OR NOT b AND c")?
+    let .Call { f, args } = e else { return }
+    assert f == .Or
+    assert args[0] is .Call { f: .Eq, .. } && args[1] is .Call { f: .And, .. }
+}
+
+test "properties in all the ways people write them" {
+    for s in ["properties.$$browser", "properties['$$browser']", "properties.\"$$browser\"", "$$browser", "events.properties.$$browser"] {
+        assert (parse_expr_in_events(s)?) is .Prop(k) && k == "$$browser"
+    }
+    assert parse_expr("person.properties.plan")? is .PersonProp(k) && k == "plan"
+    assert parse_expr("properties.address.city")? is .Call { f: .Json, .. }
+    assert parse_expr("properties.$$session_id")? is .Field(.Session)
+}
+
+priv fn parse_expr_in_events(s: str) -> Expr fails { SqlError } { parse_sql("SELECT $s FROM events")?.items[0].expr.clone() }
+
+test "mistakes say what is wrong and where" {
+    let tries = [
+        ("SELECT", "I expected a value, but found the end.")
+        ("SELECT count( FROM events", "I expected a value, but found `FROM`.")
+        ("SELECT cuont() FROM events", "I don't know the function cuont.")
+        ("SELECT 'open", "A quote is opened here and never closed.")
+        ("SELECT 1 FROM events WHERE a >", "I expected a value, but found the end.")
+        ("SELECT 1 LIMIT x", "I expected a number, but found `x`.")
+    ]
+    for (sql, why) in tries {
+        let r = try parse_sql(sql)
+        assert r is .Err(e) && e.why == why
+    }
+}

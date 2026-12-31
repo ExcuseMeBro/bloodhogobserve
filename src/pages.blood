@@ -1,0 +1,873 @@
+/// The pages people see. They are made here and sent whole, so they work without any script.
+namespace bloodstat
+
+priv fn wordmark() -> str { "<svg viewBox=\"3 -69 433 71\" role=\"img\" aria-label=\"Bloodstat\"><path d=\"$NAME_PATH\"/></svg>" }
+
+priv fn page(title: str, here: str, body: str) -> http.Response needs { Store } {
+    let t = Store.totals()
+    let nav = ""
+    for (to, name) in [("/", "Overview"), ("/events", "Events"), ("/people", "People"), ("/replays", "Replays"), ("/errors", "Errors"), ("/sql", "SQL"), ("/setup", "Set up")] {
+        nav.push("<a class=\"to\" href=\"$to\"${if to == here { " aria-current=\"page\"" } else { "" }}>$name</a>")
+    }
+    let size = if t.bytes >= 1_000_000_000 { "${one_decimal(t.bytes.to_f64() / 1_000_000_000.0)} GB" } else { "${with_commas((t.bytes + 999_999) / 1_000_000)} MB" }
+    let rest = if t.events == 0 { "Nothing counted yet" } else { "${with_commas(t.events)} events<br>$size on disk" }
+    whole(title, "<nav><a class=\"mark\" href=\"/\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</a>$nav<p class=\"rest\">$rest</p></nav><main>$body</main>")
+}
+
+priv fn whole(title: str, body: str) -> http.Response {
+    let html = "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>${esc(title)}, Bloodstat</title><link rel=\"icon\" href=\"/icon.svg\"><link rel=\"stylesheet\" href=\"/_/$ASSETS/app.css\"><script defer src=\"/_/$ASSETS/app.js\"></script><body>$body</body></html>"
+    secured(http.Response.text(200, html).with_content_type("text/html; charset=utf-8"))
+}
+
+/// Pages show text that visitors typed. Even if some of it got through as code, it couldn't run.
+priv fn secured(move r: http.Response) -> http.Response {
+    r.with_added_header("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data: blob:; media-src * data: blob:; font-src 'self' data: https:; connect-src 'self'; frame-src 'self' about: blob:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+        .with_added_header("X-Content-Type-Options", "nosniff").with_added_header("Referrer-Policy", "no-referrer").with_added_header("Cache-Control", "no-store")
+}
+
+priv fn one_decimal(x: f64) -> str {
+    let s = ""
+    s.push_f64_trimmed(x, 1)
+    s
+}
+
+pub fn login_page(wrong: bool) -> http.Response {
+    whole("Sign in", "<div class=\"gate\"><form method=\"post\"><div class=\"mark\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</div><label for=\"key\">Your key. The server printed it when it started, and it is in <code>settings.json</code>.</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" autofocus required>${if wrong { "<p class=\"wrong\">That isn't the key.</p>" } else { "" }}<button>Sign in</button></form></div>")
+}
+
+pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match ask.path {
+        "/" => overview(ask)
+        "/events" => events_page(ask)
+        "/events/new" => http.Response.text(200, event_rows(ask)).with_content_type("text/html; charset=utf-8").with_added_header("Cache-Control", "no-store")
+        "/people" => people_page(ask)
+        "/person" => person_page(ask)
+        "/replays" => replays_page(ask)
+        "/replay" => replay_page(ask)
+        "/replay/file" => replay_file(ask)
+        "/errors" => errors_page(ask)
+        "/error" => if ask.post { settle_error(req, ask) } else { error_page(ask) }
+        "/event" => event_page(ask)
+        "/sql" => sql_page(ask)
+        "/chart" => if ask.post { change_charts(req) } else { http.Response.status(405) }
+        "/setup" => if ask.post { change_setup(req) } else { setup_page(ask) }
+        "/logout" => see_other("/login").with_added_header("Set-Cookie", "$COOKIE; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+        _ => with_status(page("Not found", "", "<div class=\"stack\"><h1>There is no such page</h1><p><a class=\"button\" href=\"/\">Go to the overview</a></p></div>"), 404)
+    }
+}
+
+priv fn with_status(move r: http.Response, status: u16) -> http.Response {
+    r.status = status
+    r
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Helpers
+
+/// Text as a value in SQL.
+pub fn quote(s: str) -> str { "'${s.replace("\\", "\\\\").replace("'", "''")}'" }
+
+/// An answer, or an empty one when something is wrong with the question. These are our own questions.
+priv fn table(sql: str, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let r = try bloodstat.ask(sql, now)
+    match r {
+        .Ok(a) => a
+        .Err(AskError.Sql(e)) => {
+            let _ = dbg("$sql: ${e.why}")
+            Answer {}
+        }
+        .Err(_) => Answer {}
+    }
+}
+
+priv fn cell(a: Answer, row: u64, col: u64) -> Value { if row < a.rows.len() && col < a.rows[row].len() { a.rows[row][col].clone() } else { .Null } }
+priv fn count_in(a: Answer, row: u64, col: u64) -> f64 { cell(a, row, col).num() ?? 0.0 }
+
+/// How long ago something was.
+pub fn ago(ms: i64) -> str {
+    let s = std.num.max(ms, 0) / 1000
+    let (n, unit) = if s < 60 { return "just now" } else if s < 3600 { (s / 60, "minute") } else if s < 86_400 { (s / 3600, "hour") } else if s < 60 * 86_400 { (s / 86_400, "day") } else { (s / (30 * 86_400), "month") }
+    "$n $unit${if n == 1 { "" } else { "s" }} ago"
+}
+
+/// A length of time: 1 m 42 s.
+pub fn length(seconds: f64) -> str {
+    let s = std.f64.clamp(seconds, 0.0, FAR).round().to_u64()
+    if s < 60 { "$s s" } else if s < 3600 { "${s / 60} m ${s % 60} s" } else { "${s / 3600} h ${s % 3600 / 60} m" }
+}
+
+const MONTHS: [str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+const WEEKDAYS_SHORT: [str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+priv fn day_name(local: i64) -> str {
+    let c = Civil.of(local)
+    "${WEEKDAYS_SHORT[c.weekday.to_u64() - 1]} ${c.day} ${MONTHS[c.month.to_u64() - 1]}"
+}
+
+priv fn hour_name(local: i64) -> str {
+    let s = ""
+    push_padded(mut s, Civil.of(local).hour, 2)
+    "$s:00"
+}
+
+/// A moment in a table: the time today, and the date before that.
+priv fn when(v: Value, today: i64) -> str {
+    let .Time(t) = v else { return v.show() }
+    let clock = show_time(t)[11..19].clone()
+    if floor_div(t, DAY_MS) == floor_div(today, DAY_MS) { clock } else { "${day_name(t)}, ${clock[0..5]}" }
+}
+
+priv fn local_now(now: i64) -> i64 needs { std.sys.Clock } { Zone.of(now - DAY_MS, now + DAY_MS).local(now) }
+
+/// What an event is called for people who don't know the SDK.
+pub fn event_name(e: str) -> str {
+    match e {
+        "$$pageview" => "Page view"
+        "$$pageleave" => "Left the page"
+        "$$autocapture" => "Click"
+        "$$identify" => "Signed in"
+        "$$exception" => "Error"
+        "$$web_vitals" => "Page speed"
+        "$$rageclick" => "Rage click"
+        "$$set" => "Person changed"
+        "$$screen" => "Screen"
+        "$$create_alias" => "Alias"
+        "$$feature_flag_called" => "Asked for a flag"
+        _ => e.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Overview
+
+/// The stretch of time that a page is about.
+priv struct Span {
+    name: str
+    from: i64
+    /// Hours or days that one point of the chart stands for.
+    step: i64
+    points: u64
+    zone: Zone
+    now: i64
+}
+
+const SPANS: [(str, str); 5] = [("24h", "24 hours"), ("7d", "7 days"), ("30d", "30 days"), ("90d", "90 days"), ("all", "All")]
+
+priv fn span_of(ask: Ask) -> Span needs { Store, std.sys.Clock } {
+    let name = ask.get("range")
+    if !SPANS.any({ s => s.0 == name }) { name = "30d" }
+    let zone = Zone.of(ask.now - 1200 * DAY_MS, ask.now + DAY_MS)
+    let local = zone.local(ask.now)
+    let hour: i64 = 3_600_000
+    let (step, points): (i64, u64) = match name {
+        "24h" => (hour, 25)
+        "7d" => (hour * 3, 57)
+        "30d" => (DAY_MS, 31)
+        "90d" => (DAY_MS, 91)
+        _ => {
+            let first = Store.totals().first
+            // One event with a wrong date shouldn't stretch the chart over centuries.
+            let days = std.num.min((ask.now - (if first == 0 { ask.now } else { first })) / DAY_MS + 2, 3650)
+            if days <= 120 { (DAY_MS, std.num.max(days.to_u64(), 2)) } else { (7 * DAY_MS, (days / 7 + 2).to_u64()) }
+        }
+    }
+    let start = step_of(local, step) - (points - 1).to_i64() * step
+    Span { name, from: zone.utc(start), step, points, zone, now: ask.now }
+}
+
+/// The start of the step that a moment is in. Weeks start on Monday, and 1970 started on a Thursday.
+priv fn step_of(local: i64, step: i64) -> i64 {
+    let shift = if step == 7 * DAY_MS { 4 * DAY_MS } else { 0 }
+    floor_div(local - shift, step) * step + shift
+}
+
+priv fn Span.start(s: Span) -> i64 { step_of(s.zone.local(s.now), s.step) - (s.points - 1).to_i64() * s.step }
+
+/// The conditions of a page: its time and what somebody clicked on.
+priv struct Filters { pairs: Vec<(str, str)> = [] }
+
+priv fn filters_of(ask: Ask) -> Filters {
+    let f = Filters {}
+    let at: u64 = 0
+    while at < ask.query.len() {
+        let p: Option<std.url.Param> = try std.url.next_param(ask.query, mut at)
+        let .Some(x) = p else { break }
+        if x.key == "f" {
+            let cut: Option<u64> = try x.value.find("=")
+            if cut is .Some(i) {
+                let k = x.value[0..i].clone()
+                let v = x.value[i + 1..].clone()
+                f.pairs.push((move k, move v))
+            }
+        }
+    }
+    f
+}
+
+priv fn column_sql(key: str) -> str { if key == "event" { "event" } else if key == "day" { "toDate(timestamp)" } else { "properties[${quote(key)}]" } }
+
+priv fn Filters.sql(f: Filters) -> str {
+    let out = ""
+    for (k, v) in f.pairs { out.push(if v.len() == 0 { " AND ${column_sql(k)} IS NULL" } else { " AND ${column_sql(k)} = ${quote(v)}" }) }
+    out
+}
+
+priv fn Filters.query(f: Filters) -> str {
+    let out = ""
+    for (k, v) in f.pairs { out.push("&f=${encode("$k=$v")}") }
+    out
+}
+
+/// What the filters of a list are called.
+priv fn key_name(k: str) -> str {
+    match k {
+        "$$pathname" => "Page"
+        "$$referring_domain" => "Source"
+        "$$browser" => "Browser"
+        "$$os" => "System"
+        "$$device_type" => "Device"
+        "$$timezone" => "Time zone"
+        "utm_source" => "Campaign"
+        "event" => "Event"
+        _ => k.clone()
+    }
+}
+
+priv fn value_name(k: str, v: str) -> str {
+    if v.len() == 0 { return "(none)" }
+    match k {
+        "$$referring_domain" => if v == "$$direct" { "Direct" } else if v.starts_with("www.") { v[4..].clone() } else { v.clone() }
+        "$$timezone" => {
+            let at: Option<u64> = try v.rfind("/")
+            (if at is .Some(i) { v[i + 1..].clone() } else { v.clone() }).replace("_", " ")
+        }
+        "event" => event_name(v)
+        _ => v.clone()
+    }
+}
+
+priv const HOW_TO_COUNT: [(str, str, str); 3] = [
+    ("visitors", "visitors", "uniq(person_id)"),
+    ("views", "page views", "countIf(event = '$$pageview')"),
+    ("visits", "visits", "uniq($$session_id)"),
+]
+
+priv fn time_of(ms: i64) -> str { "toDateTime(${ms / 1000})" }
+
+priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if Store.totals().events == 0 { return welcome(ask) }
+    let s = span_of(ask)
+    let f = filters_of(ask)
+    let metric = ask.get("metric")
+    if !HOW_TO_COUNT.any({ m => m.0 == metric }) { metric = "visitors" }
+    let keep = "range=${s.name}${f.query()}"
+    let where_now = "timestamp >= ${time_of(s.from)}${f.sql()}"
+    let long = s.now - s.from
+    let where_before = "timestamp >= ${time_of(s.from - long)} AND timestamp < ${time_of(s.from)}${f.sql()}"
+    let has_before = s.name != "all"
+
+    // The numbers
+    let counts = "${HOW_TO_COUNT[0].2}, ${HOW_TO_COUNT[1].2}, ${HOW_TO_COUNT[2].2}"
+    let now = table("SELECT $counts FROM events WHERE $where_now", ask.now)
+    let before = if has_before { table("SELECT $counts FROM events WHERE $where_before", ask.now) } else { Answer {} }
+    let v = visit_stats("WHERE $where_now", ask.now)
+    let v_before = if has_before { visit_stats("WHERE $where_before", ask.now) } else { VisitStats {} }
+    let out = "<div class=\"top\"><div class=\"chips\">${chips(f, "range=${s.name}&metric=$metric")}${right_now(ask)}</div>${ranges(s, "metric=$metric${f.query()}")}</div><div class=\"figures\">"
+    for i in 0..3u64 {
+        let (id, name, _) = HOW_TO_COUNT[i]
+        out.push("<a class=\"figure\" href=\"/?metric=$id&$keep\"${if id == metric { " aria-current=\"true\"" } else { "" }}><b>${short(count_in(now, 0, i))}</b><span>$name${change(count_in(now, 0, i), count_in(before, 0, i), true)}</span></a>")
+    }
+    out.push("<div class=\"figure\"><b>${length(v.average())}</b><span>per visit${change(v.average(), v_before.average(), true)}</span></div>")
+    out.push("<div class=\"figure\"><b>${pretty((v.bounce() * 100.0).round())}%</b><span>left at once${change(v.bounce(), v_before.bounce(), false)}</span></div></div>")
+
+    // The pool
+    let how = ""
+    let unit = ""
+    for (id, name, sql) in HOW_TO_COUNT { if id == metric {
+        how = sql.clone()
+        unit = name.clone()
+    } }
+    let line = Series { unit, open_end: true, values: buckets(s, how, where_now, 0, ask.now) }
+    if has_before { line.before = buckets(s, how, where_before, long, ask.now) }
+    name_points(mut line, s)
+    out.push(pool(line))
+
+    // The lists
+    out.push("<div class=\"lists\">")
+    for (key, title, extra) in [
+        ("$$pathname", "Pages", " AND event = '$$pageview'"),
+        ("$$referring_domain", "Sources", ""),
+        ("event", "Events", " AND event NOT IN ('$$pageview', '$$pageleave', '$$web_vitals')"),
+        ("$$browser", "Browsers", ""),
+        ("$$device_type", "Devices", ""),
+        ("$$timezone", "Time zones", ""),
+    ] {
+        out.push(list(key, title, "$where_now$extra", "metric=$metric&$keep", ask.now))
+    }
+    out.push("</div>")
+
+    // Charts that people or agents saved
+    let desk = Desk.read()
+    if desk.charts.len() > 0 {
+        out.push("<div class=\"lists\" style=\"grid-template-columns:repeat(auto-fit,minmax(380px,1fr))\">")
+        for i in 0..desk.charts.len() {
+            let c = desk.charts[i]
+            out.push("<section><header><h2>${esc(c.title)}</h2><form method=\"post\" action=\"/chart\"><input type=\"hidden\" name=\"remove\" value=\"$i\"><a href=\"/sql?q=${encode(c.sql)}&as=${c.kind}\">SQL</a> <button class=\"quiet\" style=\"padding:2px 8px;font-size:13px\">Remove</button></form></header>")
+            let r = try bloodstat.ask(c.sql, ask.now)
+            match r {
+                .Ok(a) => out.push(draw(a, c.kind))
+                .Err(AskError.Sql(e)) => out.push("<p class=\"wrong\">${esc(e.why)}</p>")
+                .Err(_) => out.push("<p class=\"wrong\">A part file couldn't be read.</p>")
+            }
+            out.push("</section>")
+        }
+        out.push("</div>")
+    }
+    page("Overview", "/", out)
+}
+
+priv fn right_now(ask: Ask) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let n = count_in(table("SELECT uniq(person_id) FROM events WHERE timestamp > now() - INTERVAL 5 MINUTE", ask.now), 0, 0)
+    "<a class=\"now\" href=\"/events\"><i></i>${pretty(n)} here now</a>"
+}
+
+priv fn chips(f: Filters, rest: str) -> str {
+    let out = ""
+    for i in 0..f.pairs.len() {
+        let others = Filters {}
+        for j in 0..f.pairs.len() { if j != i { others.pairs.push(f.pairs[j].clone()) } }
+        let (k, v) = f.pairs[i]
+        out.push("<a class=\"chip\" href=\"/?$rest${others.query()}\" title=\"Remove this filter\">${esc(key_name(k))} <b>${esc(value_name(k, v))}</b> ×</a>")
+    }
+    out
+}
+
+priv fn ranges(s: Span, rest: str) -> str {
+    let out = "<div class=\"ranges\">"
+    for (id, name) in SPANS { out.push("<a href=\"/?range=$id&$rest\"${if id == s.name { " aria-current=\"true\"" } else { "" }}>$name</a>") }
+    out.push("</div>")
+    out
+}
+
+/// The change compared to the period before. `more_is_good` decides the colour.
+priv fn change(now: f64, before: f64, more_is_good: bool) -> str {
+    if before <= 0.0 || now <= 0.0 { return "" }
+    let p = ((now / before - 1.0) * 100.0).round()
+    if p == 0.0 || p > 999.0 { return "" }
+    let up = p > 0.0
+    "<i class=\"${if up == more_is_good { "up" } else { "down" }}\">${if up { "+" } else { "" }}${show_num(p)}%</i>"
+}
+
+/// One number for every step of the span. `back` moves an earlier period on top of this one.
+priv fn buckets(s: Span, how: str, filter: str, back: i64, now: i64) -> Vec<f64> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<f64> = Vec.filled(s.points, 0.0)
+    let hour: i64 = 3_600_000
+    // Three hours have no function of their own.
+    let unit = if s.step == hour { "toStartOfHour(timestamp)" } else if s.step == 3 * hour { "toStartOfHour(timestamp) - INTERVAL (toHour(timestamp) % 3) HOUR" } else if s.step == DAY_MS { "toDate(timestamp)" } else { "toStartOfWeek(timestamp, 1)" }
+    let a = table("SELECT $unit AS t, $how FROM events WHERE $filter GROUP BY t LIMIT 100000", now)
+    let start = s.start()
+    for row in a.rows {
+        let t = match row[0] { .Time(x) | .Day(x) => x, _ => continue }
+        let i = floor_div(t + back - start, s.step)
+        if i >= 0 && i < s.points.to_i64() { out[i.to_u64()] += row[1].num() ?? 0.0 }
+    }
+    out
+}
+
+/// Names the points of a chart, and picks the few that fit below it.
+priv fn name_points(mut line: Series, s: Span) {
+    let start = s.start()
+    let every: u64 = if s.name == "24h" { 4 } else if s.name == "7d" { 8 } else { std.num.max(s.points / 9, 1) }
+    for i in 0..s.points {
+        let t = start + i.to_i64() * s.step
+        line.labels.push(if s.step < DAY_MS { "${day_name(t)}, ${hour_name(t)}" } else { day_name(t) })
+        let fits = i > 0 && i + 1 < s.points
+        if s.name == "7d" {
+            if Civil.of(t).hour < 3 && fits && i > 1 { line.marks.push((i, day_name(t))) }
+        } else if fits && (i + every / 2) % every == 0 {
+            line.marks.push((i, if s.step < DAY_MS { hour_name(t) } else { "${Civil.of(t).day} ${MONTHS[Civil.of(t).month.to_u64() - 1]}" }))
+        }
+    }
+}
+
+priv fn list(key: str, title: str, filter: str, rest: str, now: i64) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let sql = "SELECT ${column_sql(key)} AS name, uniq(person_id) AS visitors FROM events WHERE $filter GROUP BY name ORDER BY visitors DESC LIMIT 8"
+    let a = table(sql, now)
+    let out = "<section><header><h2>$title</h2><a href=\"/sql?q=${encode(sql)}\">SQL</a></header><ol class=\"rows\">"
+    let max = std.f64.max(count_in(a, 0, 1), 1.0)
+    for i in 0..a.rows.len() {
+        let v = cell(a, i, 0).show()
+        let n = count_in(a, i, 1)
+        out.push("<li><a href=\"/?$rest&f=${encode("$key=$v")}\" style=\"--w:${one_decimal(n / max * 100.0)}%\"><span>${esc(value_name(key, v))}</span><b>${pretty(n)}</b></a></li>")
+    }
+    if a.rows.len() == 0 { out.push("<li class=\"soft\">Nothing in this period</li>") }
+    out.push("</ol></section>")
+    out
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Events
+
+priv fn event_filter(ask: Ask) -> str {
+    let name = ask.get("event")
+    let person = ask.get("person")
+    let out = "timestamp > now() - INTERVAL 30 DAY"
+    if name.len() > 0 { out.push(" AND event = ${quote(name)}") }
+    if person.len() > 0 { out.push(" AND distinct_id = ${quote(person)}") }
+    out
+}
+
+priv fn event_rows(ask: Ask) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT uuid, timestamp, event, distinct_id, properties.$$pathname, properties.$$el_text, properties.$$issue_message, properties.$$browser, person.properties.name, toUnixTimestamp(timestamp) FROM events WHERE ${event_filter(ask)} ORDER BY timestamp DESC LIMIT 60", ask.now)
+    let today = local_now(ask.now)
+    let out = ""
+    for i in 0..a.rows.len() {
+        let id = cell(a, i, 0).show()
+        let what = event_name(cell(a, i, 2).show())
+        let more = if cell(a, i, 6).is_null() { cell(a, i, 5).show() } else { cell(a, i, 6).show() }
+        let who = if cell(a, i, 8).is_null() { short_id(cell(a, i, 3).show()) } else { cell(a, i, 8).show() }
+        out.push("<tr data-id=\"$id\" data-to=\"/event?id=$id&at=${show_num(count_in(a, i, 9))}\"><td class=\"t\">${when(cell(a, i, 1), today)}</td><td><b>${esc(what)}</b>${if more.len() > 0 { " <span class=\"soft\">${esc(more)}</span>" } else { "" }}</td><td><a href=\"/person?id=${encode(cell(a, i, 3).show())}\">${esc(who)}</a></td><td>${esc(cell(a, i, 4).show())}</td><td class=\"soft wide\">${esc(cell(a, i, 7).show())}</td></tr>")
+    }
+    out
+}
+
+/// The end of a long id is enough to tell visitors apart.
+priv fn short_id(id: str) -> str { if id.len() == 36 { "Visitor ${id[28..]}" } else { id.clone() } }
+
+priv fn events_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let names = table("SELECT event, count() AS n FROM events WHERE timestamp > now() - INTERVAL 30 DAY GROUP BY event ORDER BY n DESC LIMIT 60", ask.now)
+    let chosen = ask.get("event")
+    let max = std.f64.max(count_in(names, 0, 1), 1.0)
+    let side = "<ol class=\"rows\"><li><a href=\"/events\"><span>${if chosen.len() == 0 { "<b>All events</b>" } else { "All events" }}</span></a></li>"
+    for i in 0..names.rows.len() {
+        let e = cell(names, i, 0).show()
+        side.push("<li><a href=\"/events?event=${encode(e)}\" style=\"--w:${one_decimal(count_in(names, i, 1) / max * 100.0)}%\"><span>${if e == chosen { "<b>${esc(event_name(e))}</b>" } else { esc(event_name(e)) }}</span><b>${short(count_in(names, i, 1))}</b></a></li>")
+    }
+    side.push("</ol>")
+    let title = if chosen.len() > 0 { esc(event_name(chosen)) } else { "Events" }
+    page("Events", "/events", "<div class=\"top\"><h1>$title</h1><span class=\"now\"><i></i>Live</span></div><div class=\"split\"><div>$side</div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>When</th><th>What</th><th>Who</th><th>Page</th><th class=\"wide\">Browser</th></tr></thead><tbody data-live=\"/events/new?event=${encode(chosen)}\">${event_rows(ask)}</tbody></table></div></div>")
+}
+
+priv fn event_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let at = round_off(std.num.parse_f64(ask.get("at")) ?? 0.0, FAR)
+    let a = table("SELECT event, timestamp, distinct_id, properties, $$session_id FROM events WHERE timestamp >= toDateTime(${at - 1}) AND timestamp < toDateTime(${at + 2}) AND uuid = ${quote(ask.get("id"))} LIMIT 1", ask.now)
+    if a.rows.len() == 0 { return with_status(page("Event", "/events", "<h1>This event isn't here</h1>"), 404) }
+    let who = cell(a, 0, 2).show()
+    page(event_name(cell(a, 0, 0).show()), "/events", "<div class=\"top\"><h1>${esc(event_name(cell(a, 0, 0).show()))}</h1></div><div class=\"stack\"><p>${esc(show_or(cell(a, 0, 1)))} by <a href=\"/person?id=${encode(who)}\"><b>${esc(short_id(who))}</b></a></p>${properties_list(cell(a, 0, 3).show(), 500)}</div>")
+}
+
+priv fn show_or(v: Value) -> str { v.show() }
+
+/// The fields of some JSON as a list.
+priv fn properties_list(json: str, max: u64) -> str {
+    let out = "<dl>"
+    let done: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        let fields: Vec<(str, str)> = []
+        while c.next_field()? is .Some(f) { fields.push((std.json.key_str(f.key_raw)?, json_value(f.value)?.show())) }
+        // Your own properties first. Those of the SDK start with a dollar sign.
+        fields.sort_by { a, b => (if a.0.starts_with("$$") { 1u64 } else { 0u64 }).cmp(if b.0.starts_with("$$") { 1u64 } else { 0u64 }).then(a.0.cmp(b.0)) }
+        for (k, v) in fields { out.push("<dt>${esc(k)}</dt><dd>${esc(clip(v, max))}</dd>") }
+    }
+    let _ = done
+    out.push("</dl>")
+    out
+}
+
+pub fn clip(s: str, max: u64) -> str { if s.len() <= max { s.clone() } else { "${s[0..std.bytes.utf8_safe_prefix_len(s, max)]}…" } }
+
+// ---------------------------------------------------------------------------------------------------------
+// People
+
+priv fn people_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let find = ask.get("find").trim()
+    let filter = "timestamp > now() - INTERVAL 90 DAY"
+    if find.len() > 0 {
+        let like_this = quote("%${find.replace("%", "\\%").replace("_", "\\_")}%")
+        filter.push(" AND (distinct_id ILIKE $like_this OR person.properties.name ILIKE $like_this OR person.properties.email ILIKE $like_this)")
+    }
+    let a = table("SELECT any(distinct_id), any(person.properties.name), any(person.properties.email), min(timestamp), max(timestamp) AS last, count(), uniq($$session_id), any(properties.$$timezone) FROM events WHERE $filter GROUP BY person_id ORDER BY last DESC LIMIT 100", ask.now)
+    let now = local_now(ask.now)
+    let rows = ""
+    for i in 0..a.rows.len() {
+        let id = cell(a, i, 0).show()
+        let name = if cell(a, i, 1).is_null() { short_id(id) } else { cell(a, i, 1).show() }
+        let times: (i64, i64) = (if cell(a, i, 3) is .Time(t) { t } else { now }, if cell(a, i, 4) is .Time(t) { t } else { now })
+        rows.push("<tr data-to=\"/person?id=${encode(id)}\"><td><a href=\"/person?id=${encode(id)}\"><b>${esc(name)}</b></a> <span class=\"soft\">${esc(cell(a, i, 2).show())}</span></td><td class=\"t\">${ago(now - times.1)}</td><td class=\"t\">${ago(now - times.0)}</td><td class=\"n\">${pretty(count_in(a, i, 6))}</td><td class=\"n\">${pretty(count_in(a, i, 5))}</td><td class=\"soft\">${esc(value_name("$$timezone", cell(a, i, 7).show()))}</td></tr>")
+    }
+    if a.rows.len() == 0 { rows = "<tr><td colspan=\"6\" class=\"soft\">Nobody like that in the last 90 days</td></tr>" }
+    page("People", "/people", "<div class=\"top\"><h1>People</h1><form class=\"line\"><input name=\"find\" type=\"search\" value=\"${esc(find)}\" placeholder=\"Name, email or id\" aria-label=\"Find a person\"><button class=\"quiet\">Find</button></form></div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>Person</th><th>Last seen</th><th>First seen</th><th class=\"n\">Visits</th><th class=\"n\">Events</th><th>Time zone</th></tr></thead><tbody>$rows</tbody></table></div>")
+}
+
+/// Everything the app told about a person, as JSON: the first of what was only to be set once, and the last of the rest.
+priv fn told_about(who: str, now: i64) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let all: Vec<(str, str)> = []
+    let put = table("SELECT properties.$$set_once, properties.$$set, properties.$$unset FROM events WHERE $who AND (properties.$$set_once IS NOT NULL OR properties.$$set IS NOT NULL OR properties.$$unset IS NOT NULL) ORDER BY timestamp LIMIT 5000", now)
+    for (column, once) in [(0u64, true), (1u64, false)] {
+        for i in 0..put.rows.len() {
+            let done: Option<()> = try {
+                if !cell(put, i, column).is_null() {
+                    let c = std.json.Cursor.new(cell(put, i, column).show())
+                    while c.next_field()? is .Some(f) {
+                        let key = std.json.key_str(f.key_raw)?
+                        let raw = std.text.from_utf8_lossy(f.value.raw()?)
+                        // The web SDK names everything that a visitor doesn't have.
+                        if raw == "null" { continue }
+                        match all.find_index({ x => x.0 == key }) {
+                            .Some(at) => if !once { all[at].1 = raw }
+                            .None => all.push((key, raw))
+                        }
+                    }
+                }
+                if !once && !cell(put, i, 2).is_null() {
+                    let c = std.json.Cursor.new(cell(put, i, 2).show())
+                    while c.next_elem()? is .Some(e) {
+                        let name = e.as_str()?
+                        all.retain({ x => x.0 != name })
+                    }
+                }
+            }
+            let _ = done
+        }
+    }
+    let out = "{"
+    for (k, v) in all { out.push("${if out.len() > 1 { "," } else { "" }}${std.json.encode(k)}:$v") }
+    out.push("}")
+    out
+}
+
+priv fn person_page(ask: Ask) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = ask.get("id")
+    let .Some(number) = People.find(std.hash.wyhash(id, Store.seed())) else { return with_status(page("Person", "/people", "<h1>Nobody has this id</h1>"), 404) }
+    let person = number
+    for (a, b) in People.merged() { if a == number { person = b } }
+    let who = "person_id = $person"
+    let sum = table("SELECT min(timestamp), max(timestamp), count(), uniq($$session_id), any(person.properties.name), groupUniqArray(distinct_id), any(properties.$$referring_domain), any(properties.$$browser), any(properties.$$os), any(properties.$$timezone) FROM events WHERE $who", ask.now)
+    let a = table("SELECT timestamp, event, properties.$$pathname, properties.$$el_text, properties.$$issue_message, $$session_id, uuid, toUnixTimestamp(timestamp) FROM events WHERE $who AND event NOT IN ('$$pageleave', '$$web_vitals') ORDER BY timestamp DESC LIMIT 200", ask.now)
+    let told = told_about(who, ask.now)
+    let today = local_now(ask.now)
+    let name = if cell(sum, 0, 4).is_null() { short_id(id) } else { cell(sum, 0, 4).show() }
+    let rows = ""
+    let visit = ""
+    for i in 0..a.rows.len() {
+        let s = cell(a, i, 5).show()
+        if s != visit {
+            visit = s.clone()
+            let watch = if Replays.find(s) is .Some(_) { "<a href=\"/replay?id=${encode(s)}\"><b>Watch this visit</b></a>" } else { "" }
+            rows.push("<tr><td colspan=\"3\" style=\"padding-top:22px\"><b>${if cell(a, i, 0) is .Time(t) { day_name(t) } else { "" }}</b> &nbsp; $watch</td></tr>")
+        }
+        let more = if cell(a, i, 4).is_null() { cell(a, i, 3).show() } else { cell(a, i, 4).show() }
+        let uuid = cell(a, i, 6).show()
+        rows.push("<tr data-to=\"/event?id=$uuid&at=${show_num(count_in(a, i, 7))}\"><td class=\"t\">${if cell(a, i, 0) is .Time(t) { show_time(t)[11..19].clone() } else { "" }}</td><td>${esc(event_name(cell(a, i, 1).show()))} <span class=\"soft\">${esc(more)}</span></td><td>${esc(cell(a, i, 2).show())}</td></tr>")
+    }
+    let facts = "<dl><dt>First seen</dt><dd>${when(cell(sum, 0, 0), today)}</dd><dt>Last seen</dt><dd>${when(cell(sum, 0, 1), today)}</dd><dt>Visits</dt><dd>${pretty(count_in(sum, 0, 3))}</dd><dt>Events</dt><dd>${pretty(count_in(sum, 0, 2))}</dd><dt>Came from</dt><dd>${esc(value_name("$$referring_domain", cell(sum, 0, 6).show()))}</dd><dt>Uses</dt><dd>${esc(cell(sum, 0, 7).show())} on ${esc(cell(sum, 0, 8).show())}</dd><dt>Time zone</dt><dd>${esc(value_name("$$timezone", cell(sum, 0, 9).show()))}</dd><dt>Ids</dt><dd>${esc(cell(sum, 0, 5).show().replace("[", "").replace("]", "").replace("\"", "").replace(",", ", "))}</dd></dl>"
+    page(name, "/people", "<div class=\"top\"><h1>${esc(name)}</h1></div><div class=\"pair\"><div class=\"scroll\"><table class=\"table\"><tbody>$rows</tbody></table></div><div class=\"stack\">$facts${if told.len() > 2 { "<h2>What the app knows</h2>${properties_list(told, 300)}" } else { "" }}</div></div>")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Replays
+
+priv fn replays_page(ask: Ask) -> http.Response needs { Store, People, Replays, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let all = Replays.all()
+    let zone = Zone.of(ask.now - 400 * DAY_MS, ask.now + DAY_MS)
+    let today = zone.local(ask.now)
+    let rows = ""
+    let n: u64 = 0
+    for r in all {
+        if n >= 200 { break }
+        n += 1
+        let who = short_id(r.distinct_id)
+        let id = encode(r.session)
+        rows.push("<tr data-to=\"/replay?id=$id\"><td class=\"t\">${when(.Time(zone.local(r.start)), today)}</td><td><a href=\"/replay?id=$id\"><b>${esc(who)}</b></a></td><td>${esc(url_path(r.url).to_owned())} <span class=\"soft\">${esc(url_domain(r.url).to_owned())}</span></td><td class=\"n\">${length((r.end - r.start).to_f64() / 1000.0)}</td><td class=\"n\">${r.clicks}</td><td class=\"n\">${if r.errors > 0 { "<span class=\"wrong\">${r.errors}</span>" } else { "0" }}</td></tr>")
+    }
+    let body = if all.len() == 0 {
+        "<div class=\"stack\" style=\"max-width:620px\"><p>${if Desk.read().record { "No visit has been recorded yet. With posthog-js on your site, recordings start by themselves. What people type is hidden." } else { "Recording is off. You can turn it on under Set up." }}</p><p><a class=\"button\" href=\"/setup\">Set up</a></p></div>"
+    } else {
+        "<div class=\"scroll\"><table class=\"table\"><thead><tr><th>When</th><th>Who</th><th>Started on</th><th class=\"n\">Length</th><th class=\"n\">Clicks</th><th class=\"n\">Errors</th></tr></thead><tbody>$rows</tbody></table></div>"
+    }
+    page("Replays", "/replays", "<div class=\"top\"><h1>Replays</h1></div>$body")
+}
+
+priv fn replay_page(ask: Ask) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = ask.get("id")
+    let .Some(r) = Replays.find(id) else { return with_status(page("Replay", "/replays", "<h1>This visit wasn't recorded</h1>"), 404) }
+    let a = table("SELECT toUnixTimestamp64Milli(timestamp), event, properties.$$pathname, properties.$$el_text, properties.$$issue_message FROM events WHERE $$session_id = ${quote(id)} AND event NOT IN ('$$pageleave', '$$web_vitals', '$$set') AND timestamp >= ${time_of(r.start - 60_000)} AND timestamp <= ${time_of(r.end + 60_000)} ORDER BY timestamp LIMIT 300", ask.now)
+    let list = ""
+    for i in 0..a.rows.len() {
+        let e = cell(a, i, 1).show()
+        let more = if e == "$$pageview" { cell(a, i, 2).show() } else if e == "$$exception" { cell(a, i, 4).show() } else { cell(a, i, 3).show() }
+        let bad = e == "$$exception"
+        list.push("<button data-at=\"${show_num(count_in(a, i, 0))}\"${if bad { " data-bad=\"1\"" } else { "" }}><time></time><span${if bad { " class=\"bad\"" } else { "" }}>${esc(event_name(e))} <span class=\"soft\">${esc(more)}</span></span></button>")
+    }
+    let zone = Zone.of(r.start - DAY_MS, r.start + DAY_MS)
+    let title = short_id(r.distinct_id)
+    page("Replay", "/replays", "<div class=\"top\"><h1>${esc(title)}</h1><span class=\"soft\">${day_name(zone.local(r.start))}, ${show_time(zone.local(r.start))[11..16]}</span><a class=\"button quiet\" href=\"/person?id=${encode(r.distinct_id)}\">About this person</a></div><div class=\"pair\"><div class=\"stage\" data-file=\"/replay/file?id=${encode(id)}\" data-at=\"${esc(ask.get("at"))}\"><div class=\"screen\"></div><div class=\"controls\"><button data-play>Play</button><div class=\"track\"><i></i></div><span data-time></span><button data-speed>1×</button></div></div><div class=\"moments\">$list</div></div><script type=\"module\" src=\"/_/$ASSETS/player.js\"></script>")
+}
+
+priv fn replay_file(ask: Ask) -> http.Response needs { Replays } {
+    let id = ask.get("id")
+    if Replays.find(id) is .None { return http.Response.status(404) }
+    let bytes: Option<Vec<u8>> = try Replays.read(id)
+    if move bytes is .Some(b) { http.Response.bytes(200, move b).with_added_header("Cache-Control", "no-store") } else { http.Response.status(503) }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Errors
+
+priv fn errors_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let desk = Desk.read()
+    let show = ask.get("show")
+    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), any(properties.$$issue_place), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)) FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
+    let days = table("SELECT properties.$$issue AS issue, dateDiff('day', timestamp, now()) AS d, count() FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue, d LIMIT 20000", ask.now)
+    let now = local_now(ask.now)
+    let rows = ""
+    let counts: [u64; 3] = [0, 0, 0]
+    for i in 0..a.rows.len() {
+        let id = cell(a, i, 0).show()
+        let state = state_of(desk, id, round_off(count_in(a, i, 7), FAR))
+        counts[if state == "open" { 0 } else if state == "solved" { 1 } else { 2 }] += 1
+        if state != (if show.len() == 0 { "open" } else { show }) { continue }
+        let bars: Vec<f64> = Vec.filled(31, 0.0)
+        for d in days.rows { if d[0].show() == id {
+            let at = std.num.max(round_off(d[1].num() ?? 0.0, FAR), 0).to_u64()
+            if at <= 30 { bars[30 - at] = d[2].num() ?? 0.0 }
+        } }
+        let last = if cell(a, i, 6) is .Time(t) { t } else { now }
+        rows.push("<tr data-to=\"/error?id=$id\"><td><a href=\"/error?id=$id\"><b>${esc(cell(a, i, 1).show())}</b> ${esc(clip(cell(a, i, 2).show(), 160))}</a><br><span class=\"soft\">${esc(cell(a, i, 3).show())}</span></td><td class=\"wide\">${spark(bars)}</td><td class=\"n\">${pretty(count_in(a, i, 5))}</td><td class=\"n\">${pretty(count_in(a, i, 4))}</td><td class=\"t\">${ago(now - last)}</td></tr>")
+    }
+    if rows.len() == 0 { rows = "<tr><td colspan=\"5\" class=\"soft\">${if show.len() == 0 { "No open errors in the last 30 days" } else { "None" }}</td></tr>" }
+    let tabs = ""
+    for (id, name, n) in [("", "Open", counts[0]), ("solved", "Solved", counts[1]), ("ignored", "Ignored", counts[2])] {
+        tabs.push("<a href=\"/errors${if id.len() > 0 { "?show=$id" } else { "" }}\"${if id == show { " aria-current=\"true\"" } else { "" }}>$name $n</a>")
+    }
+    page("Errors", "/errors", "<div class=\"top\"><h1>Errors</h1><div class=\"ranges\">$tabs</div></div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>What</th><th class=\"wide\">30 days</th><th class=\"n\">People</th><th class=\"n\">Times</th><th>Last</th></tr></thead><tbody>$rows</tbody></table></div>")
+}
+
+/// An issue that comes back after it was solved is open again.
+priv fn state_of(desk: Settings, id: str, last: i64) -> str {
+    if desk.ignored.contains(id) { return "ignored" }
+    for s in desk.solved { if s.id == id && last < s.at { return "solved" } }
+    "open"
+}
+
+priv fn error_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = ask.get("id")
+    let filter = "event = '$$exception' AND properties.$$issue = ${quote(id)}"
+    let a = table("SELECT properties.$$issue_type, properties.$$issue_message, properties.$$exception_list, timestamp, properties.$$current_url, distinct_id, $$session_id, toUnixTimestamp64Milli(timestamp) FROM events WHERE $filter ORDER BY timestamp DESC LIMIT 30", ask.now)
+    if a.rows.len() == 0 { return with_status(page("Error", "/errors", "<h1>This error isn't here</h1>"), 404) }
+    let sum = table("SELECT count(), uniq(person_id), min(timestamp), max(timestamp) FROM events WHERE $filter", ask.now)
+    let s = span_of(Ask { post: false, path: "/", query: "range=30d", now: ask.now, home: "" })
+    let line = Series { unit: "times", values: buckets(s, "count()", "$filter AND timestamp >= ${time_of(s.from)}", 0, ask.now) }
+    name_points(mut line, s)
+    let state = state_of(Desk.read(), id, round_off(count_in(a, 0, 7), FAR))
+    let today = local_now(ask.now)
+    let visits = ""
+    for i in 0..a.rows.len() {
+        let session = cell(a, i, 6).show()
+        let watch = if Replays.find(session) is .Some(_) { "<a href=\"/replay?id=${encode(session)}&at=${show_num(count_in(a, i, 7))}\"><b>Watch</b></a>" } else { "" }
+        visits.push("<tr><td class=\"t\">${when(cell(a, i, 3), today)}</td><td><a href=\"/person?id=${encode(cell(a, i, 5).show())}\">${esc(short_id(cell(a, i, 5).show()))}</a></td><td>${esc(url_path(cell(a, i, 4).show()).to_owned())}</td><td>$watch</td></tr>")
+    }
+    let buttons = if state == "open" { "<button name=\"do\" value=\"solve\">Mark as solved</button><button name=\"do\" value=\"ignore\" class=\"quiet\">Ignore</button>" } else { "<button name=\"do\" value=\"open\" class=\"quiet\">Open again</button>" }
+    page(cell(a, 0, 0).show(), "/errors", "<div class=\"top\"><h1>${esc(cell(a, 0, 0).show())}</h1><form method=\"post\" class=\"line\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">$buttons</form></div><div class=\"stack\"><p style=\"font-size:18px\">${esc(cell(a, 0, 1).show())}</p><div class=\"pair\"><div class=\"stack\">${frames(cell(a, 0, 2).show())}<table class=\"table\"><thead><tr><th>When</th><th>Who</th><th>Page</th><th></th></tr></thead><tbody>$visits</tbody></table></div><div class=\"stack\"><div>${line_chart(line)}</div><dl><dt>Times</dt><dd>${pretty(count_in(sum, 0, 0))}</dd><dt>People</dt><dd>${pretty(count_in(sum, 0, 1))}</dd><dt>First</dt><dd>${when(cell(sum, 0, 2), today)}</dd><dt>Last</dt><dd>${when(cell(sum, 0, 3), today)}</dd></dl>${list("$$browser", "Browsers", filter, "range=30d", ask.now)}</div></div></div>")
+}
+
+/// The stack of an exception, the innermost call first, with the code around it if the SDK sent that.
+priv fn frames(json: str) -> str {
+    let list: Vec<str> = []
+    let done: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        if c.next_elem()? is .Some(e) && e.opt_field("stacktrace")? is .Some(stack) && stack.opt_field("frames")? is .Some(inner) {
+            let fs = inner
+            while fs.next_elem()? is .Some(f) {
+                let own = f.bool_or("in_app", false)?
+                let file = f.opt_str("filename")? ?? ""
+                let item = "<li${if own { "" } else { " class=\"lib\"" }}><code><b>${esc(f.opt_str("function")? ?? "?")}</b> ${esc(file)}:${f.opt_u64("lineno")? ?? 0}</code>"
+                if f.opt_str("context_line")? is .Some(line) {
+                    item.push("<pre>")
+                    if f.opt_field("pre_context")? is .Some(b) {
+                        let before = b
+                        while before.next_elem()? is .Some(x) { item.push("${esc(x.as_str()?)}\n") }
+                    }
+                    item.push("<mark>${esc(line)}</mark>")
+                    if f.opt_field("post_context")? is .Some(b) {
+                        let after = b
+                        while after.next_elem()? is .Some(x) { item.push("${esc(x.as_str()?)}\n") }
+                    }
+                    item.push("</pre>")
+                }
+                item.push("</li>")
+                list.push(item)
+            }
+        }
+    }
+    let _ = done
+    if list.len() == 0 { return "<p class=\"soft\">The SDK sent no stack trace.</p>" }
+    list.reverse()
+    "<ol class=\"frames\">${std.text.join(list, "")}</ol>"
+}
+
+priv fn settle_error(req: http.Request, ask: Ask) -> http.Response needs { Desk } {
+    let id = form_value(req, "id")
+    let s = Desk.read()
+    s.solved.retain({ x => x.id != id })
+    s.ignored.retain({ x => x != id })
+    match form_value(req, "do") {
+        "solve" => s.solved.push(Solved { id: id.clone(), at: ask.now })
+        "ignore" => s.ignored.push(id.clone())
+        _ => {}
+    }
+    let done: Option<()> = try Desk.write(s)
+    if done is .None { return http.Response.status(503) }
+    see_other(if form_value(req, "do") == "open" { "/error?id=${encode(id)}" } else { "/errors" })
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// SQL
+
+const EXAMPLES: [(str, str, str); 6] = [
+    ("Busiest pages", "bars", "SELECT properties.$$pathname AS page, uniq(person_id) AS visitors\nFROM events\nWHERE event = '$$pageview' AND timestamp > now() - INTERVAL 7 DAY\nGROUP BY page\nORDER BY visitors DESC\nLIMIT 15"),
+    ("Visitors per day", "line", "SELECT toDate(timestamp) AS day, uniq(person_id) AS visitors\nFROM events\nWHERE timestamp > now() - INTERVAL 60 DAY\nGROUP BY day\nORDER BY day"),
+    ("Slowest pages", "bars", "SELECT properties.$$pathname AS page, quantile(0.75)(properties.$$web_vitals_LCP_value) AS ms\nFROM events\nWHERE event = '$$web_vitals'\nGROUP BY page\nHAVING count() > 5\nORDER BY ms DESC\nLIMIT 15"),
+    ("What people click", "bars", "SELECT properties.$$el_text AS button, count() AS clicks\nFROM events\nWHERE event = '$$autocapture' AND properties.$$el_text IS NOT NULL\nGROUP BY button\nORDER BY clicks DESC\nLIMIT 15"),
+    ("Long visits", "table", "SELECT $$session_id, $$session_duration, $$pageview_count, $$entry_pathname\nFROM sessions\nWHERE $$start_timestamp > now() - INTERVAL 7 DAY\nORDER BY $$session_duration DESC\nLIMIT 20"),
+    ("Newest events", "table", "SELECT timestamp, event, distinct_id, properties.$$current_url\nFROM events\nORDER BY timestamp DESC\nLIMIT 20"),
+]
+
+priv fn sql_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let q = ask.get("q")
+    let kind = ask.get("as")
+    if !is_one_of(KINDS, kind) { kind = "" }
+    let result = ""
+    let first = if q.trim().len() == 0 { EXAMPLES[0].2.clone() } else { q.clone() }
+    if q.trim().len() > 0 {
+        let t0 = std.perf.now_ns()
+        let r = try bloodstat.ask(q, ask.now)
+        let us = (std.perf.now_ns() - t0) / 1000
+        match r {
+            .Ok(a) => {
+                if kind.len() == 0 { kind = guess_kind(a) }
+                let took = if us < 10_000 { "${one_decimal(us.to_f64() / 1000.0)} ms" } else { "${us / 1000} ms" }
+                let views = "<div class=\"ranges\">"
+                for (id, name) in [("table", "Table"), ("line", "Line"), ("bars", "Bars"), ("number", "Number")] { views.push("<a href=\"/sql?as=$id&q=${encode(q)}\"${if id == kind { " aria-current=\"true\"" } else { "" }}>$name</a>") }
+                views.push("</div>")
+                let rows = if a.rows.len() == 1 { "1 row" } else { "${with_commas(a.rows.len())}${if a.more { " of more" } else { "" }} rows" }
+                result = "<div class=\"line\" style=\"margin:26px 0 16px\"><b>$rows</b><span class=\"soft\">${with_commas(a.scanned)} events read in $took</span><span class=\"push\"></span>$views<form method=\"post\" action=\"/chart\" class=\"line\"><input type=\"hidden\" name=\"sql\" value=\"${esc(q)}\"><input type=\"hidden\" name=\"kind\" value=\"$kind\"><input name=\"title\" placeholder=\"Title\" aria-label=\"Title of the chart\" required size=\"14\"><button class=\"quiet\">Add to overview</button></form></div>${draw(a, kind)}"
+            }
+            .Err(AskError.Sql(e)) => result = "<p class=\"wrong\" style=\"margin-top:20px\">${esc(e.why)}</p>"
+            .Err(_) => result = "<p class=\"wrong\" style=\"margin-top:20px\">A part file couldn't be read.</p>"
+        }
+    }
+    let examples = ""
+    for (name, as_kind, sql) in EXAMPLES { examples.push("<li><a href=\"/sql?as=$as_kind&q=${encode(sql)}\"><span>$name</span></a></li>") }
+    page("SQL", "/sql", "<div class=\"top\"><h1>SQL</h1></div><div class=\"pair thin\"><div><form><textarea name=\"q\" spellcheck=\"false\" aria-label=\"Your question in SQL\">${esc(first)}</textarea><div class=\"line\" style=\"margin-top:10px\"><button>Ask</button><span class=\"soft\">or Command-Enter</span></div></form>$result</div><div class=\"lists\" style=\"margin:0;display:block\"><header><h2>Examples</h2></header><ol class=\"rows\">$examples</ol></div></div>")
+}
+
+/// The chart that fits an answer, if nobody chose one.
+priv fn guess_kind(a: Answer) -> str {
+    if a.rows.len() == 1 && a.names.len() == 1 && a.rows[0][0] is .Num(_) { return "number" }
+    if a.names.len() == 2 && a.rows.len() > 1 && a.rows[0][1] is .Num(_) {
+        if a.rows[0][0] is .Day(_) | .Time(_) { return "line" }
+        if a.rows[0][0] is .Text(_) && a.rows.len() <= 40 { return "bars" }
+    }
+    "table"
+}
+
+/// Draws an answer.
+priv fn draw(a: Answer, kind: str) -> str {
+    if a.rows.len() == 0 { return "<p class=\"soft\">No rows</p>" }
+    let last = a.names.len() - 1
+    match kind {
+        "number" => "<div class=\"big\">${esc(if a.rows[0][last] is .Num(x) { pretty(x) } else { a.rows[0][last].show() })}</div><div class=\"soft\">${esc(a.names[last])}</div>"
+        "line" if a.names.len() >= 2 => {
+            let s = Series { unit: a.names[1].clone() }
+            let n = a.rows.len()
+            for i in 0..n {
+                let v = a.rows[i][0]
+                let name = match v { .Day(t) => day_name(t), .Time(t) => "${day_name(t)}, ${show_time(t)[11..16]}", _ => v.show() }
+                if i == 0 || i == n - 1 || i == n / 2 { s.marks.push((i, name.clone())) }
+                s.labels.push(name)
+                s.values.push(a.rows[i][1].num() ?? 0.0)
+            }
+            line_chart(s)
+        }
+        "bars" if a.names.len() >= 2 => {
+            let max: f64 = 0.0
+            for r in a.rows { max = std.f64.max(max, r[1].num() ?? 0.0) }
+            let out = "<ol class=\"rows\">"
+            for i in 0..std.num.min(a.rows.len(), 100) {
+                let n = a.rows[i][1].num() ?? 0.0
+                let name = a.rows[i][0]
+                out.push("<li><div class=\"row\" style=\"--w:${one_decimal(if max > 0.0 { std.f64.max(n, 0.0) / max * 100.0 } else { 0.0 })}%\"><span>${if name.is_null() { "(none)" } else { esc(name.show()) }}</span><b>${pretty(n)}</b></div></li>")
+            }
+            out.push("</ol>")
+            out
+        }
+        _ => {
+            let out = "<div class=\"scroll\"><table class=\"table\"><thead><tr>"
+            let numeric: Vec<bool> = [a.rows[0][i] is .Num(_) for i in 0..a.names.len()]
+            for i in 0..a.names.len() { out.push("<th${if numeric[i] { " class=\"n\"" } else { "" }}>${esc(a.names[i])}</th>") }
+            out.push("</tr></thead><tbody>")
+            for i in 0..std.num.min(a.rows.len(), 1000) {
+                out.push("<tr>")
+                for j in 0..a.names.len() {
+                    let v = a.rows[i][j]
+                    out.push("<td${if numeric[j] { " class=\"n\"" } else if v is .Time(_) { " class=\"t\"" } else { "" }}>${if v is .Num(x) { pretty(x) } else { esc(clip(v.show(), 400)) }}</td>")
+                }
+                out.push("</tr>")
+            }
+            out.push("</tbody></table></div>")
+            out
+        }
+    }
+}
+
+priv fn change_charts(req: http.Request) -> http.Response needs { Desk } {
+    let s = Desk.read()
+    let remove = form_value(req, "remove")
+    if remove.len() > 0 {
+        let _ = s.charts.try_remove(std.num.parse_u64(remove) ?? std.u64.MAX)
+    } else {
+        s.charts.push(Chart { title: clip(form_value(req, "title"), 100), sql: form_value(req, "sql"), kind: form_value(req, "kind") })
+    }
+    let done: Option<()> = try Desk.write(s)
+    if done is .None { http.Response.status(503) } else { see_other("/") }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Set up
+
+/// The address of this server, as the browser sees it.
+pub fn own_address(req: http.Request) -> str {
+    let host = req.header("host") ?? "localhost"
+    let scheme = req.header("x-forwarded-proto") ?? (if host.starts_with("localhost") || host.starts_with("127.") { "http" } else { "https" })
+    "$scheme://$host"
+}
+
+priv fn snippet(token: str, address: str) -> str {
+    "<pre id=\"code\"><del>- posthog.init(\"phc_your_posthog_token\", {</del><del>-   api_host: \"https://us.i.posthog.com\",</del><ins>+ posthog.init(\"${esc(token)}\", {</ins><ins>+   api_host: \"${esc(address)}\",</ins>    defaults: \"2025-11-30\",\n  })</pre>"
+}
+
+priv fn welcome(ask: Ask) -> http.Response needs { Store, Desk } {
+    let token = Desk.read().token
+    page("Welcome", "/", "<div class=\"stack\" style=\"max-width:700px\"><h1>Nothing counted yet</h1><p>Change two lines where your app starts PostHog, and open your app. This page fills up by itself.</p>${snippet(token, ask.home)}<p>New to this? <a href=\"/setup\"><b>Set up from the start</b></a></p></div><meta http-equiv=\"refresh\" content=\"4\">")
+}
+
+priv fn setup_page(ask: Ask) -> http.Response needs { Store, Desk } {
+    let s = Desk.read()
+    let address = ask.home
+    let old = ""
+    for t in s.old_tokens { old.push("<li><div class=\"row\"><code>${esc(t)}</code><form method=\"post\"><input type=\"hidden\" name=\"forget\" value=\"${esc(t)}\"><button class=\"quiet\" style=\"padding:2px 10px\">Remove</button></form></div></li>") }
+    page("Set up", "/setup", "<div class=\"top\"><h1>Set up</h1></div><ol class=\"steps\"><li><h2>An app that uses PostHog</h2><p>Change two lines. Everything else stays as it is.</p>${snippet(s.token, address)}<p class=\"soft\">On a server, change the token and <code>host</code> in the same way.</p></li><li><h2>An app without it</h2><p>Put this in the head of your pages. The script comes from this server.</p><pre id=\"tag\">&lt;script src=\"${esc(address)}/static/array.js\"&gt;&lt;/script&gt;\n&lt;script&gt;\n  posthog.init(\"${esc(s.token)}\", { api_host: \"${esc(address)}\", defaults: \"2025-11-30\" })\n&lt;/script&gt;</pre><p><button class=\"quiet\" data-copy=\"#tag\">Copy</button></p></li><li><h2>Your coding agent</h2><p>It can ask questions, look into errors and add charts.</p><pre id=\"agent\">claude mcp add --transport http bloodstat ${esc(address)}/mcp --header \"Authorization: Bearer ${esc(s.key)}\"</pre><p><button class=\"quiet\" data-copy=\"#agent\">Copy</button></p></li><li><h2>Keep a token you have</h2><p>If you can't change the token in an app, add the one it has. Then only the address changes.</p><form method=\"post\" class=\"line\"><input name=\"token\" placeholder=\"phc_…\" aria-label=\"Token\" required size=\"44\"><button class=\"quiet\">Add</button></form><ol class=\"rows\">$old</ol></li><li><h2>Recordings</h2><p>${if s.record { "Visits are recorded. What people type is hidden." } else { "Visits aren't recorded." }}</p><form method=\"post\"><button class=\"quiet\" name=\"record\" value=\"${if s.record { "off" } else { "on" }}\">${if s.record { "Stop recording" } else { "Record visits" }}</button></form></li></ol>")
+}
+
+priv fn change_setup(req: http.Request) -> http.Response needs { Desk } {
+    let s = Desk.read()
+    let token = form_value(req, "token").trim()
+    let forget = form_value(req, "forget")
+    let record = form_value(req, "record")
+    if token.len() > 0 && token.len() <= 200 && !s.old_tokens.contains(token) { s.old_tokens.push(token) }
+    if forget.len() > 0 { s.old_tokens.retain({ t => t != forget }) }
+    if record.len() > 0 { s.record = record == "on" }
+    let done: Option<()> = try Desk.write(s)
+    if done is .None { http.Response.status(503) } else { see_other("/setup") }
+}

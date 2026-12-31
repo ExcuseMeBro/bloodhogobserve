@@ -1,0 +1,70 @@
+{
+  "posthog": "7.1 GB",
+  "posthog_mb": 7110,
+  "containers": 50,
+  "ours": "1.7 MB",
+  "ours_mb": 1.6975,
+  "events": "10 million",
+  "posthog_memory_gb": 10.79,
+  "ours_memory": "4 MB",
+  "times_less": "3,000x",
+  "race_note": "Same machine, same events, same answers. Both as installed, 31 Dec 2026.",
+  "memory_note": [
+    "Same machine, 31 Dec 2026.",
+    "PostHog also does much more."
+  ],
+  "questions": [
+    {
+      "name": "Events by name",
+      "ours": 13.2,
+      "posthog": 87.21
+    },
+    {
+      "name": "Page views per day",
+      "ours": 13.29,
+      "posthog": 109.91
+    },
+    {
+      "name": "Visitors per day",
+      "ours": 50.27,
+      "posthog": 251.55
+    },
+    {
+      "name": "Visitors in 30 days",
+      "ours": 12.74,
+      "posthog": 279.53
+    },
+    {
+      "name": "Top pages",
+      "ours": 29.66,
+      "posthog": 3376.42
+    },
+    {
+      "name": "Top sources",
+      "ours": 34.78,
+      "posthog": 7788.26
+    },
+    {
+      "name": "Browsers per week",
+      "ours": 18.79,
+      "posthog": 6693.12
+    },
+    {
+      "name": "Revenue per day",
+      "ours": 12.53,
+      "posthog": 187.46
+    },
+    {
+      "name": "Page speed, 75th percentile",
+      "ours": 53.53,
+      "posthog": 1066.7
+    },
+    {
+      "name": "Newest events",
+      "ours": 1.26,
+      "posthog": 119.84
+    }
+  ],
+  "ours_memory_mb": 3.66,
+  "times_faster": "83x faster"
+}

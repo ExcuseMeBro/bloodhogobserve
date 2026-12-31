@@ -1,0 +1,223 @@
+/// Recordings of visits. The recorder in the browser sends a piece every few seconds. Each piece is zipped and
+/// added to the file of its session, and one line about it goes to the index.
+namespace bloodstat
+
+/// What is known about one recording.
+pub struct Replay {
+    pub session: str
+    pub distinct_id: str
+    pub start: i64
+    pub end: i64
+    pub clicks: u64 = 0
+    pub inputs: u64 = 0
+    /// Errors in the console.
+    pub errors: u64 = 0
+    pub url: str = ""
+    pub bytes: u64 = 0
+}
+
+/// A line of the index.
+@derive(std.Json)
+priv struct Piece { s: str, d: str, a: i64, z: i64, c: u64 = 0, i: u64 = 0, e: u64 = 0, u: str = "", b: u64 = 0 }
+
+pub shareable service Replays {
+    /// Adds the pieces in one request. Returns how many there were.
+    fn add(json: [u8], a: Arrival) -> u64 fails { BadUpload, std.sys.IoError }
+    /// All recordings, the newest first.
+    fn all() -> Vec<Replay>
+    fn find(session: str) -> Option<Replay>
+    /// The pieces of a recording: for each its length in four bytes, then the zipped JSON.
+    fn read(session: str) -> Vec<u8> fails { std.sys.IoError }
+    fn forget(before: i64) fails { std.sys.IoError }
+}
+
+/// A session id as a file name. SDKs send UUIDs. Anything else gets the name of its hash.
+priv fn file_name(session: str) -> str {
+    let plain = session.len() > 0 && session.len() <= 64
+    for b in std.bytes.of_str(session) { if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') { plain = false } }
+    if plain { session.clone() } else { "x${std.enc.hex_str(std.hash.blake3(session)[0..16])}" }
+}
+
+priv fn add_piece(mut all: Map<str, Replay>, p: Piece) {
+    let r = all.get_cloned(p.s) ?? Replay { session: p.s.clone(), distinct_id: p.d.clone(), start: p.a, end: p.z }
+    r.start = std.num.min(r.start, p.a)
+    r.end = std.num.max(r.end, p.z)
+    r.clicks += p.c
+    r.inputs += p.i
+    r.errors += p.e
+    r.bytes += p.b
+    if r.url.len() == 0 { r.url = p.u.clone() }
+    // Somebody who signs in during a visit is that person from then on.
+    r.distinct_id = p.d.clone()
+    all.insert(p.s.clone(), r)
+}
+
+/// Counts what happens in a piece.
+priv fn study(data: std.json.Cursor, mut p: Piece) fails { std.json.Bad } {
+    let list = data
+    while list.next_elem()? is .Some(e) {
+        let at = e.opt_f64("timestamp")? ?? 0.0
+        let ts = round_off(at, FAR)
+        if ts > 0 && ts < FAR.to_i64() {
+            p.a = if p.a == 0 { ts } else { std.num.min(p.a, ts) }
+            p.z = std.num.max(p.z, ts)
+        }
+        let kind = e.opt_u64("type")? ?? 99
+        let .Some(d) = e.opt_field("data")? else { continue }
+        if !(d.kind()? is .Object) { continue }
+        if kind == 4 && p.u.len() == 0 { p.u = d.opt_str("href")? ?? "" }
+        if kind == 3 {
+            let source = d.opt_u64("source")? ?? 99
+            if source == 2 && d.opt_u64("type")? == .Some(2) { p.c += 1 }
+            if source == 5 { p.i += 1 }
+        }
+        if kind == 6 && d.opt_field("payload")? is .Some(load) && load.kind()? is .Object && load.opt_str("level")? == .Some("error") { p.e += 1 }
+    }
+}
+
+/// The text of a field, or nothing when it is something else.
+priv fn text_of(c: std.json.Cursor, key: str) -> str {
+    let s: Option<Option<str>> = try c.opt_str(key)
+    (s ?? .None) ?? ""
+}
+
+/// The pieces in a request, with the bytes for the file of each.
+priv fn read_pieces(json: [u8], a: Arrival) -> Vec<(Piece, Vec<u8>)> fails { BadUpload } {
+    let out: Vec<(Piece, Vec<u8>)> = []
+    let ok = a.trusted || a.tokens.contains(a.token)
+    try {
+        let c = std.json.Cursor.new(json)
+        let source = json
+        if c.kind()? is .Object && c.opt_field("batch")? is .Some(batch) {
+            if a.tokens.contains(text_of(c, "api_key")) || a.tokens.contains(text_of(c, "token")) { ok = true }
+            source = batch.raw()?
+        }
+        let list = std.json.Cursor.new(source)
+        if list.kind()? is .Array {
+            while list.next_elem()? is .Some(e) { read_piece(e, a, mut ok, mut out)? }
+        } else {
+            read_piece(list, a, mut ok, mut out)?
+        }
+    } catch {
+        std.json.Bad { .. } => fail BadUpload.Malformed
+    }
+    if !ok { fail BadUpload.WrongToken }
+    out
+}
+
+priv fn read_piece(e: std.json.Cursor, a: Arrival, mut ok: bool, mut out: Vec<(Piece, Vec<u8>)>) fails { std.json.Bad } {
+    let .Some(props) = e.opt_field("properties")? else { return }
+    if a.tokens.contains(text_of(props, "token")) || a.tokens.contains(text_of(e, "api_key")) { ok = true }
+    let .Some(data) = props.opt_field("$$snapshot_data")? else { return }
+    let session = text_of(props, "$$session_id")
+    if session.len() == 0 { return }
+    let who = text_of(props, "distinct_id")
+    if who.len() == 0 { who = text_of(e, "distinct_id") }
+    let p = Piece { s: session, d: who, a: 0, z: 0 }
+    let body: Vec<u8> = std.bytes.of_str("{\"w\":${std.json.encode(text_of(props, "$$window_id"))},\"e\":")
+    // Older recorders send one snapshot, newer ones a list.
+    if data.kind()? is .Array { body.push_bytes(data.raw()?) } else {
+        body.push('[')
+        body.push_bytes(data.raw()?)
+        body.push(']')
+    }
+    body.push('}')
+    study(std.json.Cursor.new(body).field("e")?, mut p)?
+    if p.a == 0 {
+        p.a = a.now
+        p.z = a.now
+    }
+    let zipped = std.compress.gzip.compress(body)
+    let framed: Vec<u8> = Vec.with_capacity(zipped.len() + 4)
+    framed.push_u32_le(zipped.len().to_u32())
+    framed.push_bytes(zipped)
+    p.b = framed.len()
+    out.push((move p, move framed))
+}
+
+priv fn open_replays(dir: str) -> Shared<Mutex<Map<str, Replay>>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/replays")?
+    let all: Map<str, Replay> = Map.new()
+    let path = "$dir/replays.log"
+    if std.sys.Fs.exists(path)? {
+        for line in std.text.from_utf8_lossy(std.sys.Fs.read(path)?).lines() {
+            let p: Option<Piece> = try std.json.decode<Piece>(line)
+            if p is .Some(piece) { add_piece(mut all, piece) }
+        }
+    }
+    std.sync.Shared.new_mutex<Map<str, Replay>>(move all)
+}
+
+pub layer Replays.Disk(move dir: str): Replays needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index: Shared<Mutex<Map<str, Replay>>> = open_replays(dir)?
+
+    fn add(json: [u8], a: Arrival) -> u64 fails { BadUpload, std.sys.IoError } {
+        let pieces = read_pieces(json, a)?
+        for (p, bytes) in pieces {
+            append("$dir/replays/${file_name(p.s)}", bytes)?
+            append("$dir/replays.log", "${std.json.encode(p)}\n")?
+            std.sync.Shared.with_mutex(index, { mut all => add_piece(mut all, p) })
+        }
+        pieces.len()
+    }
+
+    fn all() -> Vec<Replay> {
+        let out = std.sync.Shared.with_mutex(index, { all => all.values() })
+        out.sort_by { a, b => b.start.cmp(a.start) }
+        out
+    }
+
+    fn find(session: str) -> Option<Replay> { std.sync.Shared.with_mutex(index, { all => all.get_cloned(session.clone()) }) }
+
+    fn read(session: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read("$dir/replays/${file_name(session)}")? }
+
+    fn forget(before: i64) fails { std.sys.IoError } {
+        let gone = std.sync.Shared.with_mutex(index, { mut all =>
+            let gone: Vec<str> = []
+            for r in all.values() { if r.end < before { gone.push(r.session.clone()) } }
+            for s in gone { let _ = all.remove(s) }
+            gone
+        })
+        if gone.len() == 0 { return }
+        for s in gone { std.sys.Fs.remove("$dir/replays/${file_name(s)}") ?? () }
+        // The index only keeps lines about recordings that are still there.
+        let kept = ""
+        for line in std.text.from_utf8_lossy(std.sys.Fs.read("$dir/replays.log")?).lines() {
+            let p: Option<Piece> = try std.json.decode<Piece>(line)
+            if p is .Some(piece) && !gone.contains(piece.s) {
+                kept.push(line)
+                kept.push("\n")
+            }
+        }
+        std.sys.Fs.write_atomic("$dir/replays.log", kept)?
+    }
+}
+
+test "pieces of a visit become one recording" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        let one = r#"[{"event":"$snapshot","properties":{"token":"phc_a","distinct_id":"v1","$session_id":"s-1","$window_id":"w","$snapshot_data":[{"type":4,"data":{"href":"https://a.example/x"},"timestamp":1000},{"type":3,"data":{"source":2,"type":2},"timestamp":2500},{"type":2,"data":"zipped","timestamp":1001}]}}]"#
+        let two = one.replace("1000", "4000").replace("v1", "ada").replace("\"type\":4,\"data\":{\"href\":\"https://a.example/x\"}", "\"type\":6,\"data\":{\"payload\":{\"level\":\"error\"}}")
+        let a = Arrival { now: 9000, tokens: ["phc_a"] }
+        provide { Replays.Disk("/d") } {
+            assert Replays.add(one, a)? == 1
+            assert Replays.add(two, a)? == 1
+            let r: Option<u64> = try Replays.add(one.replace("phc_a", "phc_b"), a)
+            assert r.is_none()
+        }
+        provide { Replays.Disk("/d") } {
+            let all = Replays.all()
+            assert all.len() == 1
+            assert all[0].start == 1000 && all[0].end == 4000 && all[0].clicks == 2 && all[0].errors == 1 && all[0].distinct_id == "ada" && all[0].url == "https://a.example/x"
+            let file = Replays.read("s-1")?
+            assert file.len() == all[0].bytes
+            let len = std.bytes.load_u32_le(file, 0).to_u64()
+            let first = std.text.from_utf8_lossy(std.compress.gzip.decompress(file.view_range(4, 4 + len), 10_000)?)
+            assert first.starts_with("{\"w\":\"w\",\"e\":[{\"type\":4")
+            Replays.forget(5000)?
+            assert Replays.all().len() == 0 && !std.sys.Fs.exists("/d/replays/s-1")?
+        }
+        provide { Replays.Disk("/d") } { assert Replays.all().len() == 0 }
+        assert file_name("../../etc/passwd").starts_with("x") && !file_name("../x").contains("/")
+    }
+}

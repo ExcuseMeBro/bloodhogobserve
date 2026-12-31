@@ -1,0 +1,533 @@
+/// What the functions of the SQL do with single values.
+namespace bloodstat
+
+/// What a question may know about the world around it.
+pub struct World {
+    pub now: i64 = 0
+    pub zone: Zone = Zone {}
+}
+
+pub fn call(f: Func, a: [Value], w: World) -> Value {
+    match f {
+        .And => {
+            for v in a { if !v.truth() { return .Bool(false) } }
+            .Bool(true)
+        }
+        .Or => {
+            for v in a { if v.truth() { return .Bool(true) } }
+            .Bool(false)
+        }
+        .Not => if a[0].is_null() { .Null } else { .Bool(!a[0].truth()) }
+        // As in PostHog, nothing is different from everything but nothing, and never more or less.
+        .Eq => if a[0].is_null() && a[1].is_null() { .Bool(true) } else { compare(a[0], a[1], w, { o => o == .Equal }) }
+        .Ne => if a[0].is_null() != a[1].is_null() { .Bool(true) } else { compare(a[0], a[1], w, { o => o != .Equal }) }
+        .Lt => compare(a[0], a[1], w, { o => o == .Less })
+        .Le => compare(a[0], a[1], w, { o => o != .Greater })
+        .Gt => compare(a[0], a[1], w, { o => o == .Greater })
+        .Ge => compare(a[0], a[1], w, { o => o != .Less })
+        .In | .NotIn => {
+            if a[0].is_null() { return .Bool(f == .NotIn) }
+            for i in 1..a.len() {
+                if compare(a[0], a[i], w, { o => o == .Equal }).truth() { return .Bool(f == .In) }
+            }
+            .Bool(f == .NotIn)
+        }
+        .Add => add(a[0], a[1], 1, w)
+        .Sub => add(a[0], a[1], -1, w)
+        .Mul => math(a, { x, y => x * y })
+        .Div => math(a, { x, y => if y == 0.0 { std.f64.NAN } else { x / y } })
+        .Mod => math(a, { x, y => if y == 0.0 { std.f64.NAN } else { x - y * (x / y).trunc() } })
+        .IntDiv => math(a, { x, y => if y == 0.0 { std.f64.NAN } else { (x / y).trunc() } })
+        .Pow => math(a, { x, y => std.f64.pow(x, y) })
+        .Neg => if a[0].num() is .Some(x) { .Num(-x) } else { .Null }
+        .Like | .NotLike | .ILike | .NotILike => {
+            if a[0].is_null() || a[1].is_null() { return .Bool(f == .NotLike || f == .NotILike) }
+            let fold = f == .ILike || f == .NotILike
+            let text = if fold { a[0].show().lower() } else { a[0].show() }
+            let pattern = if fold { a[1].show().lower() } else { a[1].show() }
+            .Bool(like(text, pattern) == (f == .Like || f == .ILike))
+        }
+        .Match => {
+            if a[0].is_null() || a[1].is_null() { return .Null }
+            if Pattern.read(a[1].show()) is .Some(p) { .Bool(p.found(a[0].show())) } else { .Null }
+        }
+        .IsNull => .Bool(a[0].is_null())
+        .IsNotNull => .Bool(!a[0].is_null())
+        .If => if a[0].truth() { a[1].clone() } else { a[2].clone() }
+        .MultiIf => {
+            let i: u64 = 0
+            while i + 1 < a.len() {
+                if a[i].truth() { return a[i + 1].clone() }
+                i += 2
+            }
+            if i < a.len() { a[i].clone() } else { .Null }
+        }
+        .Coalesce => {
+            for v in a { if !v.is_null() { return v.clone() } }
+            .Null
+        }
+        .NullIf => if Value.same(a[0], a[1]) == .Some(true) { .Null } else { a[0].clone() }
+        .Empty => if a[0].is_null() { .Null } else { .Bool(a[0].show().len() == 0) }
+        .NotEmpty => if a[0].is_null() { .Null } else { .Bool(a[0].show().len() > 0) }
+        .ToText => if a[0].is_null() { .Null } else { .Text(a[0].show()) }
+        .ToNum => if a[0].num() is .Some(x) { .Num(x) } else { .Null }
+        .ToInt => if a[0].num() is .Some(x) { .Num(x.trunc()) } else { .Null }
+        .ToDate => if as_time(a[0], w) is .Some(t) { .Day(floor_div(w.zone.local(t), DAY_MS) * DAY_MS) } else { .Null }
+        .ToTime => if as_time(a[0], w) is .Some(t) { .Time(w.zone.local(t)) } else { .Null }
+        .StartOf | .Truncate => {
+            let .Some(t) = as_time(a[0], w) else { return .Null }
+            start_of(w.zone.local(t), a[1].show())
+        }
+        .HourOf => civil(a[0], w, { c => c.hour })
+        .MinuteOf => civil(a[0], w, { c => c.minute })
+        .WeekdayOf => civil(a[0], w, { c => c.weekday })
+        .DayOf => civil(a[0], w, { c => c.day })
+        .MonthOf => civil(a[0], w, { c => c.month })
+        .YearOf => civil(a[0], w, { c => c.year })
+        .DateDiff => {
+            if as_time(a[1], w) is .Some(x) && as_time(a[2], w) is .Some(y) {
+                .Num(units_between(w.zone.local(x), w.zone.local(y), a[0].show()).to_f64())
+            } else { .Null }
+        }
+        .Unix => if as_time(a[0], w) is .Some(t) { .Num((t / 1000).to_f64()) } else { .Null }
+        .UnixMilli => if as_time(a[0], w) is .Some(t) { .Num(t.to_f64()) } else { .Null }
+        .Span => {
+            let (ms, months) = unit_of(a[1].show()) ?? return .Null
+            let n = round_off(a[0].num() ?? 0.0, if ms > 0 { FAR / ms.to_f64() } else { 100_000.0 })
+            .Span { ms: n * ms, months: n * months }
+        }
+        .Now => .Time(w.zone.local(w.now))
+        .Today => .Day(floor_div(w.zone.local(w.now), DAY_MS) * DAY_MS)
+        .Yesterday => .Day(floor_div(w.zone.local(w.now), DAY_MS) * DAY_MS - DAY_MS)
+        .Lower => text(a[0], { s => s.lower() })
+        .Upper => text(a[0], { s => s.upper() })
+        .Trim => text(a[0], { s => s.trim() })
+        .Length => {
+            if a[0].is_null() { return .Null }
+            if list_length(a[0].show()) is .Some(n) { return .Num(n.to_f64()) }
+            let n: u64 = 0
+            for b in std.bytes.of_str(a[0].show()) { if b & 0xc0 != 0x80 { n += 1 } }
+            .Num(n.to_f64())
+        }
+        .Concat => {
+            let out = ""
+            for v in a { out.push(v.show()) }
+            .Text(out)
+        }
+        .Substring => {
+            if a[0].is_null() { return .Null }
+            let from = std.num.max(round_off(a[1].num() ?? 1.0, FAR), 1).to_u64() - 1
+            let count = if a.len() > 2 { std.num.max(round_off(a[2].num() ?? 0.0, FAR), 0).to_u64() } else { std.u64.MAX }
+            let out = ""
+            let i: u64 = 0
+            for c in a[0].show().chars() {
+                if i >= from && i - from < count { out.push_char(c) }
+                i += 1
+            }
+            .Text(out)
+        }
+        .Replace => text(a[0], { s => if a[1].show().len() == 0 { s.clone() } else { s.replace(a[1].show(), a[2].show()) } })
+        .StartsWith => if a[0].is_null() { .Null } else { .Bool(a[0].show().starts_with(a[1].show())) }
+        .EndsWith => if a[0].is_null() { .Null } else { .Bool(a[0].show().ends_with(a[1].show())) }
+        .Position => {
+            if a[0].is_null() { return .Null }
+            let at: Option<u64> = try a[0].show().find(a[1].show())
+            .Num(if at is .Some(i) { (i + 1).to_f64() } else { 0.0 })
+        }
+        .ReplaceOne => text(a[0], { s =>
+            let from = a[1].show()
+            let at: Option<u64> = if from.len() == 0 { .None } else { try s.find(from) }
+            if at is .Some(i) { "${s[0..i]}${a[2].show()}${s[i + from.len()..]}" } else { s.clone() }
+        })
+        .Domain => text(a[0], { s => url_host(s) })
+        .BareDomain => text(a[0], { s =>
+            let host = url_host(s)
+            if host.starts_with("www.") { host[4..].clone() } else { host }
+        })
+        .Path => text(a[0], { s => url_path(s).to_owned() })
+        .CutQuery => text(a[0], { s =>
+            let from = std.bytes.find_byte2(s, 0, s.len(), '?', '#')
+            if from == s.len() || s.byte(from) == '#' { return s.clone() }
+            "${s[0..from]}${s[std.bytes.find_byte(s, from, s.len(), '#')..]}"
+        })
+        .CutAll => text(a[0], { s => s[0..std.bytes.find_byte2(s, 0, s.len(), '?', '#')].clone() })
+        .Split => {
+            // The parts as JSON, so that [1] works on the answer.
+            let out = "["
+            for part in a[1].show().split(a[0].show()) {
+                if out.len() > 1 { out.push(",") }
+                out.push(std.json.encode(part))
+            }
+            out.push("]")
+            .Text(out)
+        }
+        .Round => {
+            let x = a[0].num() ?? return .Null
+            let places = if a.len() > 1 { round_off(a[1].num() ?? 0.0, 300.0) } else { 0 }
+            let scale = std.f64.pow(10.0, places.to_f64())
+            // Halves go to the even number, as in ClickHouse.
+            .Num((x * scale).round_ties_even() / scale)
+        }
+        .Floor => if a[0].num() is .Some(x) { .Num(x.floor()) } else { .Null }
+        .Ceil => if a[0].num() is .Some(x) { .Num(x.ceil()) } else { .Null }
+        .Abs => if a[0].num() is .Some(x) { .Num(x.abs()) } else { .Null }
+        .Sqrt => if a[0].num() is .Some(x) { .Num(x.sqrt()) } else { .Null }
+        .Log => if a[0].num() is .Some(x) { .Num(std.f64.ln(x)) } else { .Null }
+        .Least => pick(a, .Less)
+        .Greatest => pick(a, .Greater)
+        .Json => {
+            let at = a[0].clone()
+            for i in 1..a.len() { at = json_inside(at, a[i]) }
+            at
+        }
+    }
+}
+
+priv fn compare(a: Value, b: Value, w: World, ok: Ordering -> bool) -> Value {
+    if a.is_null() || b.is_null() { return .Bool(false) }
+    // Text next to a time is a time: timestamp > '2026-12-01'.
+    if (a is .Time(_) | .Day(_)) && b is .Text(s) {
+        let .Some(t) = wall_time(s, w) else { return .Bool(false) }
+        return compare(a, .Time(t), w, ok)
+    }
+    if a is .Text(s) && (b is .Time(_) | .Day(_)) {
+        let .Some(t) = wall_time(s, w) else { return .Bool(false) }
+        return compare(.Time(t), b, w, ok)
+    }
+    if Value.same(a, b) == .Some(true) { return .Bool(ok(.Equal)) }
+    // A number next to text that isn't one is only ever different.
+    if (a is .Num(_)) != (b is .Num(_)) && (a.num() is .None || b.num() is .None) { return .Bool(ok(.Greater) && ok(.Less)) }
+    .Bool(ok(Value.order(a, b)))
+}
+
+priv fn math(a: [Value], f: (f64, f64) -> f64) -> Value {
+    if a[0].num() is .Some(x) && a[1].num() is .Some(y) {
+        let r = f(x, y)
+        if r.is_nan() { .Null } else { .Num(r) }
+    } else { .Null }
+}
+
+/// Adds or subtracts numbers, or moves a time.
+priv fn add(a: Value, b: Value, sign: i64, w: World) -> Value {
+    if a is .Span { ms, months } && b is .Span { ms: ms2, months: months2 } { return .Span { ms: ms + sign * ms2, months: months + sign * months2 } }
+    if b is .Span { ms, months } {
+        return match a {
+            .Time(t) => .Time(move_months(t, months * sign) + ms * sign)
+            .Day(t) => {
+                let at = move_months(t, months * sign) + ms * sign
+                if ms % DAY_MS == 0 { .Day(at) } else { .Time(at) }
+            }
+            .Text(_) => if as_time(a, w) is .Some(t) { add(.Time(w.zone.local(t)), b, sign, w) } else { .Null }
+            _ => .Null
+        }
+    }
+    if a is .Span { .. } && sign == 1 { return add(b, a, 1, w) }
+    if a is .Day(x) && b is .Day(y) { return .Num(((x - y) / DAY_MS).to_f64()) }
+    if (a is .Time(x) | .Day(x)) && (b is .Time(y) | .Day(y)) { return .Num((x - y).to_f64() / 1000.0) }
+    // A date and a number is a number of days, a time and a number is seconds.
+    if a is .Day(x) && b is .Num(n) { return .Day(x + sign * round_off(n, FAR / DAY_MS.to_f64()) * DAY_MS) }
+    if a is .Time(x) && b is .Num(n) { return .Time(x + sign * round_off(n * 1000.0, FAR)) }
+    math([a.clone(), b.clone()], { x, y => if sign == 1 { x + y } else { x - y } })
+}
+
+pub fn move_months(ms: i64, months: i64) -> i64 {
+    if months == 0 { return ms }
+    let c = Civil.of(ms)
+    let m = c.year * 12 + c.month - 1 + months
+    let year = floor_div(m, 12)
+    let month = m - year * 12 + 1
+    let last = days_from_civil(if month == 12 { year + 1 } else { year }, if month == 12 { 1 } else { month + 1 }, 1) - days_from_civil(year, month, 1)
+    let day = std.num.min(c.day, last)
+    days_from_civil(year, month, day) * DAY_MS + (ms - floor_div(ms, DAY_MS) * DAY_MS)
+}
+
+/// A value as a moment, in UTC. Times in questions are in local time, so that `today` means today.
+pub fn as_time(v: Value, w: World) -> Option<i64> {
+    match v {
+        .Time(t) | .Day(t) => .Some(w.zone.utc(t))
+        .Num(x) => .Some(round_off(if x < 100_000_000_000.0 { x * 1000.0 } else { x }, FAR))
+        .Text(s) => if wall_time(s, w) is .Some(local) { .Some(w.zone.utc(local)) } else { .None }
+        _ => .None
+    }
+}
+
+/// What the clock says at the moment that some text is about. A time with a zone in it is exact, and one
+/// without is what the clock says already.
+pub fn wall_time(s: str, w: World) -> Option<i64> {
+    match read_date(std.bytes.trim_ascii(std.bytes.of_str(s))) {
+        .Some((ms, true)) => .Some(w.zone.local(ms))
+        .Some((ms, false)) => .Some(ms)
+        .None => .None
+    }
+}
+
+/// How many things there are in a list that is written as JSON. `None` if it is something else.
+priv fn list_length(s: str) -> Option<u64> {
+    if s.len() < 2 || s.byte(0) != '[' || s.byte(s.len() - 1) != ']' { return .None }
+    let n: Option<u64> = try {
+        let c = std.json.Cursor.new(s)
+        let n: u64 = 0
+        while c.next_elem()? is .Some(_) { n += 1 }
+        n
+    }
+    n
+}
+
+/// The host in an address, without the port.
+priv fn url_host(s: str) -> str {
+    let from: Option<u64> = try s.find("://")
+    let rest = if from is .Some(i) { s[i + 3..].clone() } else if s.starts_with("//") { s[2..].clone() } else { return "" }
+    let end = std.bytes.find_byte2(rest, 0, rest.len(), '/', '?')
+    end = std.num.min(end, std.bytes.find_byte2(rest, 0, rest.len(), '#', ':'))
+    rest[0..end].clone()
+}
+
+/// The length of a unit in milliseconds, or in months.
+priv fn unit_of(name: str) -> Option<(i64, i64)> {
+    let n = name.ascii_lower_str()
+    let one = if n.ends_with("s") { n[0..n.len() - 1].clone() } else { n }
+    .Some(match one {
+        "second" => (1000i64, 0i64)
+        "minute" => (60_000, 0)
+        "hour" => (3_600_000, 0)
+        "day" => (DAY_MS, 0)
+        "week" => (7 * DAY_MS, 0)
+        "month" => (0, 1)
+        "quarter" => (0, 3)
+        "year" => (0, 12)
+        _ => return .None
+    })
+}
+
+priv fn floor_to(x: i64, step: i64) -> i64 { floor_div(x, step) * step }
+
+/// The start of the minute, hour, day … that a local time is in.
+pub fn start_of(local: i64, unit: str) -> Value {
+    let c = Civil.of(local)
+    match unit.ascii_lower_str() {
+        "second" => .Time(floor_to(local, 1000))
+        "minute" => .Time(floor_to(local, 60_000))
+        "5 minutes" => .Time(floor_to(local, 300_000))
+        "10 minutes" => .Time(floor_to(local, 600_000))
+        "15 minutes" => .Time(floor_to(local, 900_000))
+        "hour" => .Time(floor_to(local, 3_600_000))
+        "day" => .Day(floor_to(local, DAY_MS))
+        "week" => .Day(floor_to(local, DAY_MS) - (c.weekday - 1) * DAY_MS)
+        "week from sunday" => .Day(floor_to(local, DAY_MS) - c.weekday % 7 * DAY_MS)
+        "month" => .Day(days_from_civil(c.year, c.month, 1) * DAY_MS)
+        "quarter" => .Day(days_from_civil(c.year, (c.month - 1) / 3 * 3 + 1, 1) * DAY_MS)
+        "year" => .Day(days_from_civil(c.year, 1, 1) * DAY_MS)
+        _ => .Null
+    }
+}
+
+priv fn units_between(from: i64, to: i64, unit: str) -> i64 {
+    let (ms, months) = unit_of(unit) ?? return 0
+    if months > 0 {
+        let a = Civil.of(from)
+        let b = Civil.of(to)
+        return ((b.year * 12 + b.month) - (a.year * 12 + a.month)) / months
+    }
+    // 1970 began on a Thursday, and weeks begin on Monday.
+    let shift = if ms == 7 * DAY_MS { 4 * DAY_MS } else { 0 }
+    floor_div(to - shift, ms) - floor_div(from - shift, ms)
+}
+
+priv fn civil(v: Value, w: World, f: Civil -> i64) -> Value {
+    if as_time(v, w) is .Some(t) { .Num(f(Civil.of(w.zone.local(t))).to_f64()) } else { .Null }
+}
+
+priv fn text(v: Value, f: str -> str) -> Value { if v.is_null() { .Null } else { .Text(f(v.show())) } }
+
+priv fn pick(a: [Value], want: Ordering) -> Value {
+    let best: Value = .Null
+    for v in a {
+        if v.is_null() { continue }
+        if best.is_null() || Value.order(v, best) == want { best = v.clone() }
+    }
+    best
+}
+
+/// `%` is any text and `_` is any one letter.
+pub fn like(s: str, pattern: str) -> bool {
+    let a: [u8] = s
+    let p: [u8] = pattern
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while i < a.len() {
+        if j < p.len() && p[j] == '%' {
+            star = .Some((i, j))
+            j += 1
+        } else if j < p.len() && p[j] == '_' {
+            i += 1
+            while i < a.len() && a[i] & 0xc0 == 0x80 { i += 1 }
+            j += 1
+        } else if j + 1 < p.len() && p[j] == '\\' && p[j + 1] == a[i] {
+            i += 1
+            j += 2
+        } else if j < p.len() && p[j] == a[i] {
+            i += 1
+            j += 1
+        } else if star is .Some((from, at)) {
+            star = .Some((from + 1, at))
+            i = from + 1
+            j = at + 1
+        } else {
+            return false
+        }
+    }
+    while j < p.len() && p[j] == '%' { j += 1 }
+    j == p.len()
+}
+
+/// The host of an address, without `www.`.
+pub fn url_domain(s: str) -> view str {
+    let at: u64 = if (try s.find("://")).ok() is .Some(i) { i + 3 } else { 0 }
+    let end = std.bytes.find_byte3(s, at, s.len(), '/', '?', '#')
+    let from = if s[at..end].starts_with("www.") { at + 4 } else { at }
+    s[from..end]
+}
+
+/// The path of an address, without what comes after a question mark.
+pub fn url_path(s: str) -> view str {
+    let at: u64 = if (try s.find("://")).ok() is .Some(i) { std.bytes.find_byte(s, i + 3, s.len(), '/') } else { 0 }
+    let end = std.bytes.find_byte2(s, at, s.len(), '?', '#')
+    s[at..end]
+}
+
+/// A field or an element of some JSON.
+priv fn json_inside(v: Value, key: Value) -> Value {
+    let .Text(json) = v else { return .Null }
+    let found: Option<Value> = try {
+        let c = std.json.Cursor.new(json)
+        let kind = c.kind()?
+        let inside: Option<std.json.Cursor> = if kind is .Array {
+            // The first element is 1, as everywhere in this SQL.
+            let n = std.num.max(round_off(key.num() ?? 0.0, FAR), 0).to_u64()
+            let left = n
+            let hit: Option<std.json.Cursor> = .None
+            while c.next_elem()? is .Some(e) {
+                left -= if left > 0 { 1 } else { 0 }
+                if left == 0 {
+                    hit = .Some(e)
+                    break
+                }
+            }
+            if n == 0 { .None } else { hit }
+        } else if kind is .Object { c.opt_field(key.show())? } else { .None }
+        if inside is .Some(e) { json_value(e)? } else { .Null }
+    }
+    found ?? .Null
+}
+
+pub fn json_value(c: std.json.Cursor) -> Value fails { std.json.Bad } {
+    match c.kind()? {
+        .Null => .Null
+        .Bool => .Bool(c.as_bool()?)
+        .Number => .Num(c.as_f64()?)
+        .Str => .Text(c.as_str()?)
+        _ => .Text(std.text.from_utf8_lossy(c.raw()?))
+    }
+}
+
+priv fn run(sql: str) -> str {
+    let e: Option<Expr> = try parse_expr(sql)
+    // 2026-12-31 09:30:15 in Amsterdam, a Thursday.
+    let w = World { now: 1_798_705_815_000, zone: Zone { steps: [(std.i64.MIN, 3_600_000)] } }
+    let v = simple_value(e ?? .Lit(.Text("did not parse")), w)
+    if v.is_null() { "null" } else { v.show() }
+}
+
+/// The value of an expression without columns.
+pub fn simple_value(e: Expr, w: World) -> Value {
+    match e {
+        .Lit(v) => v.clone()
+        .Call { f, args } => call(f, [simple_value(x, w) for x in args], w)
+        _ => .Null
+    }
+}
+
+test "functions" {
+    let cases = [
+        ("1 + 2 * 3 - 4 / 8", "6.5")
+        ("7 % 4 + intDiv(7, 2)", "6")
+        ("1 / 0", "null")
+        ("round(2.345, 2)", "2.35")
+        ("now()", "2026-12-31 09:30:15")
+        ("today() - 1", "2026-12-30")
+        ("now() - INTERVAL 1 MONTH", "2026-11-30 09:30:15")
+        ("now() - INTERVAL 90 MINUTE", "2026-12-31 08:00:15")
+        ("now() - INTERVAL '7 days'", "2026-12-24 09:30:15")
+        ("toStartOfWeek(now())", "2026-12-27")
+        ("toStartOfWeek(now(), 1)", "2026-12-28")
+        ("dateTrunc('week', now())", "2026-12-28")
+        ("toStartOfWeek(toDate('2026-12-27'))", "2026-12-27")
+        ("toStartOfMonth(now())", "2026-12-01")
+        ("toStartOfQuarter(now())", "2026-10-01")
+        ("toStartOfFiveMinutes(now())", "2026-12-31 09:30:00")
+        ("dateTrunc('hour', now())", "2026-12-31 09:00:00")
+        ("toDayOfWeek(now()) * 100 + toHour(now())", "409")
+        ("extract(year FROM now())", "2026")
+        ("dateDiff('day', '2026-12-25', now())", "6")
+        ("toDate('2026-12-30T23:30:00Z')", "2026-12-31")
+        ("'2026-12-31' = today()", "true")
+        ("toUnixTimestamp('2026-12-31 09:30:15')", "1798705815")
+        ("toUnixTimestamp64Milli(toDateTime('2026-12-31 09:30:15'))", "1798705815000")
+        ("lower('ÀB') || upper('c')", "àbC")
+        ("length('añb')", "3")
+        ("substring('añbc', 2, 2)", "ñb")
+        ("concat('a', 1, null, true)", "a1true")
+        ("replace('a-b-c', '-', '')", "abc")
+        ("domain('https://www.shop.example:8080/a?b=1')", "www.shop.example")
+        ("domainWithoutWWW('https://www.shop.example/a?b=1')", "shop.example")
+        ("round(2.5) + round(3.5)", "6")
+        ("replaceOne('a-b-c', '-', '')", "ab-c")
+        ("cutQueryString('https://a.example/x?b=1#top')", "https://a.example/x#top")
+        ("cutQueryStringAndFragment('/x?b=1#top')", "/x")
+        ("length(splitByChar(',', 'a,b,c'))", "3")
+        ("toFloatOrZero('abc') + 1", "1")
+        ("null = null", "true")
+        ("null != 'a'", "true")
+        ("NOT (null = 'a')", "true")
+        ("null NOT IN ('a', 'b')", "true")
+        ("null NOT LIKE 'a%'", "true")
+        ("null > 1", "false")
+        ("isNull(empty(null))", "true")
+        ("'axb' LIKE 'a\\_b'", "false")
+        ("'a_b' LIKE 'a\\_b'", "true")
+        ("toDate('2026-12-31') - toDate('2026-12-25')", "6")
+        ("dateDiff('week', '2026-12-26', '2026-12-28')", "1")
+        ("toDateTime('2026-12-30 09:00:00.250000') = '2026-12-30T08:00:00.250Z'", "true")
+        ("toDateTime('2026-12-30 09:00:00 +02:00')", "2026-12-30 08:00:00")
+        ("path('https://shop.example/a/b?c=1#d')", "/a/b")
+        ("cutQueryString('/a?b')", "/a")
+        ("'/blog/x' LIKE '/blog/%'", "true")
+        ("'50%' LIKE '50\\\\%'", "true")
+        ("'Chrome' ILIKE '%ROM_'", "true")
+        ("'a' NOT LIKE 'a%'", "false")
+        ("match('order-42', '^order-[0-9]+$$')", "true")
+        ("3 IN (1, 2, 3)", "true")
+        ("'x' NOT IN ('a', 'b')", "true")
+        ("null = 1", "false")
+        ("coalesce(null, 'b')", "b")
+        ("if(2 > 1, 'yes', 'no')", "yes")
+        ("CASE WHEN 1 > 2 THEN 'a' WHEN 2 > 1 THEN 'b' ELSE 'c' END", "b")
+        ("CASE 3 WHEN 1 THEN 'a' WHEN 3 THEN 'c' END", "c")
+        ("multiIf(1 > 2, 'a', 'b')", "b")
+        ("5 BETWEEN 1 AND 5 AND 6 NOT BETWEEN 1 AND 5", "true")
+        ("'42'::int + 1", "43")
+        ("JSONExtractString('{\"a\":{\"b\":[1,2]}}', 'a', 'b')", "[1,2]")
+        ("JSONExtract('{\"a\":[5,6]}', 'a', 2)", "6")
+        ("greatest(3, 9, 4)", "9")
+        ("abs(-3)", "3")
+        ("'10' > '9'", "false")
+        ("toInt('10') > 9", "true")
+        ("'abc' = 5", "false")
+        ("'abc' != 5", "true")
+    ]
+    for (sql, want) in cases {
+        if run(sql) != want { let _ = dbg(sql.clone()) }
+        assert run(sql) == want
+    }
+}

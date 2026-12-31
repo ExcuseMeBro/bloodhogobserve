@@ -1,0 +1,139 @@
+namespace bloodstat
+
+const WEB: str = r#"{"api_key":"phc_a","batch":[{"uuid":"01a2c93b-9888-731f-8b27-3bb52b454142","event":"$pageview","properties":{"$browser":"Chrome","$browser_version":143,"utm_term":null,"distinct_id":"01a2c93b-9883-7259-afee-aa34a3e8eada","token":"phc_a","$insert_id":"v1gp","$session_id":"01a2c93b-9892-7213-a54d-bf4e9f470b9c","$is_identified":false,"title":"A \"shop\""},"timestamp":"2026-12-30T23:14:15.816Z"},{"uuid":"01a2c93b-9f7e-7794-aa39-2de1d07be5fc","event":"$identify","properties":{"$browser":"Chrome","distinct_id":"user-1","$anon_distinct_id":"01a2c93b-9883-7259-afee-aa34a3e8eada","token":"phc_a","$session_id":"01a2c93b-9892-7213-a54d-bf4e9f470b9c"},"$set":{"name":"Ada"},"timestamp":"2026-12-30T23:14:17.599Z"}],"sent_at":"2026-12-30T23:14:18.000Z"}"#
+
+priv fn at(now: i64) -> Arrival { Arrival { now, tokens: ["phc_a"] } }
+
+priv fn text_at(t: Hot, key: str, row: u64) -> str {
+    let c = t.cols.find_index({ c => c.key == key }) ?? return "no column"
+    if row >= t.cols[c].codes.len() || t.cols[c].codes[row] == 0 { return "-" }
+    entry_text(t.cols[c].dict.entry(t.cols[c].codes[row].to_u64()))
+}
+
+test "a batch from the web SDK" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        // The visitor's clock is two seconds behind.
+        let got = t.read(WEB, at(1_798_672_460_000), false)?
+        assert got.events == 2 && t.rows() == 2
+        assert t.ts[0] == 1_798_672_457_816
+        assert text_at(t, ".event", 0) == "$$pageview" && text_at(t, ".event", 1) == "$$identify"
+        assert text_at(t, ".distinct_id", 0) == "01a2c93b-9883-7259-afee-aa34a3e8eada"
+        assert text_at(t, "$$browser_version", 0) == "143" && text_at(t, "$$browser_version", 1) == "-"
+        assert text_at(t, "title", 0) == "A \"shop\""
+        assert text_at(t, "$$set", 1) == "{\"name\":\"Ada\"}"
+        assert text_at(t, "$$insert_id", 0) == "-" && text_at(t, "token", 0) == "-" && text_at(t, "utm_term", 0) == "no column"
+        // The visitor from the first event is the person who signed in with the second.
+        assert got.joins.len() == 1 && People.person(got.joins[0].id) == 0 && got.joins[0].person == 1 && !got.joins[0].force
+        assert t.cols[COL_SESSION].numbers == [0] && t.cols[COL_PERSON].numbers == [0, 1]
+        assert t.uuids[0] == 0x01 && t.uuids[1] == 0xa2 && t.uuids[15] == 0x42
+    }
+}
+
+test "a request that is cut off adds nothing" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let _ = t.read(WEB, at(1_798_672_460_000), false)?
+        for k in 1..40u64 {
+            let n = WEB.len() * k / 40
+            let r = try t.read(WEB[..n], at(0), false)
+            assert r is .Err(BadUpload.Malformed)
+            assert t.rows() == 2 && t.uuids.len() == 32
+            for c in t.cols { assert c.codes.len() <= 2 }
+        }
+        let _ = t.read(WEB, at(1_798_672_460_000), false)?
+        assert t.rows() == 4 && text_at(t, "title", 2) == "A \"shop\"" && text_at(t, "title", 3) == "-"
+    }
+}
+
+test "someone else's token adds nothing" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let r = try t.read(WEB.replace("phc_a", "phc_b"), at(0), false)
+        assert r is .Err(BadUpload.WrongToken)
+        assert t.rows() == 0
+        // No token at all.
+        let none = try t.read(r#"{"event":"a","distinct_id":"b"}"#, at(0), false)
+        assert none is .Err(BadUpload.WrongToken)
+        assert t.rows() == 0
+    }
+}
+
+test "one event, a list, and the newest server format" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let one = t.read(r#"{"api_key":"phc_a","event":"paid","distinct_id":42,"properties":{"amount":42.5,"items":[1,2]}}"#, at(5000), false)?
+        assert one.events == 1 && t.ts[0] == 5000
+        assert text_at(t, ".distinct_id", 0) == "42" && text_at(t, "amount", 0) == "42.5" && text_at(t, "items", 0) == "[1,2]"
+        let list = t.read(r#"[{"event":"a","properties":{"token":"phc_a","distinct_id":"x"},"offset":1000},{"event":"b","properties":{"token":"phc_a"}}]"#, at(5000), false)?
+        // The second has nobody who did it.
+        assert list.events == 1 && t.ts[1] == 4000
+        let arrival = Arrival { now: 1_798_672_463_000, sent: .Some(1_798_672_462_000), token: "phc_a", tokens: ["phc_a"] }
+        let v1 = t.read(r#"{"created_at":"2026-12-30T23:14:22.723Z","batch":[{"event":"invoice sent","uuid":"01a2c93b-b37f-728f-9a47-9a1d2ea25e31","distinct_id":"user-1","timestamp":"2026-12-30T23:14:22.000Z","options":{},"properties":{"$set":{"plan":"pro"}}}]}"#, arrival, true)?
+        assert v1.ids == ["01a2c93b-b37f-728f-9a47-9a1d2ea25e31"]
+        assert t.ts[2] == 1_798_672_463_000
+        assert text_at(t, "$$set", 2) == "{\"plan\":\"pro\"}"
+    }
+}
+
+test "bodies come plain, zipped, and as an old form" {
+    let out: Vec<u8> = []
+    assert body_json(WEB, mut out) && out.len() == WEB.len()
+    assert body_json(std.compress.gzip.compress(WEB), mut out) && std.bytes.eq(out, WEB)
+    let form = "data=${std.enc.base64_str("{\"event\":\"a\"}", .Standard).replace("=", "%3D")}&compression=base64"
+    assert body_json(form, mut out) && std.bytes.eq(out, "{\"event\":\"a\"}")
+    let broken = std.compress.gzip.compress(WEB)
+    broken.truncate(broken.len() - 20)
+    assert !body_json(broken, mut out)
+}
+
+test "times" {
+    assert parse_time("2026-12-30T23:14:15.816Z") == .Some(1_798_672_455_816)
+    assert parse_time("2026-12-31T00:14:15.816+01:00") == .Some(1_798_672_455_816)
+    assert parse_time("1970-01-01T00:00:00.000Z") == .Some(0)
+    assert parse_time("2024-02-29T12:00:00.000Z") == .Some(1_709_208_000_000)
+    assert parse_time("1798672455816") == .Some(1_798_672_455_816)
+    assert parse_time("yesterday") == .None
+    for s in ["2026-11-05 10:00:00", "2026-11-05 10:00:00.000000", "2026-11-05T10:00:00", "2026-11-05 10:00:00+00:00", "2026-11-05 11:00:00 +01:00", "2026-11-05T04:30:00.000-0530", "2026-11-05 10:00", "2026-11-05 10:00:00 UTC"] {
+        assert parse_time(s) == .Some(1_793_872_800_000)
+    }
+    assert parse_time("2026-11-05T10:00:00.123456") == .Some(1_793_872_800_123) && parse_time("2026-11-05T10:00:00.5Z") == .Some(1_793_872_800_500)
+    assert parse_time("2026-11-05") == .Some(1_793_836_800_000)
+    for s in ["2026-11-05 noon", "2026-13-05", "2026-11-05T25:00:00", "2026-11-05 10:00:00 Mars", "2026-11-05T10:00:00+", "2026-11-05T"] { assert parse_time(s) == .None }
+}
+
+test "events beside a list, without a person, and with odd numbers" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        // What stands next to the list isn't an event, and a dropped event leaves nothing for the next one.
+        let r = t.read(r#"{"api_key":"phc_a","timestamp":"2026-12-30T00:00:00.000Z","event":"no","batch":[{"event":"x","offset":5},{"event":"a","distinct_id":"b","offset":10,"properties":{"n":10}},{"event":"a","distinct_id":"b","properties":{"n":10.0,".event":"mine"}}],"distinct_id":"no"}"#, at(5000), false)?
+        assert r.events == 2 && t.rows() == 2 && t.ts == [4990, 5000]
+        assert text_at(t, ".event", 0) == "a" && text_at(t, ".event", 1) == "a" && text_at(t, "..event", 1) == "mine"
+        assert t.cols[3].key == "n" && t.cols[3].codes == [1, 1]
+        let _ = t.read(r#"{"api_key":"phc_a","event":"a","distinct_id":"b","properties":{"n":1e1,"m":-0.50,"big":12345678901234567890,"huge":1e999}}"#, at(5000), false)?
+        assert t.cols[3].codes == [1, 1, 1] && text_at(t, "m", 2) == "-0.5" && text_at(t, "huge", 2) == "no column" || text_at(t, "huge", 2) == "-"
+        // Events without an id each get their own.
+        assert !std.bytes.eq(t.uuids.view_range(0, 16), t.uuids.view_range(16, 32)) && !std.bytes.eq(t.uuids.view_range(16, 32), t.uuids.view_range(32, 48))
+    }
+}
+
+test "a file from the past keeps its times" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let a = Arrival { now: 1_798_672_460_000, trusted: true, past: true }
+        let _ = t.read(r#"{"batch":[{"event":"a","distinct_id":"b","timestamp":"2026-11-05T10:00:00.000Z"}],"sent_at":"2026-11-05T10:00:01.000Z"}"#, a, false)?
+        assert t.ts[0] == 1_793_872_800_000
+        let _ = t.read(r#"[{"event":"a","distinct_id":"b","timestamp":1793872800000},{"event":"a","distinct_id":"b","timestamp":1793872800.5}]"#, a, false)?
+        assert t.ts[1] == 1_793_872_800_000 && t.ts[2] == 1_793_872_800_500
+        let r = try t.read(r#"{"event":"a","distinct_id":"b","timestamp":"last week"}"#, a, false)
+        assert r is .Err(BadUpload.Malformed) && t.rows() == 3
+    }
+}
+
+test "a wrong clock can't put an event in the far future" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let _ = t.read(r#"{"api_key":"phc_a","event":"a","distinct_id":"b","timestamp":"2099-01-01T00:00:00.000Z"}"#, at(7000), false)?
+        assert t.ts[0] == 7000
+    }
+}

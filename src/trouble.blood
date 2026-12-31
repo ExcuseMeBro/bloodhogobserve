@@ -1,0 +1,88 @@
+/// Errors that people ran into. Those with the same cause get the same number, so they show up as one.
+namespace bloodstat
+
+/// Adds what the first exception of an event says: its type, its message, where it happened, and the
+/// number of the issue it belongs to.
+pub fn put_trouble(mut t: Hot, list: [u8]) {
+    let kind = ""
+    let message = ""
+    let place = ""
+    let sum = std.hash.WyHash.new(9)
+    try {
+        let c = std.json.Cursor.new(list)
+        if c.next_elem()? is .Some(first) {
+            kind = first.opt_str("type")? ?? ""
+            message = first.opt_str("value")? ?? ""
+            if first.opt_field("stacktrace")? is .Some(stack) && stack.opt_field("frames")? is .Some(frames) {
+                place = place_of(frames, mut sum)?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => {}
+    }
+    sum.update(kind)
+    if place.len() == 0 { sum.update(steady(message)) }
+    let id = std.bytes.Bytes.new()
+    id.push_hex(sum.finish(), 16, .Lower)
+    for (key, value) in [("$$issue", id.to_str() ?? ""), ("$$issue_type", kind), ("$$issue_message", message), ("$$issue_place", place)] {
+        if value.len() > 0 {
+            let col = t.column(COL_EVENT, key)
+            let _ = t.put(col, TAG_STR, value)
+        }
+    }
+}
+
+/// Where it happened: the innermost frame of the app's own code, or of any code. Every frame of the
+/// app counts for the issue, but not its line, because lines move with every release.
+priv fn place_of(move frames: std.json.Cursor, mut sum: std.hash.WyHash) -> str fails { std.json.Bad } {
+    let last = ""
+    let own = ""
+    while frames.next_elem()? is .Some(f) {
+        let func = f.opt_str("function")? ?? "?"
+        let file = f.opt_str("filename")? ?? ""
+        let line = f.opt_u64("lineno")? ?? 0
+        let nameless = func == "?" || func == "<anonymous>" || func.len() == 0
+        let text = if file.len() == 0 { func.clone() } else if nameless { "$file:$line" } else { "$func ($file:$line)" }
+        if f.bool_or("in_app", false)? {
+            sum.update(func)
+            sum.update(steady(file))
+            own = text.clone()
+        }
+        last = text
+    }
+    if own.len() > 0 { own } else {
+        sum.update(last)
+        last
+    }
+}
+
+/// Text without its numbers, so that "Order 41 not found" and "Order 42 not found" are the same.
+priv fn steady(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let was = false
+    for b in std.bytes.of_str(s) {
+        let digit = b >= '0' && b <= '9'
+        if !digit { out.push_byte(b) } else if !was { out.push_byte('#') }
+        was = digit
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+test "the same mistake is one issue, whatever the order number" {
+    assert steady("Order 41 not found in 3 shops") == "Order # not found in # shops"
+    let t = Hot.new(1)
+    let one = r#"[{"type":"TypeError","value":"x of 41","stacktrace":{"frames":[{"function":"main","filename":"https://a.example/app.js","lineno":10,"in_app":true},{"function":"pay","filename":"https://a.example/pay.js","lineno":77,"in_app":true}]}}]"#
+    t.begin(1, [0; 16])
+    put_trouble(mut t, one)
+    t.begin(2, [0; 16])
+    put_trouble(mut t, one.replace("77", "78").replace("41", "42"))
+    t.begin(3, [0; 16])
+    put_trouble(mut t, one.replace("pay\"", "refund\""))
+    let issue = t.column(COL_EVENT, "$$issue")
+    assert t.cols[issue].codes == [1, 1, 2]
+    let place = t.column(COL_EVENT, "$$issue_place")
+    assert entry_text(t.cols[place].dict.entry(1)) == "pay (https://a.example/pay.js:77)"
+    t.begin(4, [0; 16])
+    put_trouble(mut t, one.replace("\"function\":\"pay\",", ""))
+    assert entry_text(t.cols[place].dict.entry(4)) == "https://a.example/pay.js:77"
+}

@@ -1,0 +1,181 @@
+namespace bloodstat
+
+priv fn event(token: str, name: str, extra: str) -> str { "{\"api_key\":\"$token\",\"event\":${std.json.encode(name)},\"distinct_id\":\"ada\",\"properties\":{\"$$pathname\":\"/\",\"$$session_id\":\"s1\"$extra}}" }
+
+priv fn body_of(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone()
+        .Bytes(b) => std.text.from_utf8_lossy(b)
+        _ => ""
+    }
+}
+
+priv fn signed_in(key: str) -> str { "Cookie: other=1; $COOKIE${cookie_value(key)}\r\n" }
+
+/// All pages, with an event, an error and a recording in the store.
+const PAGES_ALL: [str; 14] = ["/", "/?range=24h&metric=views", "/?range=7d&f=%24pathname%3D%2F", "/?range=all", "/events", "/events?event=paid", "/events/new", "/people", "/people?find=ad%25a", "/person?id=ada", "/replays", "/errors", "/sql", "/setup"]
+
+test "nothing but the front door is open without the key" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        let s = Desk.read()
+        for p in PAGES_ALL {
+            let r = http.call(.Get, p)
+            assert r.status == 303 && (r.header("location") ?? "").starts_with("/login?next=")
+        }
+        for p in ["/api/projects/1/query/", "/mcp"] {
+            assert http.call(.Post, p, "", "{}").status == 401
+            assert http.call(.Post, p, "Authorization: Bearer ${s.token}\r\n", "{}").status == 401
+        }
+        assert http.call(.Get, "/", "Cookie: $COOKIE\r\n").status == 303
+        // The first page says what to change in the app, with the address that this browser used.
+        assert body_of(http.call(.Get, "/", "Host: stats.shop.example\r\n${signed_in(s.key)}")).contains("api_host: \"https://stats.shop.example\"")
+        assert http.call(.Get, "/", "Cookie: $COOKIE${s.key}\r\n").status == 303
+        assert http.call(.Get, "/login?key=wrong").status == 200
+        // The key gives a cookie that isn't the key, and leads on only to a page of this server.
+        let r = http.call(.Get, "/login?key=${s.key}&next=%2Ferrors")
+        assert r.status == 303 && r.header("location") == .Some("/errors")
+        let cookie = r.header("set-cookie") ?? ""
+        assert cookie.contains(cookie_value(s.key)) && !cookie.contains(s.key) && cookie.contains("HttpOnly") && cookie.contains("SameSite=Lax")
+        for evil in ["https%3A%2F%2Fevil.example", "%2F%2Fevil.example", "%2F%5Cevil.example"] {
+            assert http.call(.Get, "/login?key=${s.key}&next=$evil").header("location") == .Some("/")
+        }
+        // Another website can't change something in the name of the owner.
+        assert http.call(.Post, "/setup", "${signed_in(s.key)}Sec-Fetch-Site: cross-site\r\n", "record=off").status == 403
+        assert Desk.read().record
+    }
+}
+
+test "every page shows, and what visitors type stays text" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        let s = Desk.read()
+        let evil = "<script>alert(1)</script>'\\\"--"
+        let json = std.json.encode(evil)
+        for e in [
+            event(s.token, evil, ",\"$$browser\":$json,\"$$referring_domain\":$json,\"$$el_text\":$json,\"$$timezone\":$json")
+            event(s.token, "$$pageview", ",\"$$pathname\":$json")
+            event(s.token, "$$identify", ",\"$$set\":{\"name\":$json,\"email\":$json}")
+            event(s.token, "$$exception", ",\"$$exception_list\":[{\"type\":$json,\"value\":$json,\"stacktrace\":{\"frames\":[{\"function\":$json,\"filename\":$json,\"lineno\":3,\"context_line\":$json,\"pre_context\":[$json]}]}}]")
+        ] { assert http.call(.Post, "/e/", "", e).status == 200 }
+        let snap = "[{\"event\":\"$$snapshot\",\"properties\":{\"token\":\"${s.token}\",\"distinct_id\":$json,\"$$session_id\":\"s1\",\"$$snapshot_data\":[{\"type\":4,\"data\":{\"href\":$json},\"timestamp\":1000}]}}]"
+        assert http.call(.Post, "/s/", "", snap).status == 200
+        s.charts.push(Chart { title: evil.clone(), sql: "SELECT ${quote(evil)}" })
+        s.charts.push(Chart { title: "bad", sql: evil.clone(), kind: "line" })
+        s.old_tokens.push(evil.clone())
+        Desk.write(s)?
+        let me = signed_in(s.key)
+        let issue = ask("SELECT properties.$$issue FROM events WHERE event = '$$exception'", 1)?.rows[0][0].show()
+        let pages = PAGES_ALL.to_vec()
+        for p in ["/error?id=$issue", "/replay?id=s1", "/errors?show=solved", "/sql?q=${encode("SELECT event, properties.$$browser FROM events")}", "/sql?as=bars&q=${encode("SELECT event, count() FROM events GROUP BY 1")}", "/sql?q=${encode(evil)}", "/people?find=${encode(evil)}", "/?f=${encode("$$browser=$evil")}"] { pages.push(p.clone()) }
+        for p in pages {
+            let r = http.call(.Get, p, me)
+            let html = body_of(r)
+            if r.status != 200 || html.contains("alert(1)</script>") || html.contains("<script>alert") { let _ = dbg(p.clone()) }
+            assert r.status == 200
+            assert !html.contains("alert(1)</script>") && !html.contains("<script>alert")
+            if !p.starts_with("/events/new") { assert (r.header("content-security-policy") ?? "").contains("script-src 'self'") }
+        }
+        assert body_of(http.call(.Get, "/", me)).contains("&lt;script&gt;alert(1)")
+        assert http.call(.Get, "/nothing", me).status == 404
+    }
+}
+
+test "buttons" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        let me = signed_in(Desk.read().key)
+        assert http.call(.Post, "/setup", me, "record=off").status == 303 && !Desk.read().record
+        assert http.call(.Post, "/setup", me, "token=phc_old").status == 303
+        // An app that still has its old token is let in from now on.
+        assert http.call(.Post, "/batch/", "", "{\"api_key\":\"phc_old\",\"batch\":[{\"event\":\"a\",\"distinct_id\":\"b\"}]}").status == 200
+        assert http.call(.Post, "/setup", me, "forget=phc_old").status == 303
+        assert http.call(.Post, "/batch/", "", "{\"api_key\":\"phc_old\",\"batch\":[{\"event\":\"a\",\"distinct_id\":\"b\"}]}").status == 401
+        assert http.call(.Post, "/chart", me, "title=Orders&kind=number&sql=SELECT+count()+FROM+events").status == 303
+        assert body_of(http.call(.Get, "/", me)).contains("Orders")
+        assert http.call(.Post, "/chart", me, "remove=0").status == 303 && Desk.read().charts.len() == 0
+        assert http.call(.Post, "/error?id=x", me, "id=x&do=solve").status == 303 && Desk.read().solved.len() == 1
+        assert http.call(.Post, "/error?id=x", me, "id=x&do=ignore").status == 303 && Desk.read().ignored == ["x"] && Desk.read().solved.len() == 0
+    }
+}
+
+test "what SDKs ask for" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        let s = Desk.read()
+        let from_site = "Origin: https://shop.example\r\nAccess-Control-Request-Headers: content-type, posthog-sdk-info\r\n"
+        let pre = http.call(.Options, "/i/v0/e/?ip=1", from_site)
+        assert pre.status == 204 && pre.header("access-control-allow-origin") == .Some("https://shop.example") && pre.header("access-control-allow-headers") == .Some("content-type, posthog-sdk-info")
+        let r = http.call(.Post, "/i/v0/e/", from_site, event(s.token, "a", ""))
+        assert r.status == 200 && r.header("access-control-allow-origin") == .Some("https://shop.example") && body_of(r) == "{\"status\":\"Ok\"}"
+        let v1 = http.call(.Post, "/i/v1/analytics/events", "Authorization: Bearer ${s.token}\r\n", "{\"batch\":[{\"event\":\"a\",\"uuid\":\"01a2c93b-b37f-728f-9a47-9a1d2ea25e31\",\"distinct_id\":\"b\",\"timestamp\":\"2026-12-30T23:14:22.000Z\"}]}")
+        assert body_of(v1) == "{\"results\":{\"01a2c93b-b37f-728f-9a47-9a1d2ea25e31\":{\"result\":\"ok\"}}}"
+        assert http.call(.Post, "/batch/", "", event("phc_wrong", "a", "")).status == 401
+        assert http.call(.Post, "/batch/", "", "{\"api_key\":").status == 400
+        for p in ["/flags/?v=2", "/decide/?v=3", "/array/${s.token}/config"] { assert body_of(http.call(if p.starts_with("/array") { .Get } else { .Post }, p, "", "{}")).contains("\"endpoint\":\"/s/\"") }
+        assert body_of(http.call(.Get, "/array/${s.token}/config.js")).contains("_POSTHOG_REMOTE_CONFIG[\"${s.token}\"]=")
+        for p in ["/array/phc_wrong/config.js", "/array/config.js", "/array//config.js", "/static/", "/static/x.css"] { assert http.call(.Get, p).status == 404 }
+        for p in ["/static/array.js", "/static/1.468.0/lazy-recorder.js", "/static/recorder.js?v=1.395.0", "/static/exception-autocapture.js", "/_/x/app.css"] {
+            let f = http.call(.Get, p)
+            assert f.status == 200 && f.header("content-encoding") == .Some("gzip")
+        }
+        assert http.call(.Get, "/static/surveys.js").status == 200
+        assert http.call(.Get, "/_/x/../../etc/passwd").status == 404
+    }
+}
+
+test "agents" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        let s = Desk.read()
+        let me = "Authorization: Bearer ${s.key}\r\n"
+        let _ = http.call(.Post, "/e/", "", event(s.token, "paid", ",\"amount\":5"))
+        let hello = body_of(http.call(.Post, "/mcp", me, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{}}}"))
+        assert hello.contains("\"protocolVersion\":\"2025-06-18\"") && hello.contains("\"tools\":{}")
+        assert http.call(.Post, "/mcp", me, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}").status == 202
+        let tools = std.json.Cursor.new(body_of(http.call(.Post, "/mcp", me, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"))).field("result")?.field("tools")?
+        let n: u64 = 0
+        while tools.next_elem()? is .Some(t) {
+            n += 1
+            assert t.field("inputSchema")?.str_or("type", "")? == "object"
+        }
+        assert n == 5
+        let call_tool = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"query\":\"SELECT event, sum(properties.amount) AS s FROM events GROUP BY event\"}}}"
+        assert body_of(http.call(.Post, "/mcp", me, call_tool)).contains("event | s\\npaid | 5\"}],\"isError\":false")
+        assert body_of(http.call(.Post, "/mcp", me, call_tool.replace("SELECT", "SELEKT"))).contains("\"isError\":true")
+        for t in ["properties", "errors"] { assert body_of(http.call(.Post, "/mcp", me, "{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":{}}}")).contains("\"isError\":false") }
+        let add = "{\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"add_chart\",\"arguments\":{\"title\":\"T\",\"kind\":\"number\",\"query\":\"SELECT count() FROM events\"}}}"
+        assert body_of(http.call(.Post, "/mcp", me, add)).contains("on the dashboard now") && Desk.read().charts.len() == 1
+        let api = body_of(http.call(.Post, "/api/projects/1/query/", me, "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event, count() FROM events GROUP BY event\"}}"))
+        assert api.starts_with("{\"columns\":[\"event\",\"count()\"],\"results\":[[\"paid\",1]]")
+        assert http.call(.Post, "/api/projects/1/query/", me, "{\"query\":\"SELECT nope\"}").status == 400
+    }
+}
+
+priv fn sum(xs: [f64]) -> f64 {
+    let s = 0.0
+    for x in xs { s += x }
+    s
+}
+
+test "charts count everybody once and leave nothing out" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        let now = days_from_civil(2026, 12, 31) * DAY_MS + 9 * 3_600_000
+        // The same person every hour of two days, and once a week for half a year before that.
+        let list: Vec<str> = []
+        for h in 0..48i64 { list.push("{\"event\":\"a\",\"distinct_id\":\"b\",\"timestamp\":${now - h * 3_600_000}}") }
+        for w in 1..26i64 { list.push("{\"event\":\"a\",\"distinct_id\":\"b\",\"timestamp\":${now - w * 7 * DAY_MS}}") }
+        assert Store.add("{\"api_key\":\"phc_a\",\"batch\":[${std.text.join(list, ",")}]}", Arrival { now, tokens: ["phc_a"] }, false)?.events == 73
+        for (range, people, events) in [("24h", 25.0f64, 25.0f64), ("7d", 18.0, 49.0), ("30d", 7.0, 52.0), ("90d", 15.0, 60.0), ("all", 26.0, 73.0)] {
+            let s = span_of(Ask { post: false, path: "/", query: "range=$range", now, home: "" })
+            let where_now = "timestamp >= ${time_of(s.from)}"
+            let counts = buckets(s, "count()", where_now, 0, now)
+            if sum(counts) != events { let _ = dbg("$range ${sum(counts)} ${sum(buckets(s, "uniq(person_id)", where_now, 0, now))}") }
+            assert sum(counts) == events && counts[counts.len() - 1] > 0.0
+            if sum(buckets(s, "uniq(person_id)", where_now, 0, now)) != people { let _ = dbg("$range ${sum(buckets(s, "uniq(person_id)", where_now, 0, now))}") }
+            assert sum(buckets(s, "uniq(person_id)", where_now, 0, now)) == people
+        }
+        // What the app told about somebody, in whatever order it came.
+        for (at, set) in [(3i64, "\"$$set\":{\"plan\":\"pro\"}"), (1, "\"$$set\":{\"plan\":\"free\",\"name\":\"Ada\"},\"$$set_once\":{\"from\":\"google\",\"gclid\":null}"), (2, "\"$$set_once\":{\"from\":\"twitter\",\"via\":\"ad\"}"), (4, "\"$$unset\":[\"via\"]")] {
+            let _ = Store.add("{\"api_key\":\"phc_a\",\"event\":\"$$set\",\"distinct_id\":\"c\",\"timestamp\":${now + at * 1000},\"properties\":{$set}}", Arrival { now, tokens: ["phc_a"] }, false)?
+        }
+        assert told_about("distinct_id = 'c'", now) == "{\"from\":\"google\",\"plan\":\"pro\",\"name\":\"Ada\"}"
+        let row = ask("SELECT any(person.properties.from), any(person.properties.plan), any(person.properties.via), any(person.properties.name) FROM events WHERE distinct_id = 'c'", now)?.rows[0].clone()
+        assert [v.show() for v in row] == ["google", "pro", "", "Ada"]
+    }
+}

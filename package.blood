@@ -1,0 +1,17 @@
+/// Bloodstat: product analytics in one file. It takes events from the PostHog SDKs, keeps them in its
+/// own column files, and serves the dashboard.
+Package {
+    name: "bloodstat"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    src: "src"
+    entry: "bloodstat.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

@@ -1,0 +1,195 @@
+namespace bloodstat
+
+/// 2026-12-31 09:30:00 UTC.
+const NOW: i64 = 1_798_709_400_000
+
+priv fn shop() -> str {
+    r#"[
+    {"api_key":"phc_a","event":"$pageview","distinct_id":"v1","timestamp":"2026-12-29T10:00:00.000Z","properties":{"$session_id":"s1","$browser":"Chrome","$current_url":"https://shop.example/?a=1","$pathname":"/","ms":120}},
+    {"api_key":"phc_a","event":"$pageview","distinct_id":"v1","timestamp":"2026-12-29T10:01:00.000Z","properties":{"$session_id":"s1","$browser":"Chrome","$pathname":"/pay","ms":80}},
+    {"api_key":"phc_a","event":"$identify","distinct_id":"ada","timestamp":"2026-12-29T10:02:00.000Z","properties":{"$session_id":"s1","$anon_distinct_id":"v1","$set":{"plan":"free","city":"Hoorn"}}},
+    {"api_key":"phc_a","event":"paid","distinct_id":"ada","timestamp":"2026-12-29T10:03:00.000Z","properties":{"$session_id":"s1","amount":42.5,"items":["tea","cup"]}},
+    {"api_key":"phc_a","event":"$pageview","distinct_id":"bo","timestamp":"2026-12-30T23:59:59.000Z","properties":{"$session_id":"s2","$browser":"Safari","$pathname":"/","ms":200}},
+    {"api_key":"phc_a","event":"$pageview","distinct_id":"bo","timestamp":"2026-12-31T00:00:01.000Z","properties":{"$session_id":"s2","$browser":"Safari","$pathname":"/blog/x","ms":null}},
+    {"api_key":"phc_a","event":"paid","distinct_id":"bo","timestamp":"2026-12-31T08:00:00.000Z","properties":{"$session_id":"s3","amount":"7.5","address":{"city":"Delft"}}},
+    {"api_key":"phc_a","event":"plan changed","distinct_id":"ada","timestamp":"2026-12-31T09:00:00.000Z","properties":{"$set":{"plan":"pro"},"was":"free"}}
+    ]"#
+}
+
+priv fn load(json: str) needs { Store } fails { AddError } { let _ = Store.add(json, Arrival { now: NOW, tokens: ["phc_a"] }, false)? }
+
+/// The answer as text: rows on lines, values with a bar between them.
+priv fn as_text(a: Answer) -> str {
+    let lines: Vec<str> = []
+    for row in a.rows { lines.push(std.text.join([if v.is_null() { "null" } else { v.show() } for v in row], "|")) }
+    std.text.join(lines, "\n")
+}
+
+priv fn say(sql: str) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    try { as_text(ask(sql, NOW)?) } catch {
+        AskError.Sql(e) => e.why.clone()
+        AskError.Disk(_) => "the disk failed"
+    }
+}
+
+test "answers, from memory and from files" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        load(shop())?
+        for _ in 0..2u64 {
+            let cases = [
+                ("SELECT count() FROM events", "8")
+                ("SELECT count(), uniq(person_id), uniq(distinct_id), uniq($$session_id) FROM events", "8|2|3|3")
+                ("SELECT event, count() FROM events GROUP BY event ORDER BY 2 DESC, 1", "$$pageview|4\npaid|2\n$$identify|1\nplan changed|1")
+                ("SELECT toDate(timestamp) day, uniq(person_id) FROM events GROUP BY day ORDER BY day", "2026-12-29|1\n2026-12-30|1\n2026-12-31|2")
+                ("SELECT toStartOfDay(timestamp) AS day, countIf(event = '$$pageview') AS views, sum(properties.amount) FROM events GROUP BY day ORDER BY day", "2026-12-29|2|42.5\n2026-12-30|1|0\n2026-12-31|1|7.5")
+                ("SELECT properties.$$browser b, count() n FROM events WHERE event = '$$pageview' GROUP BY b ORDER BY b", "Chrome|2\nSafari|2")
+                ("SELECT count() FROM events WHERE timestamp >= '2026-12-30' AND timestamp < '2026-12-31'", "1")
+                ("SELECT count() FROM events WHERE timestamp > now() - INTERVAL 1 DAY", "4")
+                ("SELECT avg(properties.ms), min(properties.ms), max(properties.ms), quantile(0.5)(properties.ms), count(properties.ms) FROM events", "133.33333333333334|80|200|120|3")
+                ("SELECT min(timestamp), max(timestamp) FROM events WHERE event = 'paid'", "2026-12-29 10:03:00|2026-12-31 08:00:00")
+                ("SELECT person_id, argMax(event, timestamp) FROM events GROUP BY person_id ORDER BY 2", "2|paid\n1|plan changed")
+                ("SELECT count() FROM events WHERE properties.$$pathname LIKE '/blog/%' OR properties.amount > 40", "2")
+                ("SELECT count() FROM events WHERE properties.amount = 7.5", "1")
+                ("SELECT count() FROM events WHERE properties.nothing = 'x'", "0")
+                ("SELECT count() FROM events WHERE properties.nothing IS NULL", "8")
+                ("SELECT count() FROM events WHERE 1 = 2", "0")
+                ("SELECT properties.address.city FROM events WHERE properties.address IS NOT NULL", "Delft")
+                ("SELECT event FROM events WHERE properties.items[2] = 'cup'", "paid")
+                ("SELECT event, timestamp FROM events ORDER BY timestamp DESC LIMIT 2", "plan changed|2026-12-31 09:00:00\npaid|2026-12-31 08:00:00")
+                ("SELECT event FROM events LIMIT 1 OFFSET 1", "paid")
+                ("SELECT properties.ms FROM events ORDER BY properties.ms LIMIT 9", "80\n120\n200\nnull\nnull\nnull\nnull\nnull")
+                ("SELECT DISTINCT properties.$$browser FROM events ORDER BY 1 DESC", "Safari\nChrome\nnull")
+                ("SELECT event, count() c FROM events GROUP BY event HAVING c > 1 ORDER BY c", "paid|2\n$$pageview|4")
+                ("SELECT person.properties.plan p, count() FROM events GROUP BY p ORDER BY p", "pro|5\nnull|3")
+                ("SELECT uniqIf(person_id, event = 'paid') / uniq(person_id) FROM events", "1")
+                ("SELECT round(countIf(event='paid') * 100 / count(), 1) || '%' FROM events", "25%")
+                ("SELECT avg(n) FROM (SELECT person_id, count() AS n FROM events GROUP BY person_id)", "4")
+                ("SELECT $$session_id, $$session_duration FROM sessions WHERE $$pageview_count > 0 ORDER BY 2 DESC", "s1|180\ns2|2")
+                ("SELECT count() FROM persons WHERE events > 3", "1")
+                ("SELECT groupArray(event), groupUniqArray(event), length(groupArray(event)) FROM events WHERE $$session_id = 's2'", "[\"$$pageview\",\"$$pageview\"]|[\"$$pageview\"]|2")
+                // As in PostHog, an event without a browser has another browser than Chrome.
+                ("SELECT count() FROM events WHERE properties.$$browser != 'Chrome'", "6")
+                ("SELECT count() FROM events WHERE properties.$$browser NOT IN ('Chrome', 'Edge')", "6")
+                ("SELECT count() FROM events WHERE NOT (properties.$$browser = 'Chrome')", "6")
+                ("SELECT count() FROM events WHERE properties.$$browser NOT LIKE 'C%'", "6")
+                ("SELECT argMax(properties.$$browser, timestamp), argMin(properties.amount, timestamp) FROM events", "Safari|42.5")
+                ("SELECT id, person.properties.plan, properties.city FROM persons ORDER BY 1", "1|pro|Hoorn\n2|null|null")
+                ("SELECT max(timestamp) - min(timestamp), max(toUnixTimestamp64Milli(timestamp)) - min(toUnixTimestamp64Milli(timestamp)) FROM events", "169200|169200000")
+                ("SELECT anyLast(event) FROM events", "plan changed")
+                ("SELECT 1 + 1", "2")
+                ("SELECT count()", "1")
+                ("SELECT event", "Say where event comes from, as in SELECT event FROM events.")
+                ("SELECT event FROM events ORDER BY 5", "There is no column 5 to sort or group by. There is 1.")
+                ("SELECT count() FROM events WHERE timestamp > 'last week'", "I can't read 'last week' as a time. Write it as 2026-12-31 or 2026-12-31 09:30:00.")
+                ("SELECT count() FROM events WHERE timestamp >= '2026-12-31 00:00:01.000000' AND timestamp <= '2026-12-31 08:00:00+00:00'", "2")
+                ("SELECT count() FROM events WHERE toDate(timestamp) = '2026-12-31'", "3")
+                ("SELECT count(DISTINCT properties.$$pathname) FROM events", "3")
+                ("SELECT toHour(timestamp) h, count() FROM events GROUP BY h ORDER BY h", "0|1\n8|1\n9|1\n10|4\n23|1")
+                ("SELECT uuid FROM events WHERE uuid = 'x'", "")
+                ("SELECT properties FROM events WHERE event = 'plan changed'", "{\"$$set\":{\"plan\":\"pro\"},\"was\":\"free\"}")
+                ("SELECT * FROM events WHERE event = 'plan changed'", "2026-12-31 09:00:00|plan changed|ada|{\"$$set\":{\"plan\":\"pro\"},\"was\":\"free\"}")
+                ("SELECT event FROM events GROUP BY 1 LIMIT 0", "")
+                ("SELECT browser FROM events", "I don't know the column browser. A property is written as properties.browser.")
+                ("SELECT event, count() FROM events", "event has to be in GROUP BY, or inside a function such as count() or max().")
+                ("SELECT count() FROM events WHERE count() > 1", "A condition on a total, such as count() > 5, belongs in HAVING.")
+                ("SELECT count() FROM visits", "I don't know the table visits. There are events, sessions and persons.")
+                ("SELECT x FROM (SELECT count() AS n FROM events)", "The question inside has no column x. It has n.")
+            ]
+            for (sql, want) in cases {
+                let got = say(sql)
+                if got != want { let _ = dbg(sql.clone()) }
+                assert got == want
+            }
+            Store.flush()?
+        }
+    }
+}
+
+test "one number is one group, however it was written" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        for n in ["10", "10.0", "1e1", "\"10\"", "\"010\"", "2"] { load("{\"api_key\":\"phc_a\",\"event\":\"a\",\"distinct_id\":\"b\",\"properties\":{\"n\":$n,\"zip\":\"1012\"}}")? }
+        for _ in 0..2u64 {
+            assert say("SELECT properties.n, count() FROM events GROUP BY 1 ORDER BY 2 DESC, 1") == "10|4\n2|1\n010|1"
+            assert say("SELECT uniq(properties.n) FROM events") == "3"
+            assert say("SELECT n, count() FROM (SELECT properties.n AS n FROM events) GROUP BY n ORDER BY 2 DESC, 1") == "10|4\n2|1\n010|1"
+            // Text that looks like a number stays text, so that nobody puts a comma in a postcode.
+            assert ask("SELECT properties.zip, count() FROM events GROUP BY 1", NOW)?.rows[0][0] is .Text(_)
+            Store.flush()?
+        }
+    }
+}
+
+test "visits are measured as a whole" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        load(shop())?
+        for _ in 0..2u64 {
+            let all = visit_stats("", NOW)
+            assert all.visits == 3 && all.bounces == 1 && all.ms == 182_000.0
+            // Only one event was on /pay, but the visit it was in took three minutes.
+            let pay = visit_stats("WHERE properties.$$pathname = '/pay'", NOW)
+            assert pay.visits == 1 && pay.bounces == 0 && pay.ms == 180_000.0
+            Store.flush()?
+        }
+    }
+}
+
+test "what is forgotten is gone from every answer" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        load(shop())?
+        Store.flush()?
+        // The file has newer events as well, so it stays.
+        assert Store.forget(NOW - DAY_MS)? == 0 && Store.totals().parts == 1
+        assert say("SELECT count(), min(timestamp) FROM events") == "4|2026-12-30 23:59:59"
+        assert say("SELECT event FROM events ORDER BY timestamp LIMIT 1") == "$$pageview"
+        assert visit_stats("", NOW).visits == 2
+        assert Store.forget(NOW + DAY_MS)? == 8 && Store.totals().parts == 0
+    }
+}
+
+test "days follow the clock on the wall" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        load(shop())?
+        let q = parse_sql("SELECT toDate(timestamp), count() FROM events GROUP BY 1 ORDER BY 1")?
+        assert as_text(answer(q, NOW)?) == "2026-12-29|4\n2026-12-30|1\n2026-12-31|3"
+        // An hour further east, the visit at 23:59:59 is on the 31st.
+        let p = Plan { world: World { now: NOW, zone: Zone { steps: [(std.i64.MIN, 3_600_000)] } }, groups: [.Call { f: .ToDate, args: [.Field(.Time)] }], totals: [.Agg { f: .Count, args: [], only: [], param: 0.0 }], extras: Extras {} }
+        p.items = [Item { expr: .Group(0), name: "day" }, Item { expr: .Total(0), name: "n" }]
+        p.order = [(.Group(0), false)]
+        p.want = 10
+        let (s, n) = p.run()?
+        assert as_text(p.finish(s, n)) == "2026-12-29|4\n2026-12-31|4"
+    }
+}
+
+test "the fast way and the plain way agree" (seed: u64, mut random: std.Tape) {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+        // Some events, in memory and in up to three files.
+        for _ in 0..random.pick(4) + 1 {
+            let json = "["
+            for i in 0..random.pick(60) + 1 {
+                if i > 0 { json.push(",") }
+                let at = NOW - (random.pick(90) * 3_600_000 + random.pick(1000)).to_i64()
+                json.push("{\"api_key\":\"phc_a\",\"event\":\"e${random.pick(3)}\",\"distinct_id\":\"p${random.pick(9)}\",\"timestamp\":\"$at\",\"properties\":{")
+                json.push("\"a\":${["1", "2.5", "\"x\"", "\"y\"", "true", "null", "\"10\""][random.pick(7)]},\"b\":${random.pick(50)}")
+                if random.pick(3) == 0 { json.push(",\"$$session_id\":\"s${random.pick(20)}\"") }
+                json.push("}}")
+            }
+            json.push("]")
+            load(json)?
+            if random.pick(2) == 0 { Store.flush()? }
+        }
+        let filter = ["", "WHERE event = 'e1'", "WHERE a = 'x' OR b > 25", "WHERE b BETWEEN 10 AND 30 AND NOT a = 'y'", "WHERE timestamp > now() - INTERVAL 30 HOUR", "WHERE lower(toString(a)) = 'x' AND event != 'e0'", "WHERE a IS NOT NULL AND b < 40"][random.pick(7)]
+        let group = ["event", "a", "toStartOfDay(timestamp)", "b % 7", "concat(event, toString(a))", "toHour(timestamp)", "$$session_id"][random.pick(7)]
+        let total = ["count()", "uniq(distinct_id)", "sum(b)", "avg(b)", "min(b)", "max(a)", "countIf(b > 20)", "uniq(a)", "uniq($$session_id)", "max(timestamp)", "quantile(0.9)(b)", "sumIf(b, event = 'e2')", "uniqIf(distinct_id, a = 'x')"]
+        let one = total[random.pick(13)]
+        let two = total[random.pick(13)]
+        let inner = "(SELECT event, timestamp, distinct_id, $$session_id, properties.a AS a, properties.b AS b FROM events LIMIT 100000)"
+        let ask_for = "SELECT $group AS g, $one AS t1, $two AS t2"
+        let tail = "GROUP BY g ORDER BY g, t1, t2 LIMIT 1000"
+        // `a` and `b` are aliases of properties in the first and columns in the second.
+        let fast = say("$ask_for FROM events ${filter} $tail".replace("(b", "(properties.b").replace("(a", "(properties.a").replace(" a ", " properties.a ").replace(" b ", " properties.b ").replace("sumIf(b", "sumIf(properties.b"))
+        let plain = say("$ask_for FROM $inner $filter $tail")
+        if fast != plain { let _ = dbg("$ask_for $filter") }
+        assert fast == plain
+    }
+}

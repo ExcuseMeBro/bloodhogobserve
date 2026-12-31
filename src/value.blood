@@ -1,0 +1,320 @@
+/// One value in a question or an answer.
+namespace bloodstat
+
+pub enum Value {
+    Null
+    Bool(bool)
+    Num(f64)
+    Text(str)
+    /// Milliseconds since 1970.
+    Time(i64)
+    /// The start of a day, in milliseconds since 1970.
+    Day(i64)
+    /// An amount of time: some milliseconds and some whole months.
+    Span { ms: i64, months: i64 }
+}
+
+/// How a value is written as bytes when it is part of a key: a tag, then its text.
+const TAG_NULL: u8 = '0'
+const TAG_TIME: u8 = 't'
+const TAG_DAY: u8 = 'd'
+
+/// Reads a stored value. JSON stays text.
+pub fn Value.from_entry(e: [u8]) -> Value {
+    match e[0] {
+        's' | 'j' => .Text(std.text.from_utf8_lossy(e[1..]))
+        'u' => .Text(entry_text(e))
+        'n' => .Num(number_in(e[1..]))
+        'b' => .Bool(e.len() > 1 && e[1] == 't')
+        't' => .Time(std.bytes.load_u64_le(e, 1).to_i64())
+        'd' => .Day(std.bytes.load_u64_le(e, 1).to_i64())
+        _ => .Null
+    }
+}
+
+/// The number in some text, or 0 when there is none.
+pub fn number_in(s: [u8]) -> f64 {
+    let small = s.len() > 0 && s.len() < 16
+    let n: u64 = 0
+    for b in s {
+        if b < '0' || b > '9' {
+            small = false
+            break
+        }
+        n = n * 10 + (b - '0').to_u64()
+        if n > 1_000_000_000_000_000 {
+            small = false
+            break
+        }
+    }
+    if small { return n.to_f64() }
+    std.num.parse_f64(std.text.from_utf8_lossy(s)) ?? 0.0
+}
+
+/// Appends the value as a tag and bytes.
+pub fn Value.push_entry(v: Value, mut out: Vec<u8>) {
+    match v {
+        .Null => out.push(TAG_NULL)
+        .Bool(b) => {
+            out.push(TAG_BOOL)
+            out.push_str(if b { "true" } else { "false" })
+        }
+        .Num(_) => {
+            out.push(TAG_NUM)
+            out.push_str(v.show())
+        }
+        .Text(s) => {
+            out.push(TAG_STR)
+            out.push_str(s)
+        }
+        .Time(ms) => {
+            out.push(TAG_TIME)
+            out.push_u64_le(ms.to_u64())
+        }
+        .Day(ms) => {
+            out.push(TAG_DAY)
+            out.push_u64_le(ms.to_u64())
+        }
+        .Span { .. } => out.push(TAG_NULL)
+    }
+}
+
+pub fn Value.is_null(v: Value) -> bool { v is .Null }
+
+/// The value as a number, if it is one or reads like one.
+pub fn Value.num(v: Value) -> Option<f64> {
+    match v {
+        .Num(x) => .Some(x)
+        .Bool(b) => .Some(if b { 1.0 } else { 0.0 })
+        .Time(ms) | .Day(ms) => .Some(ms.to_f64() / 1000.0)
+        .Text(s) => {
+            let x: Option<f64> = try std.num.parse_f64(s.trim_view())
+            x
+        }
+        _ => .None
+    }
+}
+
+/// Whether a condition holds. Nothing doesn't.
+pub fn Value.truth(v: Value) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Num(x) => x != 0.0
+        .Text(s) => s == "true" || s == "1"
+        _ => true
+    }
+}
+
+/// The value as text, the way it is shown in a table.
+pub fn Value.show(v: Value) -> str {
+    match v {
+        .Null => ""
+        .Bool(b) => if b { "true" } else { "false" }
+        .Num(x) => show_num(x)
+        .Text(s) => s.clone()
+        .Time(ms) => show_time(ms)
+        .Day(ms) => show_time(ms)[0..10].clone()
+        .Span { ms, months } => if months != 0 { "$months months" } else { "${ms / 1000} seconds" }
+    }
+}
+
+/// A number without a tail: 3, 0.25, 1200000.
+pub fn show_num(x: f64) -> str {
+    let s = ""
+    if x.is_nan() || x.is_infinite() { return s }
+    if x.abs() < 9_000_000_000_000_000.0 && x == x.trunc() {
+        s.push_i64(x.to_i64())
+        return s
+    }
+    s.push_f64_shortest(x)
+    s
+}
+
+/// `2026-12-31 09:30:00`, in the clock the time is in.
+pub fn show_time(ms: i64) -> str {
+    let c = Civil.of(ms)
+    let s = ""
+    push_padded(mut s, c.year, 4)
+    s.push("-")
+    push_padded(mut s, c.month, 2)
+    s.push("-")
+    push_padded(mut s, c.day, 2)
+    s.push(" ")
+    push_padded(mut s, c.hour, 2)
+    s.push(":")
+    push_padded(mut s, c.minute, 2)
+    s.push(":")
+    push_padded(mut s, c.second, 2)
+    s
+}
+
+/// A number with zeros in front, up to `width` digits.
+pub fn push_padded(mut s: str, n: i64, width: u64) {
+    let digits = "$n"
+    for _ in digits.len()..width { s.push("0") }
+    s.push(digits)
+}
+
+/// A moment as a date and a time of day.
+@derive(Copy, Eq)
+pub struct Civil { pub year: i64, pub month: i64, pub day: i64, pub hour: i64, pub minute: i64, pub second: i64, pub weekday: i64 }
+
+/// Times in milliseconds stay below this, which is thirty thousand years.
+pub const FAR: f64 = 1_000_000_000_000_000.0
+
+/// A number out of a question or an event as a whole number. It is `most` at most, up or down, so that
+/// counting on from it can't go past what a number can hold.
+pub fn round_off(x: f64, most: f64) -> i64 { if x.is_nan() { 0 } else { std.f64.clamp(x, 0.0 - most, most).to_i64() } }
+
+pub const DAY_MS: i64 = 86_400_000
+
+pub fn floor_div(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { (a - b + 1) / b } }
+
+pub fn Civil.of(ms: i64) -> Civil {
+    let days = floor_div(ms, DAY_MS)
+    let rest = (ms - days * DAY_MS) / 1000
+    let z = days + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    // Monday is 1 and Sunday is 7.
+    let weekday = (days + 3) - floor_div(days + 3, 7) * 7 + 1
+    Civil { year, month, day, hour: rest / 3600, minute: rest / 60 % 60, second: rest % 60, weekday }
+}
+
+/// Which of two values comes first. Nothing comes last, numbers go by size, and text by its letters.
+pub fn Value.order(a: Value, b: Value) -> Ordering {
+    if a is .Null { return if b is .Null { .Equal } else { .Greater } }
+    if b is .Null { return .Less }
+    if a is .Text(x) && b is .Text(y) { return x.cmp(y) }
+    if a.num() is .Some(x) && b.num() is .Some(y) {
+        return if x < y { .Less } else if x > y { .Greater } else { a.kind().cmp(b.kind()) }
+    }
+    a.show().cmp(b.show()).then(a.kind().cmp(b.kind()))
+}
+
+/// Settles the order of values that look the same, such as 1 and true.
+priv fn Value.kind(v: Value) -> u64 {
+    match v { .Null => 9, .Bool(_) => 0, .Num(_) => 1, .Time(_) => 2, .Day(_) => 3, .Text(_) => 4, .Span { .. } => 5 }
+}
+
+/// Whether two values are the same. A number is the same as text that reads like it. `None` when one is
+/// nothing.
+pub fn Value.same(a: Value, b: Value) -> Option<bool> {
+    if a is .Null || b is .Null { return .None }
+    if a is .Text(x) && b is .Text(y) { return .Some(x == y) }
+    if a is .Bool(x) && b is .Text(y) { return .Some(y == (if x { "true" } else { "false" })) }
+    if a is .Text(x) && b is .Bool(y) { return .Some(x == (if y { "true" } else { "false" })) }
+    if a.num() is .Some(x) && b.num() is .Some(y) { return .Some(x == y) }
+    .Some(a.show() == b.show())
+}
+
+/// Writes the value as JSON.
+pub fn Value.push_json(v: Value, mut out: str) {
+    match v {
+        .Null | .Span { .. } => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Num(x) => out.push(if x.is_nan() || x.is_infinite() { "null" } else { show_num(x) })
+        .Text(s) => out.push(std.json.encode(s))
+        .Time(ms) => {
+            out.push("\"")
+            out.push(show_time(ms).replace(" ", "T"))
+            out.push("\"")
+        }
+        .Day(_) => {
+            out.push("\"")
+            out.push(v.show())
+            out.push("\"")
+        }
+    }
+}
+
+/// When local time is ahead of UTC, and by how much. Built for the times a question is about.
+pub struct Zone {
+    /// From this moment on (UTC) local time is ahead by this much. Sorted.
+    pub steps: Vec<(i64, i64)> = always_utc()
+}
+
+priv fn always_utc() -> Vec<(i64, i64)> { [(std.i64.MIN, 0)] }
+
+/// Reads the rules of the computer's own time zone for some stretch of time.
+pub fn Zone.of(from: i64, to: i64) -> Zone needs { std.sys.Clock } {
+    let steps: Vec<(i64, i64)> = [(std.i64.MIN, offset_at(from))]
+    // Clocks change at most once in any two weeks.
+    let step = 14 * DAY_MS
+    let at = from
+    while at < to {
+        let next = std.num.min(at + step, to)
+        let was = steps[steps.len() - 1].1
+        let now = offset_at(next)
+        if was != now {
+            let lo = at
+            let hi = next
+            while hi - lo > 1000 {
+                let mid = lo + (hi - lo) / 2
+                if offset_at(mid) == was { lo = mid } else { hi = mid }
+            }
+            steps.push((hi / 1000 * 1000, now))
+        }
+        at = next
+    }
+    Zone { steps }
+}
+
+priv fn offset_at(ms: i64) -> i64 needs { std.sys.Clock } {
+    let t: Option<std.time.DateTime> = try std.time.local(std.time.Timestamp { ns: ms * 1_000_000 })
+    let .Some(l) = t else { return 0 }
+    let days = std.time.days_from_civil(l.date)
+    let secs = days * 86400 + l.time.hour.to_i64() * 3600 + l.time.minute.to_i64() * 60 + l.time.second.to_i64()
+    secs * 1000 - floor_div(ms, 1000) * 1000
+}
+
+/// What the clock on the wall says, as if it were UTC.
+pub fn Zone.local(z: Zone, utc: i64) -> i64 {
+    let i = z.steps.len() - 1
+    while i > 0 && z.steps[i].0 > utc { i -= 1 }
+    utc + z.steps[i].1
+}
+
+/// The moment when the clock on the wall says this: the first one, if the clock says it twice. A time that the
+/// clock skips is the moment at which it skips.
+pub fn Zone.utc(z: Zone, local: i64) -> i64 {
+    let i = z.steps.len() - 1
+    while i > 0 && local - z.steps[i].1 < z.steps[i].0 { i -= 1 }
+    let t = local - z.steps[i].1
+    if i + 1 < z.steps.len() && t >= z.steps[i + 1].0 { return z.steps[i + 1].0 }
+    if i > 0 && local - z.steps[i - 1].1 < z.steps[i].0 { return local - z.steps[i - 1].1 }
+    t
+}
+
+test "dates" {
+    assert show_time(1_798_672_455_816) == "2026-12-30 23:14:15"
+    assert show_time(0) == "1970-01-01 00:00:00"
+    assert show_time(-1000) == "1969-12-31 23:59:59"
+    assert Civil.of(1_709_208_000_000) == Civil { year: 2024, month: 2, day: 29, hour: 12, minute: 0, second: 0, weekday: 4 }
+}
+
+test "numbers and text compare the way people expect" {
+    assert Value.same(.Num(143.0), .Text("143")) == .Some(true)
+    assert Value.same(.Text("143"), .Text("143.0")) == .Some(false)
+    assert Value.same(.Bool(false), .Text("false")) == .Some(true)
+    assert Value.same(.Null, .Text("")) == .None
+    assert Value.order(.Num(9.0), .Num(10.0)) == .Less && Value.order(.Text("9"), .Text("10")) == .Greater
+    assert show_num(0.1) == "0.1" && show_num(1200000.0) == "1200000" && show_num(-2.5) == "-2.5"
+}
+
+test "clocks that change in spring" {
+    // Amsterdam: an hour ahead, and two from 29 March 2026, 01:00 UTC.
+    let z = Zone { steps: [(std.i64.MIN, 3_600_000), (1_774_746_000_000, 7_200_000)] }
+    assert show_time(z.local(1_774_745_999_000)) == "2026-03-29 01:59:59"
+    assert show_time(z.local(1_774_746_000_000)) == "2026-03-29 03:00:00"
+    let midnight = z.utc(1_774_742_400_000 + DAY_MS)
+    assert show_time(z.local(midnight)) == "2026-03-30 00:00:00"
+    assert midnight - z.utc(1_774_742_400_000) == 23 * 3_600_000
+}

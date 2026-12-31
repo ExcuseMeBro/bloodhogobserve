@@ -1,0 +1,12 @@
+node_modules/
+/bloodstat
+/dist/
+/bloodstat-data/
+/bloodstat-demo/
+/film/shots/
+/film/sound.wav
+/film/timing.json
+*.log
+.DS_Store
+/dev.sh
+/run.sh

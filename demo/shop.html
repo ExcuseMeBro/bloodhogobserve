@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Van Helsing Supplies</title>
+<!-- The made-up shop from `bloodstat demo`, as a real page. Open it with ?api=http://localhost:7777&token=phc_… -->
+<style>
+  :root { --green: #1f5141; --deep: #123329; --mustard: #e2a72e; --paper: #fff; --mist: #eef4f0; --ink: #14251f }
+  * { box-sizing: border-box } body { margin: 0; font: 17px/1.5 "Avenir Next", Avenir, "Segoe UI", sans-serif; color: var(--ink); background: var(--paper) }
+  header { background: var(--green); color: #fff; display: flex; align-items: center; gap: 28px; padding: 16px 40px } header b { font-size: 21px; margin-right: auto }
+  header a, header button { color: #fff; text-decoration: none; background: none; border: 0; font: inherit; cursor: pointer; padding: 0 } #count { background: var(--mustard); color: var(--ink); border-radius: 20px; padding: 1px 9px; font-weight: 700; margin-left: 6px }
+  main { max-width: 1080px; margin: 0 auto; padding: 44px 40px 80px } h1 { font-size: 46px; line-height: 1.08; margin: 0 0 12px; max-width: 15ch } .lead { max-width: 46ch; margin: 0 0 34px; font-size: 19px }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 26px } .item { cursor: pointer; text-align: left; border: 0; font: inherit; color: inherit; background: none; padding: 0 } .item .pic { height: 210px } .item b { display: block; margin-top: 12px } .item:hover b { text-decoration: underline }
+  .pic { background: var(--mist); border-radius: 14px; display: grid; place-items: center; overflow: hidden } .pic svg { height: 74% }
+  .product { display: grid; grid-template-columns: 1fr 1fr; gap: 54px; align-items: center } .product .pic { height: 430px } .price { font-size: 26px; font-weight: 700; margin: 14px 0 22px }
+  .go { background: var(--green); color: #fff; border: 0; font: 600 18px/1 "Avenir Next", Avenir, "Segoe UI", sans-serif; border-radius: 10px; padding: 17px 28px; cursor: pointer } .go:hover { background: var(--deep) } .go:disabled { opacity: .5 }
+  .note { margin-top: 16px; min-height: 26px } .bad { color: #a8231b } label { display: block; margin: 0 0 16px; font-weight: 600 } input { display: block; width: 100%; max-width: 420px; font: inherit; padding: 12px 14px; border: 1.5px solid #b9cbc3; border-radius: 9px; margin-top: 5px }
+  .sum { display: flex; justify-content: space-between; border-bottom: 1px solid #d5e2db; padding: 13px 0; max-width: 520px }
+</style>
+<header><b>Van Helsing Supplies</b><a href="#/">Shop</a><a href="#/guides/first-castle">Guides</a><button id="basket">Basket<span id="count">0</span></button></header>
+<main id="main"></main>
+<script>
+const G = '#1f5141', M = '#e2a72e', S = '#b98a55';
+const pics = {
+  garlic: `<svg viewBox="0 0 100 120"><path d="M50 4v24" stroke="${S}" stroke-width="5"/>${[[50,38],[34,58],[66,58],[50,78],[34,98],[66,98]].map(([x,y])=>`<g transform="translate(${x} ${y})"><path d="M0-16C4-9 15-6 15 5a15 13 0 0 1-30 0C-15-6-4-9 0-16Z" fill="#fff" stroke="${G}" stroke-width="2.500"/><path d="M0-10v26M-6-4c-3 6-3 12 0 18M6-4c3 6 3 12 0 18" stroke="${G}" stroke-width="1.500" fill="none"/></g>`).join('')}</svg>`,
+  stakes: `<svg viewBox="0 0 120 120">${[-22,0,22].map(r=>`<g transform="rotate(${r} 60 110)"><path d="M53 12h14v72l-7 26-7-26Z" fill="${S}"/><path d="M53 84h14l-7 26Z" fill="#8c6236"/></g>`).join('')}<path d="M36 52c16 8 32 8 48 0v10c-16 8-32 8-48 0Z" fill="${M}"/></svg>`,
+  mirrors: `<svg viewBox="0 0 100 130"><path d="M44 84h12v40H44z" fill="${S}"/><ellipse cx="50" cy="46" rx="38" ry="44" fill="${S}"/><ellipse cx="50" cy="46" rx="29" ry="35" fill="#dbe9ef"/><path d="M34 56 58 22M44 64l20-28" stroke="#fff" stroke-width="5" stroke-linecap="round"/></svg>`,
+  'holy-water': `<svg viewBox="0 0 80 120"><path d="M30 6h20v14H30z" fill="${S}"/><path d="M28 20h24v16l14 18v56a6 6 0 0 1-6 6H20a6 6 0 0 1-6-6V54l14-18Z" fill="#dbe9ef" stroke="${G}" stroke-width="3"/><path d="M16 66h48v43a5 5 0 0 1-5 5H21a5 5 0 0 1-5-5Z" fill="#8fc1d6"/><path d="M40 72v26M31 81h18" stroke="#fff" stroke-width="6"/></svg>`,
+  crossbows: `<svg viewBox="0 0 120 120"><path d="M14 46C34 12 86 12 106 46" fill="none" stroke="${S}" stroke-width="8"/><path d="M14 46 60 66l46-20" fill="none" stroke="${G}" stroke-width="2.500"/><path d="M55 26h10v84H55z" fill="#8c6236"/><path d="M58 12h4v56h-4z" fill="${M}"/></svg>`,
+  'night-kit': `<svg viewBox="0 0 120 110"><path d="M42 28V16h36v12" fill="none" stroke="${G}" stroke-width="6"/><rect x="8" y="28" width="104" height="72" rx="8" fill="#8c6236"/><path d="M8 58h104" stroke="#5f3f1f" stroke-width="5"/><rect x="50" y="50" width="20" height="17" rx="3" fill="${M}"/></svg>`,
+};
+const items = [['garlic', 'Garlic, by the braid', 9.5, 'Twelve heads, tied by hand. Hang it by the window you like least.'], ['stakes', 'Stakes in ash and oak', 24, 'Set of three. Pre-sharpened, with a leather strap.'], ['mirrors', 'Mirrors that tell the truth', 39, 'Hold it up at dinner. You will know who to seat next to the window.'], ['holy-water', 'Holy water, 50 cl', 7, 'From one spring in the Carpathians. Best before dawn.'], ['crossbows', 'Crossbows', 189, 'For longer corridors. Bolts are sold with it.'], ['night-kit', 'The night kit', 94.5, 'Everything above in one case, except the crossbow.']];
+const basket = [], main = document.getElementById('main'), euro = n => '€' + n.toFixed(2);
+const track = (name, props) => window.posthog?.capture(name, props);
+const views = {
+  '': () => `<h1>For when the sun goes down</h1><p class="lead">Honest tools for honest work. We ship before midnight, to every village.</p><div class="grid">${items.map(([id, n, p]) => `<button class="item" data-go="${id}"><div class="pic">${pics[id]}</div><b>${n}</b>${euro(p)}</button>`).join('')}</div>`,
+  basket: () => `<h1>Your basket</h1>${basket.map(i => `<div class="sum"><span>${i[1]}</span><b>${euro(i[2])}</b></div>`).join('') || '<p class="lead">It is empty. So is your corridor, we hope.</p>'}<p style="margin-top:28px"><button class="go" data-go="checkout">Go to checkout</button></p>`,
+  checkout: () => `<h1>Checkout</h1><label>Your name<input id="name" autocomplete="off"></label><label>Email<input id="email" autocomplete="off"></label><label>Village<input id="village" autocomplete="off"></label><button class="go" id="pay">Pay ${euro(basket.reduce((a, i) => a + i[2], 0))}</button><p class="note" id="note"></p>`,
+  thanks: () => `<h1>Thank you. Sleep well.</h1><p class="lead">Your order is on its way. Keep the lights on until it arrives.</p>`,
+  'guides/first-castle': () => `<h1>Your first castle: what to bring</h1><p class="lead">Arrive before four. Bring garlic, a mirror and a friend who runs slower than you.</p><button class="go" data-go="night-kit">See the night kit</button>`,
+};
+const product = ([id, n, p, text]) => `<div class="product"><div class="pic" id="pic">${pics[id]}</div><div><h1>${n}</h1><p>${text}</p><p class="price">${euro(p)}</p><button class="go" id="${id === 'mirrors' ? 'try' : 'add'}">${id === 'mirrors' ? 'Try it on yourself' : 'Add to basket'}</button><p class="note" id="note"></p></div></div>`;
+let here = null;
+const show = () => {
+  here = location.hash.replace(/^#\/?/, ''); const it = items.find(i => i[0] === here);
+  main.innerHTML = it ? product(it) : (views[here] ?? views[''])(); document.title = it ? it[1] : 'Van Helsing Supplies'; scrollTo(0, 0);
+};
+const go = to => { location.hash = '/' + to; };
+// The bug of the house: some customers have no reflection.
+const customer = { reflection: null };
+function lookIntoMirror(who) { const face = who.reflection; document.getElementById('note').textContent = ''; return face.reflection.show(); }
+function onTryItOn() { document.getElementById('note').textContent = 'Looking …'; setTimeout(() => lookIntoMirror(customer), 350); }
+document.addEventListener('click', e => {
+  const b = e.target.closest('button'); if (!b) return;
+  if (b.dataset.go !== undefined) go(b.dataset.go);
+  if (b.id === 'basket') go('basket');
+  if (b.id === 'try') onTryItOn();
+  if (b.id === 'add') { const it = items.find(i => i[0] === here); basket.push(it); document.getElementById('count').textContent = basket.length; document.getElementById('note').textContent = 'It is in your basket.'; track('added to basket', { product: it[0], price: it[2] }); }
+  if (b.id === 'pay') {
+    const v = id => document.getElementById(id).value.trim(), amount = basket.reduce((a, i) => a + i[2], 0);
+    if (!v('name')) { document.getElementById('note').innerHTML = '<span class="bad">We need your name, for the parcel.</span>'; return; }
+    window.posthog?.identify('vh_' + v('name').toLowerCase(), { name: v('name'), email: v('email'), village: v('village') });
+    track('order paid', { amount, currency: 'EUR', items: basket.map(i => i[0]) }); basket.length = 0; document.getElementById('count').textContent = 0; go('thanks');
+  }
+});
+addEventListener('hashchange', show); show();
+const q = new URLSearchParams(location.search);
+if (q.get('api')) {
+  const s = document.createElement('script'); s.src = q.get('api') + '/static/array.js';
+  s.onload = () => posthog.init(q.get('token'), { api_host: q.get('api'), defaults: '2025-11-30', session_recording: { maskAllInputs: q.get('mask') !== 'no' } });
+  document.head.append(s);
+}
+</script>
+</html>

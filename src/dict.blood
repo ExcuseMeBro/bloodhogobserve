@@ -1,0 +1,164 @@
+/// The values one column has seen, each stored once. A row keeps only the number of its value, so a
+/// question about a value is asked once per value and not once per event.
+namespace bloodstat
+
+/// What a stored value is. It is the first byte of every entry.
+pub const TAG_STR: u8 = 's'
+pub const TAG_NUM: u8 = 'n'
+pub const TAG_BOOL: u8 = 'b'
+pub const TAG_JSON: u8 = 'j'
+/// A UUID in lower case, kept as its 16 bytes.
+pub const TAG_UUID: u8 = 'u'
+
+pub struct Dict {
+    pub bytes: Vec<u8> = []
+    pub ends: Vec<u32> = []
+    priv hashes: Vec<u32> = []
+    priv slots: Vec<u32> = []
+}
+
+/// How many different values there are. Their codes are 1 to `len`; 0 means "no value".
+@inline
+pub fn Dict.len(d: Dict) -> u64 { d.ends.len() }
+
+/// The tag and text of the value with this code.
+@inline
+pub fn Dict.entry(d: Dict, code: u64) -> [u8] from { d } {
+    let from = if code <= 1 { 0 } else { d.ends[code - 2].to_u64() }
+    d.bytes.view_range(from, d.ends[code - 1].to_u64())
+}
+
+/// Whether the value with this code is `tag` and `text`.
+@inline
+pub fn Dict.is(d: Dict, code: u64, tag: u8, text: [u8]) -> bool {
+    let e = d.entry(code)
+    e.len() == text.len() + 1 && e[0] == tag && std.bytes.eq(e[1..], text)
+}
+
+/// The code of a value, which is stored first if it is new.
+@overflow(wrap)
+pub fn Dict.intern(mut d: Dict, tag: u8, text: [u8], seed: u64) -> u32 {
+    if d.ends.len() * 2 >= d.slots.len() { d.grow() }
+    let h = (std.hash.wyhash(text, seed + tag.to_u64()) >> 32).to_u32()
+    let mask = d.slots.len() - 1
+    let at = h.to_u64() & mask
+    while d.slots[at] != 0 {
+        let code = d.slots[at]
+        if d.hashes[code.to_u64() - 1] == h && d.is(code.to_u64(), tag, text) { return code }
+        at = (at + 1) & mask
+    }
+    d.bytes.push(tag)
+    d.bytes.push_bytes(text)
+    d.ends.push(d.bytes.len().to_u32())
+    d.hashes.push(h)
+    let code = d.ends.len().to_u32()
+    d.slots[at] = code
+    code
+}
+
+/// The code of a value that is there already, or 0.
+@overflow(wrap)
+pub fn Dict.find(d: Dict, tag: u8, text: [u8], seed: u64) -> u32 {
+    if d.slots.len() == 0 { return 0 }
+    let h = (std.hash.wyhash(text, seed + tag.to_u64()) >> 32).to_u32()
+    let mask = d.slots.len() - 1
+    let at = h.to_u64() & mask
+    while d.slots[at] != 0 {
+        let code = d.slots[at]
+        if d.hashes[code.to_u64() - 1] == h && d.is(code.to_u64(), tag, text) { return code }
+        at = (at + 1) & mask
+    }
+    0
+}
+
+/// Forgets the values after the first `n`.
+pub fn Dict.cut(mut d: Dict, n: u64) {
+    if n >= d.ends.len() { return }
+    d.bytes.truncate(if n == 0 { 0 } else { d.ends[n - 1].to_u64() })
+    d.ends.truncate(n)
+    d.hashes.truncate(n)
+    d.index(d.slots.len())
+}
+
+priv fn Dict.grow(mut d: Dict) { d.index(if d.slots.len() == 0 { 16 } else { d.slots.len() * 4 }) }
+
+/// Makes the table that finds values, with room for `n` numbers.
+@overflow(wrap)
+priv fn Dict.index(mut d: Dict, n: u64) {
+    let slots: Vec<u32> = Vec.filled(n, 0)
+    let mask = n - 1
+    for i in 0..d.hashes.len() {
+        let at = d.hashes[i].to_u64() & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (i + 1).to_u32()
+    }
+    d.slots = slots
+}
+
+const HEX: [u8; 16] = b"0123456789abcdef"
+
+/// The 16 bytes of a UUID in lower case, or `None` for any other text.
+pub fn pack_uuid(s: [u8]) -> Option<[u8; 16]> {
+    if s.len() != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' { return .None }
+    let out: [u8; 16] = [0; 16]
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < 36 {
+        if s[i] == '-' {
+            i += 1
+            continue
+        }
+        let hi = hex_value(s[i])
+        let lo = hex_value(s[i + 1])
+        if hi > 15 || lo > 15 { return .None }
+        out[n] = hi * 16 + lo
+        n += 1
+        i += 2
+    }
+    .Some(out)
+}
+
+@inline
+priv fn hex_value(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { 255 }
+}
+
+/// Writes 16 bytes as the text of a UUID.
+pub fn push_uuid(mut out: std.bytes.Bytes, b: [u8]) {
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_byte(HEX[(b[i] >> 4).to_u64()])
+        out.push_byte(HEX[(b[i] & 15).to_u64()])
+    }
+}
+
+/// The text of a stored value, without its tag.
+pub fn entry_text(e: [u8]) -> str {
+    if e.len() == 17 && e[0] == TAG_UUID {
+        let out = std.bytes.Bytes.with_capacity(36)
+        push_uuid(mut out, e[1..])
+        return std.bytes.Bytes.into_str_lossy(move out)
+    }
+    std.text.from_utf8_lossy(e[1..])
+}
+
+test "a value gets one code, and a tag keeps 1 and \"1\" apart" {
+    let d = Dict {}
+    for i in 0..1000u64 {
+        assert d.intern(TAG_STR, "v${i}", 7).to_u64() == i + 1
+    }
+    assert d.intern(TAG_STR, "v41", 7) == 42
+    assert d.intern(TAG_NUM, "1", 7) != d.intern(TAG_STR, "1", 7)
+    assert d.len() == 1002
+    assert entry_text(d.entry(42)) == "v41"
+}
+
+test "a UUID survives packing, and other text is left alone" {
+    let id = "01a2c93b-9888-731f-8b27-3bb52b454142"
+    let .Some(b) = pack_uuid(id) else { return }
+    let e: Vec<u8> = [TAG_UUID]
+    e.push_bytes(b)
+    assert entry_text(e) == id
+    assert pack_uuid("01A2C93B-9888-731F-8B27-3BB52B454142").is_none()
+    assert pack_uuid("not a uuid at all, but 36 characters").is_none()
+}

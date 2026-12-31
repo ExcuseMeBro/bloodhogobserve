@@ -1,0 +1,1698 @@
+/// Answers questions about events. Each part file is worked on by itself, several at a time, and the results
+/// are added up at the end.
+///
+/// A property has few different values compared to the number of events. So a condition such as
+/// `lower(properties.$browser) = 'chrome'` is worked out once for every value, and the events then only
+/// need a look in a small table. That is what makes this fast.
+namespace bloodstat
+
+pub struct Answer {
+    pub names: Vec<str> = []
+    pub rows: Vec<Vec<Value>> = []
+    /// How many events were looked at.
+    pub scanned: u64 = 0
+    /// Whether there were more rows than the limit.
+    pub more: bool = false
+}
+
+pub enum AskError { Sql(SqlError), Disk(std.sys.IoError) }
+
+/// Rows in an answer when the question has no limit.
+const ROWS_DEFAULT: u64 = 1_000
+/// Rows that are kept in memory to sort them.
+const ROWS_MAX: u64 = 200_000
+
+/// Everything that stays the same while a question is answered.
+pub struct Plan {
+    /// The columns to load. A `Column(i)` in an expression is one of these.
+    keys: Vec<str> = []
+    from: i64 = std.i64.MIN
+    to: i64 = std.i64.MAX
+    filters: Vec<Expr> = []
+    groups: Vec<Expr> = []
+    totals: Vec<Expr> = []
+    items: Vec<Item> = []
+    having: Option<Expr> = .None
+    order: Vec<(Expr, bool)> = []
+    want: u64 = 0
+    offset: u64 = 0
+    extras: Extras = Extras { times: false, uuids: false }
+    /// The place of the column with the ids of people, if it is needed.
+    person: u64 = std.u64.MAX
+    session: u64 = std.u64.MAX
+    world: World = World {}
+    /// The person each id belongs to. Empty if no two ids are the same person.
+    canon: Vec<u32> = []
+    people: u64 = 0
+    /// The values of the person properties that the question uses.
+    traits: Vec<(str, Map<u32, Value>)> = []
+    seed: u64 = 0
+}
+
+pub fn ask(sql: str, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let q = parse_sql(sql) catch { e => fail AskError.Sql(e) }
+    answer(q, now)?
+}
+
+pub fn answer(q: Query, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    match q.from {
+        .Events => answer_events(q, now)?
+        .Sub(inner) => {
+            let table = answer_all(without_unused(inner.view(), q), now)?
+            answer_rows(q, table, now)?
+        }
+        .Table(name) => {
+            let view_sql = table_sql(name) ?? fail AskError.Sql(SqlError { why: "I don't know the table $name. There are events, sessions and persons." })
+            let inner = parse_sql(view_sql) catch { e => fail AskError.Sql(e) }
+            // The properties of people are columns of that table as well.
+            if name.ascii_lower_str() == "persons" {
+                let asked: Vec<str> = []
+                names_in_all(q, mut asked)
+                for n in asked {
+                    let key = if n.starts_with("person.properties.") { n[18..].clone() } else { n.clone() }
+                    if find_name([it.name.clone() for it in inner.items], n) is .None { inner.items.push(Item { expr: .Agg { f: .Any, args: [.PersonProp(key)], only: [], param: 0.0 }, name: n.clone() }) }
+                }
+            }
+            let table = answer_all(without_unused(inner, q), now)?
+            answer_rows(q, table, now)?
+        }
+        .Nothing => answer_rows(q, Answer { rows: [[]] }, now)?
+    }
+}
+
+/// The inner question without the columns that the outer one doesn't use.
+priv fn without_unused(inner: Query, outer: Query) -> Query {
+    let q = inner.clone()
+    if inner.distinct || outer.items.any({ it => it.expr is .Star }) || inner.items.any({ it => it.expr is .Star }) { return q }
+    let used: Vec<str> = []
+    names_in_all(outer, mut used)
+    // The inner question may use its own names, and `GROUP BY 1` counts its columns.
+    for g in inner.groups {
+        if g is .Lit(_) { return q }
+        names_in(g, mut used)
+    }
+    if inner.filter is .Some(f) { names_in(f, mut used) }
+    if inner.having is .Some(h) { names_in(h, mut used) }
+    for (e, _) in inner.order {
+        if e is .Lit(_) { return q }
+        names_in(e, mut used)
+    }
+    for it in inner.items { names_in(it.expr, mut used) }
+    let names: Vec<str> = [it.name.clone() for it in inner.items]
+    let keep: Vec<Item> = []
+    for i in 0..inner.items.len() {
+        if used.any({ n => find_name(names, n) == .Some(i) }) { keep.push(inner.items[i].clone()) }
+    }
+    // Rows without any column still have to be counted.
+    if keep.len() == 0 { keep.push(inner.items[0].clone()) }
+    q.items = keep
+    q
+}
+
+/// Every name that a question uses.
+priv fn names_in_all(q: Query, mut out: Vec<str>) {
+    for it in q.items { names_in(it.expr, mut out) }
+    if q.filter is .Some(f) { names_in(f, mut out) }
+    if q.having is .Some(h) { names_in(h, mut out) }
+    for g in q.groups { names_in(g, mut out) }
+    for (e, _) in q.order { names_in(e, mut out) }
+}
+
+priv fn names_in(e: Expr, mut out: Vec<str>) {
+    match e {
+        .Call { args, .. } => for x in args { names_in(x, mut out) }
+        .Agg { args, only, .. } => {
+            for x in args { names_in(x, mut out) }
+            for x in only { names_in(x, mut out) }
+        }
+        _ => if outer_name(e) is .Some(n) { out.push(n) }
+    }
+}
+
+/// The answer to a question inside another one, without the usual limit.
+priv fn answer_all(q: Query, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let all = q.clone()
+    if all.limit is .None { all.limit = .Some(5_000_000) }
+    answer(all, now)?
+}
+
+/// Tables that are questions themselves.
+priv fn table_sql(name: str) -> Option<str> {
+    match name.ascii_lower_str() {
+        "sessions" => .Some("SELECT $$session_id AS session_id, $$session_id AS id, any(person_id) AS person_id, any(distinct_id) AS distinct_id, min(timestamp) AS $$start_timestamp, max(timestamp) AS $$end_timestamp, (max(toUnixTimestamp64Milli(timestamp)) - min(toUnixTimestamp64Milli(timestamp))) / 1000 AS $$session_duration, countIf(event = '$$pageview') AS $$pageview_count, countIf(event = '$$autocapture') AS $$autocapture_count, count() AS $$event_count, argMin(properties.$$current_url, timestamp) AS $$entry_current_url, argMin(properties.$$pathname, timestamp) AS $$entry_pathname, argMax(properties.$$pathname, timestamp) AS $$exit_pathname, argMin(properties.$$referring_domain, timestamp) AS $$entry_referring_domain, argMin(properties.utm_source, timestamp) AS $$entry_utm_source, countIf(event = '$$pageview') <= 1 AS $$is_bounce FROM events WHERE $$session_id IS NOT NULL GROUP BY $$session_id")
+        "persons" => .Some("SELECT person_id AS id, any(distinct_id) AS distinct_id, min(timestamp) AS created_at, max(timestamp) AS last_seen, count() AS events FROM events GROUP BY person_id")
+        _ => .None
+    }
+}
+
+priv fn wrong(why: str) -> AskError { .Sql(SqlError { why: why.clone() }) }
+
+// ---------------------------------------------------------------------------------------------------------
+// Planning
+
+/// Puts what an alias or a number stands for in its place.
+priv fn spell_out(e: Expr, items: [Item], depth: u64) -> Expr {
+    match e {
+        .Name(n) => {
+            if depth < 8 {
+                for it in items {
+                    if it.name == n && !(it.expr is .Name(m) && m == n) { return spell_out(it.expr, items, depth + 1) }
+                }
+            }
+            e.clone()
+        }
+        .Call { f, args } => .Call { f, args: [spell_out(x, items, depth) for x in args] }
+        .Agg { f, args, only, param } => .Agg { f, args: [spell_out(x, items, depth) for x in args], only: [spell_out(x, items, depth) for x in only], param }
+        _ => e.clone()
+    }
+}
+
+/// `GROUP BY 1` and `ORDER BY 2` mean the first and second column.
+priv fn by_number(e: Expr, items: [Item]) -> Expr fails { AskError } {
+    if e is .Lit(.Num(n)) {
+        let i = round_off(n, FAR)
+        if i < 1 || i > items.len().to_i64() { fail wrong("There is no column ${show_num(n)} to sort or group by. There ${if items.len() == 1 { "is 1" } else { "are ${items.len()}" }}.") }
+        return items[i.to_u64() - 1].expr.clone()
+    }
+    e.clone()
+}
+
+priv fn has_total(e: Expr) -> bool {
+    match e {
+        .Agg { .. } => true
+        .Call { args, .. } => args.any({ x => has_total(x) })
+        _ => false
+    }
+}
+
+/// Whether two expressions are the same.
+priv fn same_expr(a: Expr, b: Expr) -> bool {
+    match a {
+        .Lit(x) => b is .Lit(y) && (x.is_null() && y.is_null() || (!x.is_null() && !y.is_null() && Value.order(x, y) == .Equal))
+        .Field(x) => b is .Field(y) && x == y
+        .Prop(x) => b is .Prop(y) && x == y
+        .PersonProp(x) => b is .PersonProp(y) && x == y
+        .Name(x) => b is .Name(y) && x == y
+        .Star => b is .Star
+        .Group(x) => b is .Group(y) && x == y
+        .Total(x) => b is .Total(y) && x == y
+        .Column(x) => b is .Column(y) && x == y
+        .Call { f, args } => b is .Call { f: g, args: others } && f == g && same_list(args, others)
+        .Agg { f, args, only, param } => b is .Agg { f: g, args: others, only: other_only, param: p } && f == g && param == p && same_list(args, others) && same_list(only, other_only)
+    }
+}
+
+priv fn same_list(a: [Expr], b: [Expr]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same_expr(a[i], b[i]) { return false } }
+    true
+}
+
+/// Splits an expression in what the rows are grouped by and what is counted, and what is done with those.
+priv fn split_totals(e: Expr, groups: [Expr], mut totals: Vec<Expr>) -> Expr fails { AskError } {
+    for i in 0..groups.len() { if same_expr(e, groups[i]) { return .Group(i) } }
+    match e {
+        .Agg { .. } => {
+            for i in 0..totals.len() { if same_expr(e, totals[i]) { return .Total(i) } }
+            totals.push(e.clone())
+            .Total(totals.len() - 1)
+        }
+        .Call { f, args } => {
+            let out: Vec<Expr> = []
+            for x in args { out.push(split_totals(x, groups, mut totals)?) }
+            .Call { f, args: out }
+        }
+        .Lit(_) => e.clone()
+        _ => fail wrong("${name_of(e)} has to be in GROUP BY, or inside a function such as count() or max().")
+    }
+}
+
+priv fn name_of(e: Expr) -> str {
+    match e {
+        .Name(n) => n.clone()
+        .Prop(k) => "properties.$k"
+        .PersonProp(k) => "person.properties.$k"
+        .Field(f) => match f { .Event => "event", .Time => "timestamp", .DistinctId => "distinct_id", .Person => "person_id", .Session => "$$session_id", .Uuid => "uuid", .Millis => "timestamp" }
+        _ => "This"
+    }
+}
+
+/// Splits `a AND b AND c`.
+priv fn conditions(e: Expr, mut out: Vec<Expr>) {
+    if e is .Call { f: .And, args } {
+        for x in args { conditions(x, mut out) }
+    } else {
+        out.push(e.clone())
+    }
+}
+
+/// Takes `timestamp >= …` out of the conditions, because parts are sorted by time.
+priv fn Plan.narrow(mut p: Plan, e: Expr) -> bool {
+    let .Call { f, args } = e else { return false }
+    if args.len() != 2 { return false }
+    let (op, other): (Func, Expr) = if args[0] is .Field(.Time) { (f, args[1].clone()) } else if args[1] is .Field(.Time) {
+        (match f { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, x => x }, args[0].clone())
+    } else { return false }
+    if !is_constant(other) { return false }
+    let .Some(t) = as_time(simple_value(other, p.world), p.world) else { return false }
+    match op {
+        .Ge => p.from = std.num.max(p.from, t)
+        .Gt => p.from = std.num.max(p.from, t + 1)
+        .Lt => p.to = std.num.min(p.to, t)
+        .Le => p.to = std.num.min(p.to, t + 1)
+        _ => return false
+    }
+    true
+}
+
+/// Text that is compared with a time has to be one. Without this check, a mistake would just find nothing.
+priv fn check_times(e: Expr) fails { AskError } {
+    let .Call { f, args } = e else { return }
+    if is_one_of_funcs(f) && args.any({ x => x is .Field(.Time) || (x is .Call { f: g, .. } && (g == .ToDate || g == .ToTime || g == .StartOf)) }) {
+        for x in args { if x is .Lit(.Text(s)) && read_date(std.bytes.trim_ascii(std.bytes.of_str(s))) is .None { fail wrong("I can't read '$s' as a time. Write it as 2026-12-31 or 2026-12-31 09:30:00.") } }
+    }
+    for x in args { check_times(x)? }
+}
+
+priv fn is_one_of_funcs(f: Func) -> bool { f == .Eq || f == .Ne || f == .Lt || f == .Le || f == .Gt || f == .Ge || f == .In || f == .NotIn }
+
+priv fn is_constant(e: Expr) -> bool {
+    match e {
+        .Lit(_) => true
+        .Call { args, .. } => args.all({ x => is_constant(x) })
+        _ => false
+    }
+}
+
+/// Gives every column that is used a place in `keys`.
+priv fn Plan.bind(mut p: Plan, e: Expr) -> Expr fails { AskError } {
+    match e {
+        .Prop(k) => if k == "*" { fail wrong("I can only show all properties for single events, without GROUP BY.") } else { .Column(p.key(k)) }
+        .Field(.Event) => .Column(p.key(".event"))
+        .Field(.DistinctId) => .Column(p.key(".distinct_id"))
+        .Field(.Person) => {
+            p.person = p.key(".distinct_id")
+            e.clone()
+        }
+        .PersonProp(k) => {
+            p.person = p.key(".distinct_id")
+            if !p.traits.any({ t => t.0 == k }) { p.traits.push((k.clone(), Map.new())) }
+            e.clone()
+        }
+        .Field(.Session) => {
+            p.session = p.key("$$session_id")
+            .Column(p.session)
+        }
+        .Field(.Time) | .Field(.Millis) => {
+            p.extras.times = true
+            e.clone()
+        }
+        .Field(.Uuid) => {
+            p.extras.uuids = true
+            e.clone()
+        }
+        .Name(n) => fail wrong("I don't know the column $n. A property is written as properties.$n.")
+        .Star => fail wrong("I can only use * on its own, as in SELECT * or count(*).")
+        .Call { f, args } => {
+            let out: Vec<Expr> = []
+            for x in args { out.push(p.bind(x)?) }
+            .Call { f, args: out }
+        }
+        .Agg { f, args, only, param } => {
+            let a: Vec<Expr> = []
+            for x in args { a.push(p.bind(x)?) }
+            let o: Vec<Expr> = []
+            for x in only { o.push(p.bind(x)?) }
+            .Agg { f, args: a, only: o, param }
+        }
+        _ => e.clone()
+    }
+}
+
+priv fn Plan.key(mut p: Plan, k: str) -> u64 {
+    if p.keys.find_index({ x => x == k }) is .Some(i) { return i }
+    p.keys.push(k.clone())
+    p.keys.len() - 1
+}
+
+priv fn answer_events(q: Query, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let t = Store.totals()
+    let items: Vec<Item> = []
+    for it in q.items {
+        if it.expr is .Star {
+            items.push(Item { expr: .Field(.Time), name: "timestamp" })
+            items.push(Item { expr: .Field(.Event), name: "event" })
+            items.push(Item { expr: .Field(.DistinctId), name: "distinct_id" })
+            items.push(Item { expr: .Prop("*"), name: "properties" })
+        } else {
+            items.push(Item { expr: spell_out(it.expr, q.items, 0), name: it.name.clone() })
+        }
+    }
+    let p = Plan { world: World { now, zone: Zone.of(std.num.min(t.first, now) - 400 * DAY_MS, now + 400 * DAY_MS) }, seed: Store.seed() }
+    p.want = std.num.min(q.limit ?? ROWS_DEFAULT, 5_000_000)
+    p.offset = q.offset
+    p.from = Store.oldest()
+    if q.filter is .Some(f) {
+        let all: Vec<Expr> = []
+        conditions(spell_out(f, items, 0), mut all)
+        for c in all {
+            if has_total(c) { fail wrong("A condition on a total, such as count() > 5, belongs in HAVING.") }
+            check_times(c)?
+            if !p.narrow(c) { p.filters.push(p.bind(c)?) }
+        }
+    }
+    let groups: Vec<Expr> = [spell_out(by_number(g, items)?, items, 0) for g in q.groups]
+    if q.distinct { for it in items { groups.push(it.expr.clone()) } }
+    let order: Vec<(Expr, bool)> = []
+    for (e, down) in q.order { order.push((spell_out(by_number(e, items)?, items, 0), down)) }
+    let counts = groups.len() > 0 || items.any({ it => has_total(it.expr) }) || q.having is .Some(_)
+    if !counts { return answer_single(move p, items, order)? }
+
+    let totals: Vec<Expr> = []
+    for it in items { p.items.push(Item { expr: split_totals(it.expr, groups, mut totals)?, name: it.name.clone() }) }
+    if q.having is .Some(h) { p.having = .Some(split_totals(spell_out(h, items, 0), groups, mut totals)?) }
+    for (e, down) in order { p.order.push((split_totals(e, groups, mut totals)?, down)) }
+    for g in groups { p.groups.push(p.bind(g)?) }
+    for x in totals { p.totals.push(p.bind(x)?) }
+    p.prepare()?
+    let (state, scanned) = p.run()?
+    p.finish(state, scanned)
+}
+
+/// A plan with only conditions, for kernels that do their own counting. `keys` are the first columns.
+pub fn plan_for(filter: str, keys: [str], now: i64) -> Plan needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let q = parse_sql("SELECT count() FROM events $filter") catch { e => fail AskError.Sql(e) }
+    let p = Plan { world: World { now, zone: Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS) }, seed: Store.seed() }
+    p.from = Store.oldest()
+    for k in keys { let _ = p.key(k) }
+    if q.filter is .Some(f) {
+        let all: Vec<Expr> = []
+        conditions(f, mut all)
+        for c in all { if !p.narrow(c) { p.filters.push(p.bind(c)?) } }
+    }
+    p.prepare()?
+    p
+}
+
+/// Fetches what the plan needs to know about people.
+priv fn Plan.prepare(mut p: Plan) needs { Store, People, std.sys.Fs, std.tasks.Tasks } fails { AskError } {
+    if p.person == std.u64.MAX && p.keys.find_index({ k => k == ".distinct_id" }) is .None && p.session == std.u64.MAX { return }
+    let (people, sessions) = People.counts()
+    p.people = std.num.max(people, sessions)
+    let merged = People.merged()
+    if merged.len() > 0 && p.person != std.u64.MAX {
+        p.canon = Vec.with_capacity(people)
+        for i in 0..people { p.canon.push(i.to_u32()) }
+        for (id, person) in merged { if id.to_u64() < people { p.canon[id.to_u64()] = person } }
+    }
+    for i in 0..p.traits.len() { p.traits[i].1 = person_values(p.traits[i].0, p.canon)? }
+}
+
+/// The person an id with this number belongs to.
+@inline
+priv fn Plan.who(p: Plan, id: u32) -> u32 { if id.to_u64() < p.canon.len() { p.canon[id.to_u64()] } else { id } }
+
+/// The value of one property for every person who has it: the last one that was set, or else the first one that
+/// was only to be set once.
+priv fn person_values(key: str, canon: [u32]) -> Map<u32, Value> needs { Store, std.sys.Fs, std.tasks.Tasks } fails { AskError } {
+    let keys = [".distinct_id", "$$set", "$$set_once", "$$unset"]
+    let look = Store.look(keys, Store.oldest(), std.i64.MAX, Extras {})
+    let last: Map<u32, (i64, Value)> = Map.new()
+    let first: Map<u32, (i64, Value)> = Map.new()
+    let parts: Vec<Part> = look.hot
+    for plan in look.plans {
+        if plan.cols[1] is .None && plan.cols[2] is .None && plan.cols[3] is .None { continue }
+        parts.push(plan.load(Extras {}) catch { e => fail AskError.Disk(e) })
+    }
+    for part in parts {
+        for c in 1..4u64 {
+            let n = part.cols[c].values()
+            if n == 0 { continue }
+            let values: Vec<Value> = [Value.Null]
+            // What is unset is a list of names. True stands for a name that is in it.
+            for code in 1..n + 1 { values.push(if c == 3 { if json_has(part.cols[c].entry(code)[1..], key) { .Bool(true) } else { .Null } } else { json_key(part.cols[c].entry(code)[1..], key) }) }
+            for r in 0..part.rows {
+                let v = values[part.cols[c].codes[r].to_u64()]
+                if v.is_null() || part.cols[0].codes[r] == 0 { continue }
+                let id = part.cols[0].numbers[part.cols[0].codes[r].to_u64() - 1]
+                let who = if id.to_u64() < canon.len() { canon[id.to_u64()] } else { id }
+                let at = part.time(r)
+                if c == 2 {
+                    if if first.get_view(who) is .Some(b) { at < b.0 } else { true } { first.insert(who, (at, v.clone())) }
+                } else if if last.get_view(who) is .Some(b) { at >= b.0 } else { true } {
+                    last.insert(who, (at, if c == 3 { .Null } else { v.clone() }))
+                }
+            }
+        }
+    }
+    let out: Map<u32, Value> = Map.new()
+    for (who, (_, v)) in move first.into_entries() { out.insert(who, move v) }
+    for (who, (_, v)) in move last.into_entries() { if v.is_null() { let _ = out.remove(who) } else { out.insert(who, move v) } }
+    out
+}
+
+/// Whether a list of names in JSON has this one.
+priv fn json_has(json: [u8], key: str) -> bool {
+    let found: Option<bool> = try {
+        let c = std.json.Cursor.new(json)
+        let yes = false
+        while c.next_elem()? is .Some(e) { if e.kind()? is .Str && e.as_str()? == key { yes = true } }
+        yes
+    }
+    found ?? false
+}
+
+priv fn json_key(json: [u8], key: str) -> Value {
+    let v: Option<Value> = try {
+        if std.json.Cursor.new(json).opt_field(key)? is .Some(c) { json_value(c)? } else { .Null }
+    }
+    v ?? .Null
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// One part
+
+/// The value of an expression, where `leaf` knows the values of its columns.
+priv fn eval(e: Expr, w: World, leaf: Expr -> Value) -> Value {
+    match e {
+        .Lit(v) => v.clone()
+        .Call { f, args } => {
+            let vals: Vec<Value> = Vec.with_capacity(args.len())
+            for x in args { vals.push(eval(x, w, leaf)) }
+            call(f, vals, w)
+        }
+        _ => leaf(e)
+    }
+}
+
+/// What an expression depends on.
+@derive(Copy)
+priv struct Uses {
+    /// The only column it uses, or `NO_COLUMN`, or `MANY`.
+    column: u64 = NO_COLUMN
+    /// It only changes every so many milliseconds. 0 if it doesn't use the time, 1 if it needs it exactly.
+    step: i64 = 0
+    row: bool = false
+}
+
+const NO_COLUMN: u64 = std.u64.MAX
+const MANY: u64 = std.u64.MAX - 1
+
+priv fn Uses.join(a: Uses, b: Uses) -> Uses {
+    Uses {
+        column: if a.column == NO_COLUMN { b.column } else if b.column == NO_COLUMN || a.column == b.column { a.column } else { MANY }
+        step: if a.step == 0 { b.step } else if b.step == 0 { a.step } else { std.num.min(a.step, b.step) }
+        row: a.row || b.row
+    }
+}
+
+priv fn Plan.uses(p: Plan, e: Expr) -> Uses {
+    match e {
+        .Column(i) => Uses { column: i }
+        .Field(.Person) | .PersonProp(_) => Uses { column: p.person }
+        .Field(.Time) | .Field(.Millis) => Uses { step: 1 }
+        .Field(.Uuid) => Uses { row: true }
+        .Call { f, args } => {
+            let u = Uses {}
+            for x in args { u = u.join(p.uses(x)) }
+            // The start of a day stays the same for a whole day. An hour is the longest step that fits every zone.
+            if args.len() > 0 && args[0] is .Field(.Time) && u.column == NO_COLUMN {
+                u.step = match f {
+                    .StartOf => if args.len() > 1 && args[1] is .Lit(.Text(unit)) {
+                        match unit.ascii_lower_str() { "hour" | "day" | "week" | "week from sunday" | "month" | "quarter" | "year" => 3_600_000, "second" => 1, _ => 60_000 }
+                    } else { 1 }
+                    .ToDate | .HourOf | .WeekdayOf | .DayOf | .MonthOf | .YearOf => 3_600_000
+                    .MinuteOf => 60_000
+                    _ => u.step
+                }
+            }
+            u
+        }
+        _ => Uses {}
+    }
+}
+
+/// An expression for the chosen rows of a part: every row is in a slot, and every slot has a value.
+priv struct Lane {
+    /// The slot of each row. Empty when all rows are in slot 0.
+    slots: Vec<u16> = []
+    values: Vec<Value> = []
+    /// Slots that a chosen row is in. The others have no value.
+    used: Vec<bool> = []
+    /// Set when the values are those of this column, unchanged.
+    plain: u64 = NO_COLUMN
+}
+
+@overflow(wrap)
+priv fn mark_used(slots: [u16], sel: [u16], mut used: Vec<bool>) {
+    for r in sel { used[slots[r.to_u64()].to_u64()] = true }
+}
+
+priv fn Plan.leaf_of_code(p: Plan, part: Part, column: u64, code: u64, e: Expr) -> Value {
+    if code == 0 { return .Null }
+    match e {
+        .Column(_) => Value.from_entry(part.cols[column].entry(code))
+        .Field(.Person) => .Num(p.who(part.cols[column].numbers[code - 1]).to_f64())
+        .PersonProp(k) => {
+            let who = p.who(part.cols[column].numbers[code - 1])
+            for (name, values) in p.traits { if name == k { return values.get_cloned(who) ?? .Null } }
+            .Null
+        }
+        _ => .Null
+    }
+}
+
+priv fn Plan.lane(p: Plan, part: Part, e: Expr, sel: [u16]) -> Lane {
+    let u = p.uses(e)
+    let w = p.world
+    if u.column == NO_COLUMN && u.step == 0 && !u.row { return Lane { values: [eval(e, w, { _ => .Null })], used: [true] } }
+    if u.column < MANY && u.step == 0 && !u.row {
+        let col = u.column
+        if part.cols[col].codes.len() == 0 { return Lane { values: [eval(e, w, { _ => .Null })], used: [true] } }
+        let n = part.cols[col].values() + 1
+        let lane = Lane { slots: part.cols[col].codes.clone(), used: Vec.filled(n, false) }
+        mark_used(lane.slots, sel, mut lane.used)
+        if e is .Column(_) {
+            lane.plain = col
+            return lane
+        }
+        lane.values = Vec.with_capacity(n)
+        for code in 0..n {
+            lane.values.push(if lane.used[code] { eval(e, w, { x => p.leaf_of_code(part, col, code, x) }) } else { .Null })
+        }
+        return lane
+    }
+    let lane = Lane { slots: Vec.filled(part.rows, 0) }
+    if u.column == NO_COLUMN && u.step > 1 && !u.row && sel.len() > 0 {
+        // Stretches of rows for which the value can't change.
+        let at = sel[0].to_u64()
+        let end = sel[sel.len() - 1].to_u64() + 1
+        while at < end {
+            let local = w.zone.local(part.time(at))
+            let next = part.row_at(w.zone.utc((floor_div(local, u.step) + 1) * u.step))
+            let to = std.num.min(std.num.max(next, at + 1), end)
+            let slot = lane.values.len()
+            for r in at..to { lane.slots[r] = slot.to_u16() }
+            lane.values.push(eval(e, w, { _ => .Time(local) }))
+            lane.used.push(true)
+            at = to
+        }
+        return lane
+    }
+    // Everything else is worked out for every row.
+    for k in 0..sel.len() {
+        let r = sel[k].to_u64()
+        lane.slots[r] = k.to_u16()
+        lane.values.push(eval(e, w, { x => match x {
+            .Field(.Time) => .Time(w.zone.local(part.time(r)))
+            .Field(.Millis) => .Num(part.time(r).to_f64())
+            .Field(.Uuid) => .Text(uuid_text(part, r))
+            .Column(c) => if part.cols[c].codes.len() == 0 { .Null } else { p.leaf_of_code(part, c, part.cols[c].codes[r].to_u64(), x) }
+            _ => if part.cols[p.person].codes.len() == 0 { .Null } else { p.leaf_of_code(part, p.person, part.cols[p.person].codes[r].to_u64(), x) }
+        } }))
+        lane.used.push(true)
+    }
+    lane
+}
+
+priv fn uuid_text(part: Part, r: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(36)
+    push_uuid(mut out, part.uuids.view_range(r * 16, r * 16 + 16))
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// The value of a slot.
+priv fn Lane.value(l: Lane, part: Part, slot: u64) -> Value {
+    if l.plain == NO_COLUMN { return l.values[slot].clone() }
+    if slot == 0 { .Null } else { Value.from_entry(part.cols[l.plain].entry(slot)) }
+}
+
+/// Which slots hold a value that counts as true.
+priv fn Lane.truths(l: Lane, part: Part) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(l.used.len())
+    for i in 0..l.used.len() { out.push(if l.used[i] && l.value(part, i).truth() { 1 } else { 0 }) }
+    out
+}
+
+/// Keeps the chosen rows whose slot is in the table.
+@overflow(wrap)
+priv fn keep(sel: [u16], slots: [u16], table: [u8]) -> Vec<u16> {
+    let out: Vec<u16> = Vec.filled(sel.len(), 0)
+    let n: u64 = 0
+    for r in sel {
+        out[n] = r
+        n += table[slots[r.to_u64()].to_u64()].to_u64()
+    }
+    out.truncate(n)
+    out
+}
+
+/// The rows of a part that are in the time of the question, whatever else it asks.
+pub fn Plan.in_time(p: Plan, part: Part) -> Vec<u16> {
+    let a = if part.min_ts >= p.from { 0 } else { part.row_at(p.from) }
+    let b = if part.max_ts < p.to { part.rows } else { part.row_at(p.to) }
+    let sel: Vec<u16> = Vec.with_capacity(b - std.num.min(a, b))
+    for r in a..b { sel.push(r.to_u16()) }
+    sel
+}
+
+/// Whether it asks for more than a time.
+pub fn Plan.is_picky(p: Plan) -> bool { p.filters.len() > 0 }
+
+/// The rows of a part that the question is about.
+pub fn Plan.choose(p: Plan, part: Part) -> Vec<u16> {
+    let sel = p.in_time(part)
+    // Conditions on one column first. They are cheap, and leave fewer rows for the others.
+    for cheap in [true, false] {
+        for f in p.filters {
+            let u = p.uses(f)
+            if (u.column != MANY && u.step == 0 && !u.row) != cheap || sel.len() == 0 { continue }
+            let lane = p.lane(part, f, sel)
+            let table = lane.truths(part)
+            if lane.slots.len() == 0 {
+                if table[0] == 0 { sel = [] }
+                continue
+            }
+            sel = keep(sel, lane.slots, table)
+        }
+    }
+    sel
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Counting
+
+/// Numbers below some limit. It starts as a small table and becomes one bit per number when it grows.
+priv struct IdSet {
+    bits: Vec<u64> = []
+    table: Vec<u32> = []
+    n: u64 = 0
+}
+
+@inline
+@overflow(wrap)
+priv fn IdSet.add(mut s: IdSet, id: u32, limit: u64) {
+    if s.bits.len() > 0 {
+        let i = (id >> 6).to_u64()
+        if i < s.bits.len() { s.bits[i] = s.bits[i] | (1u64 << (id & 63).to_u64()) }
+        return
+    }
+    s.add_small(id, limit)
+}
+
+@overflow(wrap)
+priv fn IdSet.add_small(mut s: IdSet, id: u32, limit: u64) {
+    if s.n * 2 >= s.table.len() {
+        let old = std.mem.take(mut s.table)
+        let size = std.num.max(old.len() * 4, 16)
+        if size * 4 >= limit / 8 + 8 {
+            s.bits = Vec.filled(limit / 64 + 1, 0)
+            for x in old { if x != 0 { s.add(x - 1, limit) } }
+            s.add(id, limit)
+            return
+        }
+        s.table = Vec.filled(size, 0)
+        s.n = 0
+        for x in old { if x != 0 { s.add_small(x - 1, limit) } }
+    }
+    let mask = s.table.len() - 1
+    let at = std.hash.mix64(id.to_u64()) & mask
+    while s.table[at] != 0 {
+        if s.table[at] == id + 1 { return }
+        at = (at + 1) & mask
+    }
+    s.table[at] = id + 1
+    s.n += 1
+}
+
+priv fn IdSet.absorb(mut s: IdSet, other: IdSet, limit: u64) {
+    // A day is mostly in the hands of one worker, so there is often nothing to merge with.
+    if s.n == 0 && s.bits.len() == 0 {
+        s = other.clone()
+        return
+    }
+    if other.bits.len() > 0 {
+        if s.bits.len() == 0 {
+            let old = std.mem.take(mut s.table)
+            s.bits = other.bits.clone()
+            for x in old { if x != 0 { s.add(x - 1, limit) } }
+        } else {
+            for i in 0..s.bits.len() { s.bits[i] = s.bits[i] | other.bits[i] }
+        }
+        return
+    }
+    for x in other.table { if x != 0 { s.add(x - 1, limit) } }
+}
+
+priv fn IdSet.len(s: IdSet) -> u64 {
+    if s.bits.len() == 0 { return s.n }
+    let n: u64 = 0
+    for w in s.bits { n += w.popcount() }
+    n
+}
+
+/// How a total is added up.
+@derive(Copy, Eq)
+priv enum Way { Counts, Ids, Hashes, Sums, Best, Times, Spreads, Lists }
+
+/// What one total has added up so far, for every group. Only the lists of its way are used.
+priv struct Tally {
+    way: Way
+    n: Vec<u64> = []
+    ids: Vec<IdSet> = []
+    /// Hashes of values.
+    hashes: Vec<Set<u64>> = []
+    sum: Vec<f64> = []
+    /// The best value so far, and the one that goes with it.
+    by: Vec<Value> = []
+    value: Vec<Value> = []
+    time: Vec<i64> = []
+    spreads: Vec<Spread> = []
+    lists: Vec<Vec<Value>> = []
+}
+
+/// How often every number came by, for `quantile`. With very many different numbers it keeps the first
+/// twelve bits of each, which is right to a fortieth of a percent.
+priv struct Spread {
+    counts: Map<u64, u64> = Map.new()
+    rough: bool = false
+}
+
+const SPREAD_MAX: u64 = 50_000
+
+priv fn rounded(bits: u64) -> u64 { (bits & 0xffff_fe00_0000_0000) | 0x100_0000_0000 }
+
+priv fn Spread.add(mut s: Spread, bits: u64, n: u64) {
+    let key = if s.rough { rounded(bits) } else { bits }
+    let _ = s.counts.update_or_insert(key, { => n }, { mut x => x += n })
+    if !s.rough && s.counts.len() > SPREAD_MAX { s.make_rough() }
+}
+
+priv fn Spread.make_rough(mut s: Spread) {
+    if s.rough { return }
+    s.rough = true
+    let all = std.mem.replace(mut s.counts, Map.new())
+    for (bits, n) in move all.into_entries() { s.add(bits, n) }
+}
+
+priv fn Spread.absorb(mut s: Spread, other: Spread) {
+    if other.rough { s.make_rough() }
+    for (bits, n) in other.counts.entries() { s.add(bits, n) }
+}
+
+/// The number that a share `q` of all numbers stays below.
+priv fn Spread.at(s: Spread, q: f64) -> Value {
+    let all: Vec<(f64, u64)> = []
+    let n: u64 = 0
+    for (bits, k) in s.counts.entries() {
+        all.push((std.f64.from_bits(bits), k))
+        n += k
+    }
+    if n == 0 { return .Null }
+    all.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let place = std.f64.clamp(q, 0.0, 1.0) * (n - 1).to_f64()
+    let i = place.floor().to_u64()
+    let low: Option<f64> = .None
+    let before: u64 = 0
+    for (x, k) in all {
+        before += k
+        if low is .None && before > i { low = .Some(x) }
+        // The place can be between two numbers.
+        if low is .Some(a) && before > i + 1 || before == n { return .Num((low ?? x) + (x - (low ?? x)) * (place - place.floor())) }
+    }
+    .Null
+}
+
+/// Values that `groupArray` keeps for each group. With more it says so, instead of leaving some out.
+const LIST_MAX: u64 = 10_000
+
+priv fn Plan.new_tally(p: Plan, e: Expr) -> Tally {
+    let .Agg { f, args, .. } = e else { return Tally { way: .Counts } }
+    Tally { way: match f {
+        .Count => .Counts
+        .Uniq => if args.len() == 1 && p.is_numbered(args[0]) { .Ids } else { .Hashes }
+        .Sum | .Avg => .Sums
+        .Min | .Max => if args[0] is .Field(.Time) || args[0] is .Field(.Millis) { .Times } else { .Best }
+        .ArgMin | .ArgMax | .Any => .Best
+        .Quantile => .Spreads
+        .List | .UniqList => .Lists
+    } }
+}
+
+/// Whether the values of an expression have global numbers, so that bits are enough to count them.
+priv fn Plan.is_numbered(p: Plan, e: Expr) -> bool {
+    e is .Field(.Person) || (e is .Column(i) && (p.keys[i] == ".distinct_id" || p.keys[i] == "$$session_id"))
+}
+
+pub struct State {
+    /// The groups so far: each is the values it was grouped by, one after another.
+    keys: Dict = Dict {}
+    tallies: Vec<Tally> = []
+}
+
+priv fn Plan.new_state(p: Plan) -> State {
+    let s = State { tallies: [p.new_tally(e) for e in p.totals] }
+    // Without GROUP BY there is always one row in the answer.
+    if p.groups.len() == 0 { let _ = s.keys.intern(TAG_STR, "", p.seed) }
+    s
+}
+
+/// The number of the group that each chosen row belongs to.
+priv fn Plan.group_rows(p: Plan, part: Part, sel: [u16], mut s: State) -> Vec<u32> {
+    if p.groups.len() == 0 { return Vec.filled(sel.len(), 0) }
+    // First the combinations within this part. They have small numbers.
+    let lanes: Vec<Lane> = [p.lane(part, g, sel) for g in p.groups]
+    let local: Vec<u32> = Vec.filled(sel.len(), 0)
+    let combos: Vec<Vec<u32>> = [[]]
+    for k in 0..lanes.len() {
+        let slots = lanes[k].used.len()
+        let was = combos.len()
+        let next: Vec<Vec<u32>> = []
+        if lanes[k].slots.len() == 0 {
+            for c in combos {
+                let row = c.clone()
+                row.push(0)
+                next.push(row)
+            }
+        } else if was * slots <= 4_000_000 {
+            let table: Vec<u32> = Vec.filled(was * slots, 0)
+            combine(sel, lanes[k].slots, slots, mut local, mut table, mut next, combos)
+        } else {
+            let table: Map<u64, u32> = Map.new()
+            for i in 0..sel.len() {
+                let slot = lanes[k].slots[sel[i].to_u64()]
+                let id = (local[i].to_u64() << 16) | slot.to_u64()
+                let c = match table.get_cloned(id) {
+                    .Some(x) => x
+                    .None => {
+                        let row = combos[local[i].to_u64()].clone()
+                        row.push(slot.to_u32())
+                        next.push(row)
+                        table.insert(id, (next.len() - 1).to_u32())
+                        (next.len() - 1).to_u32()
+                    }
+                }
+                local[i] = c
+            }
+        }
+        combos = next
+    }
+    // Then each combination gets the number it has everywhere.
+    let global: Vec<u32> = Vec.with_capacity(combos.len())
+    let key: Vec<u8> = []
+    for c in combos {
+        key.clear()
+        for k in 0..lanes.len() {
+            let at = key.len()
+            key.push_u32_le(0)
+            let slot = c[k].to_u64()
+            if lanes[k].plain != NO_COLUMN && slot > 0 { key.push_bytes(part.cols[lanes[k].plain].entry(slot)) } else { lanes[k].value(part, slot).push_entry(mut key) }
+            key.put_u32_le(at, (key.len() - at - 4).to_u32())
+        }
+        global.push(s.keys.intern(TAG_STR, key, p.seed) - 1)
+    }
+    for i in 0..local.len() { local[i] = global[local[i].to_u64()] }
+    local
+}
+
+@overflow(wrap)
+priv fn combine(sel: [u16], slots: [u16], width: u64, mut local: Vec<u32>, mut table: Vec<u32>, mut next: Vec<Vec<u32>>, combos: Vec<Vec<u32>>) {
+    for i in 0..sel.len() {
+        let slot = slots[sel[i].to_u64()].to_u64()
+        let at = local[i].to_u64() * width + slot
+        let c = table[at]
+        if c == 0 {
+            let row = combos[local[i].to_u64()].clone()
+            row.push(slot.to_u32())
+            next.push(row)
+            c = next.len().to_u32()
+            table[at] = c
+        }
+        local[i] = c - 1
+    }
+}
+
+priv fn grow_to<T: std.Clone>(mut v: Vec<T>, n: u64, x: T) { while v.len() < n { v.push(x.clone()) } }
+
+@overflow(wrap)
+priv fn count_groups(groups: [u32], mut counts: Vec<u64>) {
+    for g in groups { counts[g.to_u64()] = counts[g.to_u64()] + 1 }
+}
+
+/// Adds the chosen rows of a part to every total.
+priv fn Plan.tally(p: Plan, part: Part, sel: [u16], mut s: State) {
+    if sel.len() == 0 { return }
+    let groups = p.group_rows(part, sel, mut s)
+    let n = s.keys.len()
+    for i in 0..p.totals.len() {
+        let .Agg { f, args, only, .. } = p.totals[i] else { continue }
+        if only.len() > 0 {
+            // `countIf`: the same with fewer rows.
+            let lane = p.lane(part, only[0], sel)
+            let table = lane.truths(part)
+            if lane.slots.len() == 0 {
+                if table[0] != 0 { p.add_up(part, sel, groups, f, args, n, mut s.tallies[i]) }
+            } else {
+                let few: Vec<u16> = []
+                let few_groups: Vec<u32> = []
+                for k in 0..sel.len() {
+                    if table[lane.slots[sel[k].to_u64()].to_u64()] != 0 {
+                        few.push(sel[k])
+                        few_groups.push(groups[k])
+                    }
+                }
+                p.add_up(part, few, few_groups, f, args, n, mut s.tallies[i])
+            }
+        } else {
+            p.add_up(part, sel, groups, f, args, n, mut s.tallies[i])
+        }
+    }
+}
+
+priv fn Plan.add_up(p: Plan, part: Part, sel: [u16], groups: [u32], f: Agg, args: [Expr], n: u64, mut t: Tally) {
+    match t.way {
+        .Counts => {
+            grow_to(mut t.n, n, 0)
+            if args.len() == 0 {
+                count_groups(groups, mut t.n)
+                return
+            }
+            let lane = p.lane(part, args[0], sel)
+            for k in 0..sel.len() {
+                let slot = if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() }
+                let there = if lane.plain != NO_COLUMN { slot != 0 } else { !lane.values[slot].is_null() }
+                if there { t.n[groups[k].to_u64()] += 1 }
+            }
+        }
+        .Ids => {
+            grow_to(mut t.ids, n, IdSet {})
+            let col = if args[0] is .Column(c) { c } else { p.person }
+            if part.cols[col].codes.len() == 0 { return }
+            let ids: Vec<u32> = if args[0] is .Field(.Person) && p.canon.len() > 0 { [p.who(x) for x in part.cols[col].numbers] } else { part.cols[col].numbers.clone() }
+            add_ids(sel, groups, part.cols[col].codes, ids, mut t.ids, p.people)
+        }
+        .Hashes => {
+            grow_to(mut t.hashes, n, Set.new())
+            let lanes: Vec<Lane> = [p.lane(part, a, sel) for a in args]
+            // A value has the same hash everywhere. 0 is for nothing, which doesn't count.
+            let hashes: Vec<Vec<u64>> = [l.hashes(part, p.seed) for l in lanes]
+            for k in 0..sel.len() {
+                let h: u64 = 0
+                for j in 0..lanes.len() {
+                    let slot = if lanes[j].slots.len() == 0 { 0 } else { lanes[j].slots[sel[k].to_u64()].to_u64() }
+                    let x = hashes[j][slot]
+                    h = if lanes.len() == 1 { x } else { std.hash.mix64(h.wrapping_add(x).wrapping_add(j + 1)) }
+                }
+                if h != 0 { let _ = t.hashes[groups[k].to_u64()].insert(h) }
+            }
+        }
+        .Sums => {
+            grow_to(mut t.sum, n, 0.0)
+            grow_to(mut t.n, n, 0)
+            let lane = p.lane(part, args[0], sel)
+            let (xs, ok) = lane.numbers(part)
+            if lane.slots.len() == 0 {
+                if ok[0] { for g in groups {
+                    t.sum[g.to_u64()] += xs[0]
+                    t.n[g.to_u64()] += 1
+                } }
+                return
+            }
+            for k in 0..sel.len() {
+                let slot = lane.slots[sel[k].to_u64()].to_u64()
+                if ok[slot] {
+                    t.sum[groups[k].to_u64()] += xs[slot]
+                    t.n[groups[k].to_u64()] += 1
+                }
+            }
+        }
+        .Times => {
+            let low = f == .Min
+            grow_to(mut t.time, n, if low { std.i64.MAX } else { std.i64.MIN })
+            for k in 0..sel.len() {
+                let at = part.time(sel[k].to_u64())
+                let g = groups[k].to_u64()
+                if (low && at < t.time[g]) || (!low && at > t.time[g]) { t.time[g] = at }
+            }
+        }
+        .Best => {
+            grow_to(mut t.by, n, Value.Null)
+            grow_to(mut t.value, n, Value.Null)
+            let lane = p.lane(part, args[0], sel)
+            if f == .Any {
+                for k in 0..sel.len() {
+                    let g = groups[k].to_u64()
+                    if !t.value[g].is_null() { continue }
+                    let slot = if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() }
+                    t.value[g] = lane.value(part, slot)
+                }
+                return
+            }
+            // For min and max the value is its own measure. Only better ones are looked at again.
+            let measure = if args.len() > 1 { p.lane(part, args[1], sel) } else { p.lane(part, args[0], sel) }
+            let low = f == .Min || f == .ArgMin
+            let has_two = args.len() > 1
+            let seen: Map<u64, ()> = Map.new()
+            for k in 0..sel.len() {
+                let slot = if measure.slots.len() == 0 { 0 } else { measure.slots[sel[k].to_u64()].to_u64() }
+                let g = groups[k].to_u64()
+                if !has_two {
+                    let pair = (g << 16) | slot
+                    if seen.contains(pair) { continue }
+                    seen.insert(pair, ())
+                }
+                let m = measure.value(part, slot)
+                if m.is_null() { continue }
+                if t.by[g].is_null() || Value.order(m, t.by[g]) == (if low { .Less } else { .Greater }) {
+                    if has_two {
+                        // An event without the value has nothing to say, however new it is.
+                        let v = lane.value(part, if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() })
+                        if v.is_null() { continue }
+                        t.value[g] = v
+                    } else {
+                        t.value[g] = m.clone()
+                    }
+                    t.by[g] = m
+                }
+            }
+        }
+        .Spreads => {
+            grow_to(mut t.spreads, n, Spread {})
+            let lane = p.lane(part, args[0], sel)
+            let (nums, ok) = lane.numbers(part)
+            let slots = nums.len()
+            if n * slots > 1_000_000 {
+                for k in 0..sel.len() {
+                    let slot = if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() }
+                    if ok[slot] { t.spreads[groups[k].to_u64()].add(std.f64.to_bits(nums[slot]), 1) }
+                }
+                return
+            }
+            // First how often each number is here, for every group.
+            let times: Vec<u32> = Vec.filled(n * slots, 0)
+            for k in 0..sel.len() {
+                let slot = if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() }
+                times[groups[k].to_u64() * slots + slot] += 1
+            }
+            for g in 0..n { for slot in 0..slots {
+                let c = times[g * slots + slot]
+                if c > 0 && ok[slot] { t.spreads[g].add(std.f64.to_bits(nums[slot]), c.to_u64()) }
+            } }
+        }
+        .Lists => {
+            grow_to(mut t.lists, n, [])
+            grow_to(mut t.hashes, n, Set.new())
+            let lane = p.lane(part, args[0], sel)
+            for k in 0..sel.len() {
+                let g = groups[k].to_u64()
+                let v = lane.value(part, if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() })
+                add_to_list(mut t, g, v, f == .UniqList)
+            }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn add_ids(sel: [u16], groups: [u32], codes: [u16], ids: [u32], mut sets: Vec<IdSet>, limit: u64) {
+    let last_group: u32 = std.u32.MAX
+    let last_code: u16 = 0
+    for k in 0..sel.len() {
+        let code = codes[sel[k].to_u64()]
+        let g = groups[k]
+        // People do several things in a row.
+        if code == 0 || (code == last_code && g == last_group) { continue }
+        last_code = code
+        last_group = g
+        sets[g.to_u64()].add(ids[code.to_u64() - 1], limit)
+    }
+}
+
+/// The slots as numbers, and which of them are one.
+priv fn Lane.numbers(l: Lane, part: Part) -> (Vec<f64>, Vec<bool>) {
+    let xs: Vec<f64> = Vec.filled(l.used.len(), 0.0)
+    let ok: Vec<bool> = Vec.filled(l.used.len(), false)
+    for i in 0..l.used.len() {
+        if !l.used[i] { continue }
+        if l.plain != NO_COLUMN && i > 0 {
+            let e = part.cols[l.plain].entry(i)
+            if e[0] == TAG_NUM {
+                xs[i] = number_in(e[1..])
+                ok[i] = true
+                continue
+            }
+        }
+        if l.value(part, i).num() is .Some(x) {
+            xs[i] = x
+            ok[i] = true
+        }
+    }
+    (xs, ok)
+}
+
+priv fn Lane.hashes(l: Lane, part: Part, seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(l.used.len(), 0)
+    let bytes: Vec<u8> = []
+    for i in 0..l.used.len() {
+        if !l.used[i] { continue }
+        if l.plain != NO_COLUMN {
+            if i == 0 { continue }
+            let e = part.cols[l.plain].entry(i)
+            // 10 and "10" are the same value, because apps mix them up.
+            if is_number_text(e) {
+                bytes.clear()
+                bytes.push(TAG_NUM)
+                bytes.push_bytes(e[1..])
+                out[i] = std.num.max(std.hash.wyhash(bytes, seed), 1)
+            } else {
+                out[i] = std.num.max(std.hash.wyhash(e, seed), 1)
+            }
+            continue
+        }
+        if l.values[i].is_null() { continue }
+        bytes.clear()
+        l.values[i].push_entry(mut bytes)
+        if is_number_text(bytes) { bytes[0] = TAG_NUM }
+        out[i] = std.num.max(std.hash.wyhash(bytes, seed), 1)
+    }
+    out
+}
+
+/// Whether an entry is text that is written exactly as a number would be, such as "10" but not "010".
+priv fn is_number_text(e: [u8]) -> bool {
+    if e.len() < 2 || e.len() > 25 || e[0] != TAG_STR || !(e[1] == '-' || (e[1] >= '0' && e[1] <= '9')) { return false }
+    let s = std.text.from_utf8_lossy(e[1..])
+    let x: Option<f64> = try std.num.parse_f64(s)
+    if x is .Some(n) { show_num(n) == s } else { false }
+}
+
+/// The same key with numbers instead of text that is written as one, or `None` if there is no such text in it.
+priv fn number_key(key: [u8]) -> Option<Vec<u8>> {
+    let out = key.to_vec()
+    let hit = false
+    let at: u64 = 0
+    while at + 4 <= key.len() {
+        let len = std.bytes.load_u32_le(key, at).to_u64()
+        if is_number_text(key[at + 4..at + 4 + len]) {
+            out[at + 4] = TAG_NUM
+            hit = true
+        }
+        at += 4 + len
+    }
+    if hit { .Some(out) } else { .None }
+}
+
+/// Puts the groups of 10 and "10" together, if both are there.
+priv fn Plan.unite(p: Plan, move s: State) -> State {
+    if p.groups.len() == 0 { return s }
+    let twin: Vec<u64> = []
+    let hit = false
+    for g in 0..s.keys.len() {
+        let other = if number_key(s.keys.entry(g + 1)[1..]) is .Some(k) { s.keys.find(TAG_STR, k, p.seed) } else { 0u32 }
+        if other != 0 { hit = true }
+        twin.push(if other != 0 { other.to_u64() - 1 } else { g })
+    }
+    if !hit { return s }
+    let out = p.new_state()
+    let to: Vec<u32> = [out.keys.intern(TAG_STR, s.keys.entry(g + 1)[1..], p.seed) - 1 for g in twin]
+    let n = out.keys.len()
+    for i in 0..p.totals.len() { merge_tally(mut out.tallies[i], s.tallies[i], to, n, is_low(p.totals[i]), p.people) }
+    out
+}
+
+/// Adds the totals of another worker. `to` says which of our groups each of its groups is.
+priv fn merge_tally(mut a: Tally, b: Tally, to: [u32], n: u64, low: bool, limit: u64) {
+    match a.way {
+        .Counts => {
+            grow_to(mut a.n, n, 0)
+            for g in 0..b.n.len() { a.n[to[g].to_u64()] += b.n[g] }
+        }
+        .Ids => {
+            grow_to(mut a.ids, n, IdSet {})
+            for g in 0..b.ids.len() { a.ids[to[g].to_u64()].absorb(b.ids[g], limit) }
+        }
+        .Hashes => {
+            grow_to(mut a.hashes, n, Set.new())
+            for g in 0..b.hashes.len() { for h in b.hashes[g].items_view() { let _ = a.hashes[to[g].to_u64()].insert(h) } }
+        }
+        .Sums => {
+            grow_to(mut a.sum, n, 0.0)
+            grow_to(mut a.n, n, 0)
+            for g in 0..b.sum.len() {
+                a.sum[to[g].to_u64()] += b.sum[g]
+                a.n[to[g].to_u64()] += b.n[g]
+            }
+        }
+        .Times => {
+            grow_to(mut a.time, n, if low { std.i64.MAX } else { std.i64.MIN })
+            for g in 0..b.time.len() {
+                let i = to[g].to_u64()
+                a.time[i] = if low { std.num.min(a.time[i], b.time[g]) } else { std.num.max(a.time[i], b.time[g]) }
+            }
+        }
+        .Best => {
+            grow_to(mut a.by, n, Value.Null)
+            grow_to(mut a.value, n, Value.Null)
+            for g in 0..b.value.len() {
+                let i = to[g].to_u64()
+                if b.value[g].is_null() && b.by[g].is_null() { continue }
+                let better = if b.by[g].is_null() { a.value[i].is_null() } else { a.by[i].is_null() || Value.order(b.by[g], a.by[i]) == (if low { .Less } else { .Greater }) }
+                if better {
+                    a.by[i] = b.by[g].clone()
+                    a.value[i] = b.value[g].clone()
+                }
+            }
+        }
+        .Spreads => {
+            grow_to(mut a.spreads, n, Spread {})
+            for g in 0..b.spreads.len() { a.spreads[to[g].to_u64()].absorb(b.spreads[g]) }
+        }
+        .Lists => {
+            grow_to(mut a.lists, n, [])
+            grow_to(mut a.hashes, n, Set.new())
+            // Only a list without doubles has hashes.
+            for g in 0..b.lists.len() { for v in b.lists[g] { add_to_list(mut a, to[g].to_u64(), v, b.hashes[g].len() > 0) } }
+        }
+    }
+}
+
+priv fn add_to_list(mut t: Tally, g: u64, v: Value, once: bool) {
+    if v.is_null() || t.lists[g].len() > LIST_MAX { return }
+    if once {
+        let bytes: Vec<u8> = []
+        v.push_entry(mut bytes)
+        if !t.hashes[g].insert(std.hash.wyhash(bytes, 0)) { return }
+    }
+    t.lists[g].push(v.clone())
+}
+
+priv fn is_low(e: Expr) -> bool { e is .Agg { f, .. } && (f == .Min || f == .ArgMin) }
+
+/// Works through all parts, on as many threads as there are.
+pub fn Plan.run(p: Plan) -> (State, u64) needs { Store, std.sys.Fs, std.tasks.Tasks } fails { AskError } {
+    let look = Store.look(p.keys, p.from, p.to, Extras { times: true, uuids: p.extras.uuids })
+    let scanned: u64 = 0
+    for h in look.hot { scanned += h.rows }
+    for f in look.plans { scanned += f.rows }
+    let jobs = look.plans.len()
+    let workers = std.num.max(std.num.min(std.tasks.Tasks.width(), jobs), 1)
+    let next = std.sync.Atomic.new<u64>(0)
+    let failed = std.sync.Atomic.new<u64>(0)
+    let states = std.tasks.run_workers(workers, { _ =>
+        let s = p.new_state()
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= jobs { break }
+            let plan = look.plans[i]
+            // The times are only needed if the part isn't completely inside, or if the question uses them.
+            let extras = Extras { times: p.extras.times || plan.min_ts < p.from || plan.max_ts >= p.to, uuids: p.extras.uuids }
+            let loaded: Option<Part> = try plan.load(extras)
+            if loaded is .Some(part) { p.tally(part, p.choose(part), mut s) } else { let _ = failed.fetch_add(1, .Relaxed) }
+        }
+        s
+    })
+    if failed.load(.Relaxed) > 0 { fail AskError.Disk(std.sys.IoError { path: "a part file", kind: .Invalid }) }
+    let first = p.new_state()
+    for h in look.hot { p.tally(h, p.choose(h), mut first) }
+    for s in move states {
+        let to: Vec<u32> = Vec.with_capacity(s.keys.len())
+        for code in 1..s.keys.len() + 1 { to.push(first.keys.intern(TAG_STR, s.keys.entry(code)[1..], p.seed) - 1) }
+        let n = first.keys.len()
+        for i in 0..p.totals.len() { merge_tally(mut first.tallies[i], s.tallies[i], to, n, is_low(p.totals[i]), p.people) }
+    }
+    for t in first.tallies { if t.lists.any({ l => l.len() > LIST_MAX }) { fail wrong("groupArray can hold ${with_commas(LIST_MAX)} values, and there are more here. Take fewer events, or use groupUniqArray or count().") } }
+    (p.unite(move first), scanned)
+}
+
+/// The final value of a total for one group.
+priv fn Plan.total(p: Plan, t: Tally, e: Expr, g: u64) -> Value {
+    let .Agg { f, args, param, .. } = e else { return .Null }
+    match t.way {
+        .Counts => .Num(if g < t.n.len() { t.n[g].to_f64() } else { 0.0 })
+        .Ids => .Num(if g < t.ids.len() { t.ids[g].len().to_f64() } else { 0.0 })
+        .Hashes => .Num(if g < t.hashes.len() { t.hashes[g].len().to_f64() } else { 0.0 })
+        .Sums => {
+            if g >= t.sum.len() || t.n[g] == 0 { return if f == .Sum { .Num(0.0) } else { .Null } }
+            .Num(if f == .Sum { t.sum[g] } else { t.sum[g] / t.n[g].to_f64() })
+        }
+        .Times => if g < t.time.len() && t.time[g] != std.i64.MAX && t.time[g] != std.i64.MIN { if args[0] is .Field(.Millis) { .Num(t.time[g].to_f64()) } else { .Time(p.world.zone.local(t.time[g])) } } else { .Null }
+        .Best => if g < t.value.len() { t.value[g].clone() } else { .Null }
+        .Spreads => if g < t.spreads.len() { t.spreads[g].at(param) } else { .Null }
+        .Lists => if g < t.lists.len() { list_value(t.lists[g]) } else { .Null }
+    }
+}
+
+priv fn list_value(xs: [Value]) -> Value {
+    let out = "["
+    for x in xs {
+        if out.len() > 1 { out.push(",") }
+        x.push_json(mut out)
+    }
+    out.push("]")
+    .Text(out)
+}
+
+/// The values a group was made of.
+priv fn key_values(key: [u8]) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let at: u64 = 0
+    while at + 4 <= key.len() {
+        let len = std.bytes.load_u32_le(key, at).to_u64()
+        out.push(Value.from_entry(key[at + 4..at + 4 + len]))
+        at += 4 + len
+    }
+    out
+}
+
+/// Turns the totals into rows, sorted and cut to the limit.
+pub fn Plan.finish(p: Plan, s: State, scanned: u64) -> Answer {
+    let answer = Answer { names: [it.name.clone() for it in p.items], scanned }
+    let rows: Vec<(Vec<Value>, Vec<Value>)> = []
+    for g in 0..s.keys.len() {
+        let keys = key_values(s.keys.entry(g + 1)[1..])
+        let totals: Vec<Value> = []
+        for i in 0..p.totals.len() { totals.push(p.total(s.tallies[i], p.totals[i], g)) }
+        if p.having is .Some(h) && !eval(h, p.world, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => totals[i].clone(), _ => .Null } }).truth() { continue }
+        let row: Vec<Value> = [eval(it.expr, p.world, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => totals[i].clone(), _ => .Null } }) for it in p.items]
+        let by: Vec<Value> = [eval(o.0, p.world, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => totals[i].clone(), _ => .Null } }) for o in p.order]
+        rows.push((move row, move by))
+    }
+    let down: Vec<bool> = [o.1 for o in p.order]
+    sort_and_cut(mut answer, move rows, down, p.offset, p.want)
+    answer
+}
+
+priv fn order_rows(a: [Value], b: [Value], down: [bool]) -> Ordering {
+    for i in 0..down.len() {
+        // Nothing comes last, whichever way it is sorted.
+        if a[i].is_null() != b[i].is_null() { return if a[i].is_null() { .Greater } else { .Less } }
+        let o = Value.order(a[i], b[i])
+        if o != .Equal { return if down[i] { if o == .Less { .Greater } else { .Less } } else { o } }
+    }
+    .Equal
+}
+
+priv fn sort_and_cut(mut answer: Answer, move rows: Vec<(Vec<Value>, Vec<Value>)>, down: [bool], offset: u64, want: u64) {
+    if down.len() > 0 { rows.sort_by { a, b => order_rows(a.1, b.1, down) } }
+    let i: u64 = 0
+    for (row, _) in move rows {
+        if i >= offset + want {
+            answer.more = true
+            break
+        }
+        if i >= offset { answer.rows.push(move row) }
+        i += 1
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Single events
+
+/// `SELECT` without totals: one row for every event.
+priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let whole = items.any({ it => it.expr is .Prop(k) && k == "*" })
+    for it in items {
+        let e: Expr = if it.expr is .Prop(k) && k == "*" { .Prop("*") } else { p.bind(it.expr)? }
+        p.items.push(Item { expr: e, name: it.name.clone() })
+    }
+    for (e, down) in order { p.order.push((p.bind(e)?, down)) }
+    let own = p.keys.len()
+    if whole { for (k, _) in Store.properties() { p.keys.push(k.clone()) } }
+    p.prepare()?
+    let look = Store.look(p.keys, p.from, p.to, Extras { times: true, uuids: p.extras.uuids })
+    let answer = Answer { names: [it.name.clone() for it in p.items] }
+    let need = p.offset + p.want
+    let newest_first = p.order.len() == 0 || (p.order.len() == 1 && p.order[0].0 is .Field(.Time) && p.order[0].1)
+    let rows: Vec<(Vec<Value>, Vec<Value>)> = []
+    let down: Vec<bool> = if newest_first { [true] } else { [o.1 for o in p.order] }
+    let hot: Vec<Part> = look.hot
+    hot.sort_by { a, b => b.max_ts.cmp(a.max_ts) }
+    let plans = look.plans
+    plans.sort_by { a, b => b.max_ts.cmp(a.max_ts) }
+    let at: u64 = 0
+    while at < hot.len() + plans.len() {
+        let is_hot = at < hot.len()
+        let max_ts = if is_hot { hot[at].max_ts } else { plans[at - hot.len()].max_ts }
+        // Older parts can't have anything newer than what is there already.
+        if newest_first && rows.len() > need && rows[need].1[0] is .Time(oldest) && !is_hot && p.world.zone.local(max_ts) < oldest { break }
+        let loaded: Vec<Part> = []
+        if !is_hot { loaded.push(plans[at - hot.len()].load(Extras { times: true, uuids: p.extras.uuids }) catch { e => fail AskError.Disk(e) }) }
+        if is_hot { p.pick_rows(hot[at], newest_first, need, own, mut rows) } else { p.pick_rows(loaded[0], newest_first, need, own, mut rows) }
+        answer.scanned += if is_hot { hot[at].rows } else { loaded[0].rows }
+        if rows.len() > need {
+            rows.sort_by { a, b => order_rows(a.1, b.1, down) }
+            if newest_first || rows.len() > ROWS_MAX { rows.truncate(need + 1) }
+        }
+        at += 1
+    }
+    sort_and_cut(mut answer, move rows, down, p.offset, p.want)
+    answer
+}
+
+/// Adds the rows of one part, with the values they are sorted by.
+priv fn Plan.pick_rows(p: Plan, part: Part, newest_first: bool, need: u64, own: u64, mut rows: Vec<(Vec<Value>, Vec<Value>)>) {
+    let sel = p.choose(part)
+    // Rows are sorted by time, so the newest are at the end.
+    if newest_first && sel.len() > need + 1 { sel = sel[sel.len() - need - 1..].to_vec() }
+    if sel.len() == 0 { return }
+    let lanes: Vec<Lane> = [if it.expr is .Prop(_) { Lane {} } else { p.lane(part, it.expr, sel) } for it in p.items]
+    let by: Vec<Lane> = if newest_first { [p.lane(part, .Field(.Time), sel)] } else { [p.lane(part, o.0, sel) for o in p.order] }
+    for r in sel {
+        let row: Vec<Value> = []
+        for i in 0..lanes.len() {
+            if p.items[i].expr is .Prop(_) {
+                row.push(.Text(p.properties_json(part, r.to_u64(), own)))
+            } else {
+                row.push(lanes[i].value(part, if lanes[i].slots.len() == 0 { 0 } else { lanes[i].slots[r.to_u64()].to_u64() }))
+            }
+        }
+        rows.push((move row, [l.value(part, if l.slots.len() == 0 { 0 } else { l.slots[r.to_u64()].to_u64() }) for l in by]))
+    }
+}
+
+/// All properties of one event as JSON.
+priv fn Plan.properties_json(p: Plan, part: Part, r: u64, own: u64) -> str {
+    let out = "{"
+    for c in own..p.keys.len() {
+        if part.cols[c].codes.len() == 0 { continue }
+        let code = part.cols[c].codes[r].to_u64()
+        if code == 0 { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(std.json.encode(p.keys[c]))
+        out.push(":")
+        push_entry_json(mut out, part.cols[c].entry(code))
+    }
+    out.push("}")
+    out
+}
+
+/// A stored value as it was in the JSON of the event.
+pub fn push_entry_json(mut out: str, e: [u8]) {
+    match e[0] {
+        'n' | 'b' | 'j' => out.push(std.text.from_utf8_lossy(e[1..]))
+        _ => out.push(std.json.encode(entry_text(e)))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Questions about the answer to another question
+
+priv fn answer_rows(q: Query, table: Answer, now: i64) -> Answer needs { std.sys.Clock } fails { AskError } {
+    let w = World { now, zone: Zone.of(now - 800 * DAY_MS, now + 400 * DAY_MS) }
+    let items: Vec<Item> = []
+    for it in q.items {
+        if it.expr is .Star {
+            for n in table.names { items.push(Item { expr: .Name(n.clone()), name: n.clone() }) }
+        } else {
+            items.push(Item { expr: spell_out(it.expr, q.items, 0), name: it.name.clone() })
+        }
+    }
+    let groups: Vec<Expr> = [spell_out(by_number(g, items)?, items, 0) for g in q.groups]
+    if q.distinct { for it in items { groups.push(it.expr.clone()) } }
+    let counts = groups.len() > 0 || items.any({ it => has_total(it.expr) }) || q.having is .Some(_)
+    let totals: Vec<Expr> = []
+    let plan_items: Vec<Item> = []
+    let order: Vec<(Expr, bool)> = []
+    let having: Option<Expr> = .None
+    if counts {
+        for it in items { plan_items.push(Item { expr: split_totals(it.expr, groups, mut totals)?, name: it.name.clone() }) }
+        if q.having is .Some(h) { having = .Some(split_totals(spell_out(h, items, 0), groups, mut totals)?) }
+        for (e, down) in q.order { order.push((split_totals(spell_out(by_number(e, items)?, items, 0), groups, mut totals)?, down)) }
+    } else {
+        plan_items = items.clone()
+        for (e, down) in q.order { order.push((spell_out(by_number(e, items)?, items, 0), down)) }
+    }
+    for e in groups { check_names(e, table.names)? }
+    for e in totals { check_names(e, table.names)? }
+    if !counts { for it in items { check_names(it.expr, table.names)? } }
+    let chosen: Vec<u64> = []
+    let filter: Option<Expr> = if q.filter is .Some(f) { .Some(spell_out(f, items, 0)) } else { .None }
+    if filter is .Some(f) { check_names(f, table.names)? }
+    for r in 0..table.rows.len() {
+        let ok = if filter is .Some(f) { eval(f, w, { x => named(table, r, x) }).truth() } else { true }
+        if ok { chosen.push(r) }
+    }
+    let answer = Answer { names: [it.name.clone() for it in plan_items], scanned: table.scanned }
+    let down: Vec<bool> = [o.1 for o in order]
+    let rows: Vec<(Vec<Value>, Vec<Value>)> = []
+    let want = std.num.min(q.limit ?? ROWS_DEFAULT, 5_000_000)
+    if !counts {
+        for r in chosen {
+            rows.push(([eval(it.expr, w, { x => named(table, r, x) }) for it in plan_items], [eval(o.0, w, { x => named(table, r, x) }) for o in order]))
+        }
+        sort_and_cut(mut answer, move rows, down, q.offset, want)
+        return answer
+    }
+    let dict = Dict {}
+    let members: Vec<Vec<u64>> = []
+    if groups.len() == 0 {
+        members.push(chosen)
+        let _ = dict.intern(TAG_STR, "", 0)
+    } else {
+        let key: Vec<u8> = []
+        for r in chosen {
+            key.clear()
+            for g in groups {
+                let at = key.len()
+                key.push_u32_le(0)
+                eval(g, w, { x => named(table, r, x) }).push_entry(mut key)
+                key.put_u32_le(at, (key.len() - at - 4).to_u32())
+            }
+            let g = dict.intern(TAG_STR, key, 0).to_u64() - 1
+            if g == members.len() { members.push([]) }
+            members[g].push(r)
+        }
+    }
+    // The groups of 10 and "10" are one.
+    let gone: Vec<bool> = Vec.filled(members.len(), false)
+    if groups.len() > 0 { for g in 0..members.len() {
+        let twin = if number_key(dict.entry(g + 1)[1..]) is .Some(k) { dict.find(TAG_STR, k, 0) } else { 0u32 }
+        if twin == 0 { continue }
+        let more = members[g].clone()
+        for r in more { members[twin.to_u64() - 1].push(r) }
+        gone[g] = true
+    } }
+    for g in 0..members.len() {
+        if gone[g] { continue }
+        let keys = key_values(dict.entry(g + 1)[1..])
+        let sums: Vec<Value> = [total_of(t, table, members[g], w) for t in totals]
+        if having is .Some(h) && !eval(h, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }).truth() { continue }
+        rows.push((
+            [eval(it.expr, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }) for it in plan_items],
+            [eval(o.0, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }) for o in order]
+        ))
+    }
+    sort_and_cut(mut answer, move rows, down, q.offset, want)
+    answer
+}
+
+/// The name by which a column of an inner question can be used outside of it.
+priv fn outer_name(e: Expr) -> Option<str> {
+    match e {
+        .Name(n) => .Some(n.clone())
+        .Prop(k) => .Some(k.clone())
+        .PersonProp(k) => .Some("person.properties.$k")
+        .Field(_) => .Some(name_of(e))
+        _ => .None
+    }
+}
+
+priv fn check_names(e: Expr, names: [str]) fails { AskError } {
+    match e {
+        .Call { args, .. } => for x in args { check_names(x, names)? }
+        .Agg { args, only, .. } => {
+            for x in args { check_names(x, names)? }
+            for x in only { check_names(x, names)? }
+        }
+        _ => if outer_name(e) is .Some(n) && find_name(names, n) is .None { fail wrong(if names.len() == 0 { "Say where $n comes from, as in SELECT $n FROM events." } else { "The question inside has no column $n. It has ${std.text.join(names.to_vec(), ", ")}." }) }
+    }
+}
+
+priv fn find_name(names: [str], n: str) -> Option<u64> {
+    for i in 0..names.len() { if names[i] == n { return .Some(i) } }
+    // `$session_id` and `session_id` are the same to people.
+    for i in 0..names.len() { if names[i].ends_with(n) && names[i].len() == n.len() + 1 && names[i].byte(0) == '$' { return .Some(i) } }
+    for i in 0..names.len() { if n.ends_with(names[i]) && n.len() == names[i].len() + 1 && n.byte(0) == '$' { return .Some(i) } }
+    .None
+}
+
+priv fn named(t: Answer, r: u64, e: Expr) -> Value {
+    let .Some(n) = outer_name(e) else { return .Null }
+    let .Some(i) = find_name(t.names, n) else { return .Null }
+    if e is .Field(.Millis) { if t.rows[r][i].num() is .Some(s) { .Num(s * 1000.0) } else { .Null } } else { t.rows[r][i].clone() }
+}
+
+priv fn total_of(e: Expr, t: Answer, rows: [u64], w: World) -> Value {
+    let .Agg { f, args, only, param } = e else { return .Null }
+    let n: u64 = 0
+    let sum: f64 = 0.0
+    let spread = Spread {}
+    let seen: Set<str> = Set.new()
+    let best: Value = .Null
+    let by: Value = .Null
+    let list: Vec<Value> = []
+    for r in rows {
+        if only.len() > 0 && !eval(only[0], w, { x => named(t, r, x) }).truth() { continue }
+        if args.len() == 0 {
+            n += 1
+            continue
+        }
+        let v = eval(args[0], w, { x => named(t, r, x) })
+        match f {
+            .Count => if !v.is_null() { n += 1 }
+            .Uniq => {
+                let key = v.show()
+                for j in 1..args.len() {
+                    key.push("\u{1}")
+                    key.push(eval(args[j], w, { x => named(t, r, x) }).show())
+                }
+                if !v.is_null() { let _ = seen.insert(key) }
+            }
+            .Sum | .Avg | .Quantile => if v.num() is .Some(x) {
+                n += 1
+                sum += x
+                if f == .Quantile { spread.add(std.f64.to_bits(x), 1) }
+            }
+            .Any => if best.is_null() { best = v }
+            .Min | .Max => if !v.is_null() && (best.is_null() || Value.order(v, best) == (if f == .Min { .Less } else { .Greater })) { best = v }
+            .ArgMin | .ArgMax => {
+                let m = eval(args[1], w, { x => named(t, r, x) })
+                if !m.is_null() && !v.is_null() && (by.is_null() || Value.order(m, by) == (if f == .ArgMin { .Less } else { .Greater })) {
+                    by = m
+                    best = v
+                }
+            }
+            .List => if !v.is_null() { list.push(v) }
+            .UniqList => if !v.is_null() && seen.insert(v.show()) { list.push(v) }
+        }
+    }
+    match f {
+        .Count => .Num(n.to_f64())
+        .Uniq => .Num(seen.len().to_f64())
+        .Sum => .Num(sum)
+        .Avg => if n == 0 { .Null } else { .Num(sum / n.to_f64()) }
+        .Quantile => spread.at(param)
+        .List | .UniqList => list_value(list)
+        _ => best
+    }
+}
+
+test "percentiles are exact, and nearly so with very many different numbers" {
+    let s = Spread {}
+    for x in [4.0f64, 1.0, 3.0, 2.0] { s.add(std.f64.to_bits(x), 1) }
+    assert [s.at(q).show() for q in [0.0f64, 0.5, 0.75, 1.0]] == ["1", "2.5", "3.25", "4"]
+    assert Spread {}.at(0.5).is_null()
+    // Two halves that are added up give the same answer as the whole.
+    let whole = Spread {}
+    let a = Spread {}
+    let b = Spread {}
+    for i in 0..200_000u64 {
+        let bits = std.f64.to_bits(i.to_f64() * 0.37)
+        whole.add(bits, 1)
+        if i % 3 == 0 { a.add(bits, 1) } else { b.add(bits, 1) }
+    }
+    a.absorb(b)
+    for q in [0.01f64, 0.5, 0.75, 0.99] {
+        let exact = q * 199_999.0 * 0.37
+        assert whole.at(q) is .Num(x) && a.at(q) is .Num(y) && x == y && (x / exact - 1.0).abs() < 0.0003
+    }
+}

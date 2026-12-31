@@ -1,0 +1,115 @@
+/// One number for every person and every session, the same in all files. Counting different people is
+/// then a matter of setting bits.
+namespace bloodstat
+
+pub struct Ids {
+    pub hashes: Vec<u64> = []
+    priv slots: Vec<u32> = []
+}
+
+/// The number of the id with this hash. A new id gets the next number.
+@overflow(wrap)
+pub fn Ids.number(mut t: Ids, hash: u64) -> u32 {
+    if t.hashes.len() * 2 >= t.slots.len() { t.grow() }
+    let mask = t.slots.len() - 1
+    let at = hash & mask
+    while t.slots[at] != 0 {
+        let n = t.slots[at] - 1
+        if t.hashes[n.to_u64()] == hash { return n }
+        at = (at + 1) & mask
+    }
+    let n = t.hashes.len().to_u32()
+    t.hashes.push(hash)
+    t.slots[at] = n + 1
+    n
+}
+
+/// The number of an id that is known already.
+@overflow(wrap)
+pub fn Ids.find(t: Ids, hash: u64) -> Option<u32> {
+    if t.slots.len() == 0 { return .None }
+    let mask = t.slots.len() - 1
+    let at = hash & mask
+    while t.slots[at] != 0 {
+        let n = t.slots[at] - 1
+        if t.hashes[n.to_u64()] == hash { return .Some(n) }
+        at = (at + 1) & mask
+    }
+    .None
+}
+
+@overflow(wrap)
+priv fn Ids.grow(mut t: Ids) {
+    let n = if t.slots.len() == 0 { 64 } else { t.slots.len() * 2 }
+    while n <= t.hashes.len() * 2 { n = n * 2 }
+    let slots: Vec<u32> = Vec.filled(n, 0)
+    let mask = n - 1
+    for i in 0..t.hashes.len() {
+        let at = t.hashes[i] & mask
+        while slots[at] != 0 { at = (at + 1) & mask }
+        slots[at] = (i + 1).to_u32()
+    }
+    t.slots = slots
+}
+
+/// Rebuilds the table from the hashes in the order of their numbers.
+pub fn Ids.from_hashes(move hashes: Vec<u64>) -> Ids {
+    let t = Ids { hashes }
+    if t.hashes.len() > 0 { t.grow() }
+    t
+}
+
+/// Which ids turned out to be the same person. An entry is `(id, person)`.
+pub struct Merges {
+    pub pairs: Vec<(u32, u32)> = []
+    priv to: Map<u32, u32> = Map.new()
+    /// People who were named by `identify`. They are never merged into someone else by accident.
+    priv named: Set<u32> = Set.new()
+}
+
+/// The person an id belongs to.
+pub fn Merges.person(m: Merges, id: u32) -> u32 {
+    let at = id
+    while m.to.get_view(at) is .Some(next) { at = next }
+    at
+}
+
+/// Joins `id` to `person`, as `identify` does. Nothing happens if they are the same person already, or
+/// if `id` belongs to another named person and `force` is off. Returns whether something changed.
+pub fn Merges.join(mut m: Merges, id: u32, person: u32, force: bool) -> bool {
+    let a = m.person(id)
+    let b = m.person(person)
+    if a == b || (!force && m.named.contains(a)) { return false }
+    m.to.insert(a, b)
+    m.pairs.push((a, b))
+    true
+}
+
+/// Marks the person of this id as named.
+pub fn Merges.name(mut m: Merges, id: u32) -> bool {
+    let p = m.person(id)
+    m.named.insert(p)
+}
+
+test "ids keep their numbers when the table is rebuilt" {
+    let t = Ids {}
+    for i in 0..5000u64 {
+        assert t.number(std.hash.mix64(i + 1)).to_u64() == i
+    }
+    let hashes = t.hashes.clone()
+    let again = Ids.from_hashes(move hashes)
+    assert again.number(std.hash.mix64(78)) == 77
+    assert again.find(12345).is_none()
+}
+
+test "a visitor becomes the person they sign in as, and a second sign-in on the same device does not steal them" {
+    let m = Merges {}
+    let _ = m.name(1)
+    assert m.join(0, 1, false)
+    assert m.person(0) == 1
+    let _ = m.name(2)
+    assert !m.join(0, 2, false)
+    assert m.person(0) == 1
+    assert m.join(0, 2, true)
+    assert m.person(0) == 2 && m.person(1) == 2
+}
