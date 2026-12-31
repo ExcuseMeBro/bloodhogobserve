@@ -2,9 +2,9 @@
 
 Product analytics in one file of 1.7 MB. It takes the events of the PostHog SDK that is already in your app, and shows who visits, what they click, what breaks, and a replay of how it broke. Written in [Blood](https://blood-lang.org).
 
-[![Watch the 26-second film](docs/film.jpg)](docs/film.mp4)
+[![The 26-second film](docs/film.webp)](https://ogentoai.github.io/bloodstat/)
 
-[Watch the 26-second film](docs/film.mp4), with sound.
+[Watch the film with sound](https://ogentoai.github.io/bloodstat/)
 
 > **Bloodstat is new.** Version 0.1.0 came out on 31 December 2026, and Blood is still in early development. Let it count next to what you have for a while before you rely on it. Nobody from outside has checked its security yet, so keep secrets out of your events.
 
