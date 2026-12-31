@@ -14,6 +14,10 @@ Watch a visit, and jump to the click or the error. What the page wrote to its co
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="replay-dark.png"><img src="replay.png" alt="A replay that is paused at an error"></picture>
 
+## Heatmaps
+
+See where people click, rest the mouse and stop scrolling, in blood on the page itself. [More about heatmaps](heatmaps.md)
+
 ## Errors
 
 The same mistake is one line, however often it happens. Open one to see where it is in the code and who had it, and to watch a visit in which it happened. Once you mark it as solved, it only comes back if it happens again.

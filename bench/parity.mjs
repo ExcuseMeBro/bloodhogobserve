@@ -39,6 +39,10 @@ const shop = `http://localhost:${site.address().port}`;
 const browser = await chromium.launch({ channel: 'chrome' }), tab = await browser.newPage(), noise = [];
 tab.on('response', r => { if (r.url().startsWith(home) && r.status() >= 400) noise.push(r.status() + ' ' + r.url()); });
 await tab.goto(shop + '/?utm_source=letter'); await wait(1200);
+// Where the button is, for the heatmaps.
+const buy = await tab.locator('#buy').boundingBox(), screen = tab.viewportSize();
+// The SDK notes the mouse when it rests for half a second.
+await tab.mouse.move(400, 300); await wait(700);
 await tab.click('#buy'); await tab.selectOption('#size', 'large'); await tab.click('#send');
 for (let i = 0; i < 4; i++) await tab.click('#dead', { delay: 5 });
 await tab.evaluate(() => {
@@ -89,6 +93,14 @@ await row('Person profiles', async () => { const p = (await person('ada')).prope
 await row('Groups', async () => JSON.stringify(await sql("SELECT event FROM events WHERE properties.$groups.company = 'acme' AND event IN ('invoice opened', 'fly eaten') ORDER BY event")) === '[["fly eaten"],["invoice opened"]]');
 await row('Session replay', async () => frames.some(f => f.type === 2) && frames.some(f => f.type === 3) && recording.click_count > 0 || recording);
 await row('Console logs in replays', async () => frames.some(f => f.type === 6 && f.data.plugin === 'rrweb/console@1' && JSON.stringify(f).includes('no more garlic')));
+await row('Heatmaps', async () => {
+  // PostHog keeps places in steps of 16 pixels, and the way across in hundredths of the screen.
+  const at = async (type, more = '') => (await api(`/api/heatmap/?type=${type}&url_exact=${encodeURIComponent(shop)}&date_from=-1d${more}`)).results;
+  const near = (p, x, y) => Math.abs(p.pointer_relative_x * screen.width - x) <= 16 && Math.abs(p.pointer_y - y) <= 16, spot = [buy.x + buy.width / 2, buy.y + buy.height / 2];
+  const clicks = await at('click'), scroll = await at('scrolldepth'), moves = await at('mousemove'), rage = await at('rageclick'), same = (await api(`heatmaps/?url_pattern=${encodeURIComponent(shop + '/.*')}&date_from=-1d&viewport_width_min=1000`)).results;
+  return clicks.some(p => near(p, ...spot) && p.count === 1 && p.pointer_target_fixed === false) && clicks.reduce((n, p) => n + p.count, 0) >= 6 && rage.length > 0 && moves.some(p => near(p, 400, 300)) && same.length >= clicks.length && scroll[0].scroll_depth_bucket === Math.floor(screen.height / 100) * 100
+    && (await at('click', '&viewport_width_max=700')).length === 0 && await one("SELECT count() FROM events WHERE event LIKE '%heatmap%'") === 0 && !JSON.stringify(await api('property_definitions/?limit=1000')).includes('heatmap') || { clicks, spot, scroll, moves, rage };
+});
 await row('Error tracking', async () => { const all = await issues(); return all.includes('RangeError: too much garlic') && all.includes('Error: spider not found') || all; });
 await row('Exception autocapture', async () => { const all = await issues(); return all.includes('TypeError: no mirror') && all.includes('Error: no answer') || all; });
 await row('AI events', async () => await one("SELECT sum(toFloat(properties.$ai_total_cost_usd)) FROM events WHERE event = '$ai_generation'") === 0.02);

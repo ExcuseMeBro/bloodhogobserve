@@ -42,6 +42,7 @@ All of them start with `/api/projects/1/`.
 | `persons/`, `persons/{id}/` | Read | `distinct_id`, `email`, `search`, `properties` |
 | `groups/`, `groups/find`, `groups_types/` | Read | `group_type_index`, `group_key`, `search` |
 | `session_recordings/`, `session_recordings/{id}/`, `session_recordings/{id}/snapshots/` | Read | `distinct_ids`, `session_ids`, `date_from`, `date_to` |
+| `heatmaps/`, and `/api/heatmap/` | Read [where people click](heatmaps.md#the-api) | `type`, `url_exact`, `url_pattern`, `date_from`, `date_to`, `viewport_width_min`, `viewport_width_max`, `aggregation` |
 | `error_tracking/issues/`, `error_tracking/issues/{id}/` | Read, and change the `status` to `active`, `resolved` or `suppressed` (`PATCH`) | |
 | `insights/`, `insights/{id}/` | Read, make (`POST`), change (`PATCH`), delete (`DELETE`) | `search` |
 | `dashboards/`, `dashboards/1/` | Read, with the numbers of every chart | |
@@ -55,7 +56,7 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 
 ## Differences from PostHog
 
-- **Not in Bloodstat:** feature flags (apps that ask get an empty list), experiments, surveys, funnels, retention, cohorts, actions, heatmaps, logs, alerts and the data warehouse.
+- **Not in Bloodstat:** feature flags (apps that ask get an empty list), experiments, surveys, funnels, retention, cohorts, actions, logs, alerts and the data warehouse.
 - **Not yet:** source maps, and deleting one person. Errors show the line in the file that the browser ran. With `--keep`, everything older than some days is deleted.
 - **One of each:** one project, one key and one dashboard. The key reads everything, and has no scopes.
 - **Charts are SQL.** `query/` and `insights/` take `HogQLQuery`, also inside a `DataVisualizationNode`. Other kinds, such as `TrendsQuery`, are refused with a reason.

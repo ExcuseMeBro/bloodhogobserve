@@ -1,7 +1,6 @@
 // Plays a recording. The file is a row of pieces: four bytes with a length, then that many bytes of gzip.
 import { Replayer } from '@rrweb/replay';
 
-const stage = document.querySelector('.stage'), screen = stage.querySelector('.screen'), $ = s => stage.querySelector(s);
 const unzip = async bytes => new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).text();
 const binary = s => Uint8Array.from(s, c => c.charCodeAt(0));
 
@@ -15,14 +14,19 @@ const open = async e => {
   return { ...e, data };
 };
 
-const load = async url => {
+/** All events of a recording, or those of one window. */
+const load = async (url, only) => {
   const buf = await (await fetch(url)).arrayBuffer(), view = new DataView(buf), jobs = [];
   for (let at = 0; at + 4 <= buf.byteLength;) { const len = view.getUint32(at, true); jobs.push(unzip(buf.slice(at + 4, at + 4 + len))); at += 4 + len; }
-  const pieces = (await Promise.all(jobs)).map(t => JSON.parse(t));
+  const pieces = (await Promise.all(jobs)).map(t => JSON.parse(t)).filter(p => !only || p.w === only);
   const events = (await Promise.all(pieces.flatMap(p => p.e).map(open))).filter(e => typeof e.timestamp === 'number');
   return events.sort((a, b) => a.timestamp - b.timestamp);
 };
 
+export { Replayer, load };
+
+const play = async stage => {
+const screen = stage.querySelector('.screen'), $ = s => stage.querySelector(s);
 const clock = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0'); };
 
 const events = await load(stage.dataset.file);
@@ -79,3 +83,7 @@ if (events.length < 2 || !events.some(e => e.type === 2)) {
   window.bloodstatPlayer = { player, seek, total };
   seek(+stage.dataset.at ? +stage.dataset.at - start - 2000 : 0, true); fit();
 }
+};
+
+// The page with heatmaps uses the same file, and has no stage.
+const stage = document.querySelector('.stage'); if (stage) play(stage);

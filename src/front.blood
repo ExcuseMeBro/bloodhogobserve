@@ -17,12 +17,12 @@ pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
-pub layer Front: http.App needs { Store, People, Desk, Replays, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Front: http.App needs { Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
     fn handle(mut req: http.Request) -> http.Response { open_door(req) }
 }
 
-priv fn open_door(req: http.Request) -> http.Response needs { Store, People, Desk, Replays, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn open_door(req: http.Request) -> http.Response needs { Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
     let sdk = sdk_route(path)
@@ -144,7 +144,7 @@ priv fn all_tokens(s: Settings) -> Vec<str> {
 @derive(std.Json)
 priv struct Done { status: str }
 
-priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response needs { Store, People, Desk, Replays, Crowd, std.sys.Clock } {
+priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response needs { Store, People, Desk, Replays, Heat, Crowd, std.sys.Clock } {
     let now = now_ms()
     let s = Desk.read()
     match kind {
@@ -158,6 +158,7 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
             let r = try Store.add(given, a, kind == .EventsV1)
             match r {
                 .Ok(added) => {
+                    Heat.add(added.heat, now, false)
                     if kind == .Events { return http.Response.json(200, Done { status: "Ok" }) }
                     let out = "{\"results\":{"
                     for i in 0..added.ids.len() {
@@ -222,5 +223,5 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
 /// The settings that posthog-js asks for when it starts.
 priv fn sdk_config(s: Settings) -> str {
     let replay = if s.record { r#"{"endpoint":"/s/","recorderVersion":"v2","consoleLogRecordingEnabled":true,"sampleRate":null,"minimumDurationMilliseconds":null,"linkedFlag":null,"networkPayloadCapture":null,"masking":null,"urlTriggers":[],"urlBlocklist":[],"eventTriggers":[],"triggerMatchType":null,"scriptConfig":null,"version":1}"# } else { "false" }
-    "\"analytics\":{\"endpoint\":\"/i/v0/e/\"},\"autocaptureExceptions\":true,\"autocapture_opt_out\":false,\"captureDeadClicks\":false,\"capturePerformance\":{\"network_timing\":false,\"web_vitals\":true,\"web_vitals_allowed_metrics\":null},\"conversations\":false,\"defaultIdentifiedOnly\":true,\"elementsChainAsString\":true,\"errorTracking\":{\"autocaptureExceptions\":true,\"suppressionRules\":[]},\"hasFeatureFlags\":${s.of_kind("flag").len() > 0},\"heatmaps\":false,\"logs\":{\"captureConsoleLogs\":false},\"productTours\":false,\"sessionRecording\":$replay,\"siteApps\":[],\"supportedCompression\":[\"gzip\",\"gzip-js\"],\"surveys\":${running_surveys(s).len() > 0},\"toolbarParams\":{},\"isAuthenticated\":false"
+    "\"analytics\":{\"endpoint\":\"/i/v0/e/\"},\"autocaptureExceptions\":true,\"autocapture_opt_out\":false,\"captureDeadClicks\":false,\"capturePerformance\":{\"network_timing\":false,\"web_vitals\":true,\"web_vitals_allowed_metrics\":null},\"conversations\":false,\"defaultIdentifiedOnly\":true,\"elementsChainAsString\":true,\"errorTracking\":{\"autocaptureExceptions\":true,\"suppressionRules\":[]},\"hasFeatureFlags\":${s.of_kind("flag").len() > 0},\"heatmaps\":true,\"logs\":{\"captureConsoleLogs\":false},\"productTours\":false,\"sessionRecording\":$replay,\"siteApps\":[],\"supportedCompression\":[\"gzip\",\"gzip-js\"],\"surveys\":${running_surveys(s).len() > 0},\"toolbarParams\":{},\"isAuthenticated\":false"
 }

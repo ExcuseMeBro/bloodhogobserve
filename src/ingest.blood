@@ -26,6 +26,8 @@ pub struct Added {
     pub joins: Vec<Join> = []
     /// How many were here already, and don't count again.
     pub twice: u64 = 0
+    /// Where people clicked, moved and scrolled.
+    pub heat: Vec<Warm> = []
 }
 
 /// The visitor with this hash turned out to be this person. `force`: also if that visitor was somebody already.
@@ -78,6 +80,9 @@ priv struct Envelope {
     joins: Vec<Join> = []
     scratch: std.bytes.Bytes = std.bytes.Bytes.new()
     want_ids: bool = false
+    heat: Vec<Warm> = []
+    /// How many places this request may still have.
+    heat_left: u64 = 50_000
 }
 
 /// The event that is being read.
@@ -95,6 +100,11 @@ priv struct Row {
     thought: bool = false
     anon: Vec<u8> = []
     alias: Vec<u8> = []
+    /// It only says where people clicked, so it doesn't count as an event.
+    only_heat: bool = false
+    heat: Vec<u8> = []
+    /// It says how far somebody scrolled on the page before.
+    scrolled: bool = false
 }
 
 /// Adds the events of one request. If anything is wrong with it, none of them is added.
@@ -127,7 +137,11 @@ pub fn Hot.read(mut t: Hot, json: [u8], a: Arrival, want_ids: bool) -> Added nee
         t.ts[r] = possible(ts, a.now)
     }
     for (r, ts) in e.exact { t.ts[r] = possible(ts, a.now) }
-    Added { events: t.rows() - start, ids: e.ids, joins: e.joins }
+    for w in mut e.heat {
+        w.at = possible(if w.exact { w.at } else { w.at - ahead }, a.now)
+        w.row -= start
+    }
+    Added { events: t.rows() - start, ids: e.ids, joins: e.joins, heat: e.heat }
 }
 
 /// A time that can't be right, because it is before 1970 or after tomorrow, becomes the time of arrival.
@@ -217,6 +231,7 @@ priv fn read_object(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, a: Arriva
                 row.named = true
                 row.failed = std.bytes.eq(s, "$$exception")
                 row.thought = std.bytes.eq(s, "$$ai_generation") || std.bytes.eq(s, "$$ai_embedding")
+                row.only_heat = std.bytes.eq(s, "$$$$heatmap")
             }
             .Person => {
                 open_row(mut t, mut row)
@@ -320,6 +335,11 @@ priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { Peo
         for i in 0..8u64 { t.uuids[r * 16 + 8 + i] = (h >> (i * 8)).to_u8() }
         t.uuids[r * 16 + 8] = 0x80 | t.uuids[r * 16 + 8] & 63
     }
+    if row.scrolled || row.heat.len() > 0 { take_heat(t, mut e, row, a) }
+    if row.only_heat {
+        drop_row(mut t, mut e, row)
+        return
+    }
     if row.anon.len() == 0 && row.alias.len() == 0 { return }
     let event = entry_text(t.cols[COL_EVENT].dict.entry(t.cols[COL_EVENT].codes[r].to_u64()))
     let person = t.cols[COL_PERSON].numbers[t.cols[COL_PERSON].codes[r].to_u64() - 1]
@@ -327,6 +347,27 @@ priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { Peo
         e.joins.push(Join { id: std.hash.wyhash(row.anon, t.seed), person, force: false })
     } else if (event == "$$create_alias" || event == "$$merge_dangerously") && row.alias.len() > 0 {
         e.joins.push(Join { id: std.hash.wyhash(row.alias, t.seed), person, force: event == "$$merge_dangerously" })
+    }
+}
+
+/// Where somebody clicked, and how far they scrolled on the page before this one.
+priv fn take_heat(t: Hot, mut e: Envelope, row: Row, a: Arrival) {
+    let r = t.rows() - 1
+    let size = (pixels(number_in(t.text_at(r, "$$viewport_width")), 20_000.0) ?? 0, pixels(number_in(t.text_at(r, "$$viewport_height")), 20_000.0) ?? 0)
+    if size.0 == 0 || size.1 == 0 { return }
+    let base = Warm { page: "", at: t.ts[r], who: std.hash.wyhash(t.cols[COL_PERSON].dict.entry(t.cols[COL_PERSON].codes[r].to_u64()), t.seed).to_u32(), width: size.0, height: size.1, row: r, id: if row.only_heat { number_of(t, r) } else { 0 } }
+    if e.exact.len() > 0 && e.exact[e.exact.len() - 1].0 == r {
+        base.at = e.exact[e.exact.len() - 1].1
+        base.exact = true
+    }
+    if row.heat.len() > 0 { read_heat(row.heat, base, mut e.heat_left, mut e.heat) }
+    if row.scrolled && !row.only_heat && e.heat_left > 0 && pixels(number_in(t.text_at(r, "$$prev_pageview_max_scroll")), 1_000_000.0) is .Some(y) {
+        // Somebody who leaves is still on the page. After the next page view, the address is that of the new one.
+        let leaves = entry_text(t.cols[COL_EVENT].dict.entry(t.cols[COL_EVENT].codes[r].to_u64())) == "$$pageleave"
+        base.page = heat_page_at(t.text_at(r, "$$current_url"), t.text_at(r, "$$prev_pageview_pathname"), leaves)
+        base.touches.push(Touch { kind: SCROLLED, x: 0, y })
+        e.heat_left -= 1
+        if base.page.len() > 0 { e.heat.push(move base) }
     }
 }
 
@@ -395,6 +436,12 @@ priv fn read_properties(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, mut r
                 continue
             }
             .Merge => {}
+            .Heat => {
+                let raw = p.read_raw()?
+                if kind is .Object && raw.len() < 2_000_000 { row.heat = raw.to_vec() }
+                continue
+            }
+            .Scroll => row.scrolled = kind is .Number
         }
         match kind {
             .Str => {

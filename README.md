@@ -7,6 +7,7 @@
 - Ask anything with SQL, and keep the answer as a chart.
 - Find out what breaks, for whom, and where.
 - Watch replays of real visits.
+- See where people click, and how far they scroll, in blood on your own pages.
 
 [![Watch the film: Bloodstat, in blood](docs/play.jpg)](https://ogentoai.github.io/bloodstat/)
 
@@ -81,6 +82,7 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Groups | 🩸&nbsp;Supported |
 | Session replay | 🩸&nbsp;Supported |
 | Console logs in replays | 🩸&nbsp;Supported |
+| Heatmaps (clicks, rage clicks, movement, scrolling) | 🩸&nbsp;Supported |
 | Error tracking | 🩸&nbsp;Supported |
 | Exception autocapture | 🩸&nbsp;Supported |
 | Web vitals | 🩸&nbsp;Supported |
@@ -95,16 +97,18 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Groups API | 🩸&nbsp;Supported |
 | Error tracking API | 🩸&nbsp;Supported |
 | Session recordings API | 🩸&nbsp;Supported |
+| Heatmaps API | 🩸&nbsp;Supported |
 | Dashboards and insights API | 🩸&nbsp;Supported |
 | Personal API keys | 🩸&nbsp;Supported |
 | Source maps | Not yet |
-| Feature flags, experiments, surveys, funnels, cohorts, heatmaps | Not in Bloodstat |
+| Feature flags, experiments, surveys, funnels, cohorts | Not in Bloodstat |
 
 Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API reference](https://posthog.com/docs/api) for the features that Bloodstat supports. The main differences are listed in [Differences from PostHog](docs/api.md#differences-from-posthog).
 
 ## Docs
 
 - [Look around](docs/tour.md)
+- [Heatmaps](docs/heatmaps.md)
 - [Run Bloodstat on a server](docs/server.md)
 - [Switch from PostHog step by step](docs/switch.md)
 - [Connect an AI agent](docs/ai-agents.md)

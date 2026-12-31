@@ -16,6 +16,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 | `parts` | Older events, in columns |
 | `people.ids`, `people.merges`, `sessions.ids` | Who is who |
 | `replays` | Recordings, one file for each visit |
+| `heat` | Where people clicked, moved and scrolled, one file for each day |
 | `settings.json` | Your token, your key, your charts, and which errors are dealt with |
 | `seed`, `lock` | For Bloodstat itself: how it numbers people, and that the folder is in use |
 
@@ -26,6 +27,7 @@ The code is in [`src`](../src), about 10,000 lines with its tests.
 - [`ingest.blood`](../src/ingest.blood) reads what SDKs send.
 - [`store.blood`](../src/store.blood) keeps the events.
 - [`engine.blood`](../src/engine.blood) answers questions.
+- [`heat.blood`](../src/heat.blood) keeps where people click, and [`heat.js`](../web/heat.js) draws it.
 - [`told.blood`](../src/told.blood) knows what your app told about people and groups.
 - [`api.blood`](../src/api.blood) speaks PostHog's API.
 - [`pages.blood`](../src/pages.blood) draws the dashboard.
