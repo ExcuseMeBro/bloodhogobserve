@@ -149,7 +149,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let is_demo = o.verb == "demo"
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Crowd.Here } {
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Maps.Disk(o.data.clone()), Crowd.Here } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
         }
@@ -180,10 +180,10 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
         let how = http.ServeOptions { config: limits, tick_ms: .Some(500), drain_ms: 2000, max_conns: 10_000 }
         let doors = std.num.max(std.tasks.Tasks.width(), 1)
         scope {
-            // One door for every core. A visitor may take any of them.
+            // One door for every core. A visitor may take any of them. Source maps are read by somebody who has no door.
             let crew = fork {
-                std.tasks.run_workers(doors, { i =>
-                    if i == 0 { look_after(stop, o.keep) } else { hold_door(listener, how, stop) }
+                std.tasks.run_workers(doors + 1, { i =>
+                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else { hold_door(listener, how, stop) }
                 })
             }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
@@ -196,14 +196,14 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     }
 }
 
-priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     provide { Front } {
         let _: Option<()> = try http.serve_on(listener, how, { _ => if stop.load(.Relaxed) { .Stop } else { .Continue } })
     }
 }
 
 /// Work that has to be done now and then: putting events on the disk for good, and deleting old ones.
-priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Store, Replays, Heat, std.sys.Clock, std.tasks.Tasks } {
+priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Maps, Store, Replays, Heat, std.sys.Clock, std.tasks.Tasks } {
     let n: u64 = 0
     while !stop.load(.Relaxed) {
         std.tasks.sleep(std.time.millis(1000)) ?? return
@@ -217,8 +217,17 @@ priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Store, Replay
             let before = now_ms() - keep.to_i64() * DAY_MS
             let _ = Store.forget(before) ?? 0
             Replays.forget(before) ?? ()
+            Maps.tidy(before)
         }
         n += 1
+    }
+}
+
+/// Reads source maps after they were uploaded.
+priv fn read_maps(stop: std.sync.Atomic<bool>) needs { Maps, std.sys.Clock, std.tasks.Tasks } {
+    while !stop.load(.Relaxed) {
+        Maps.work(now_ms())
+        std.tasks.sleep(std.time.millis(200)) ?? return
     }
 }
 

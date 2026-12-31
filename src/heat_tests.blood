@@ -21,7 +21,7 @@ priv fn got(path: str, key: str) -> str needs { http.App } { body_of(http.call(.
 const PLACES: str = r#"{"https://a.example/?q=1":[{"x":720,"y":1000,"target_fixed":false,"type":"click"},{"x":721,"y":1001,"target_fixed":false,"type":"click"},{"x":16,"y":32,"target_fixed":true,"type":"rageclick"},{"x":5,"y":6,"target_fixed":false,"type":"mousemove"}]}"#
 
 test "heat comes in between events, and isn't one" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         std.sys.Clock.Test.advance(std.time.nanos(T0.to_u64() * 1_000_000))
         let s = Desk.read()
         let key = "Authorization: Bearer ${s.key}\r\n"

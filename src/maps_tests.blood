@@ -1,0 +1,126 @@
+namespace bloodstat
+
+const SETS: str = "/api/projects/1/error_tracking/symbol_sets"
+
+priv fn exception(token: str, frame: str) -> str { "{\"api_key\":\"$token\",\"event\":\"$$exception\",\"distinct_id\":\"ada\",\"properties\":{\"$$exception_list\":[{\"type\":\"TypeError\",\"value\":\"Order 41 is empty\",\"stacktrace\":{\"type\":\"raw\",\"frames\":[$frame]}}]}}" }
+
+/// The frames that a browser sends for the small shop. In `file` and `letter` two releases can differ.
+priv fn shop_frames(chunk: str, file: str, letter: str) -> str {
+    let out: Vec<str> = []
+    for (name, col) in [("t", 249u64), ("r.addOrder", 156), (letter.clone(), 43)] { out.push("{\"platform\":\"web:javascript\",\"filename\":\"https://shop.example/$file\",\"function\":\"$name\",\"lineno\":1,\"colno\":$col,\"in_app\":true,\"chunk_id\":\"$chunk\",\"resolved_name\":\"made up\"}") }
+    std.text.join(out, ",")
+}
+
+/// Asks for an upload as PostHog's tool does, and returns where to send it, without the front.
+priv fn start_upload(me: str, chunk: str, hash: str, more: str) -> str needs { http.App } {
+    let r = http.call(.Post, "$SETS/bulk_start_upload", me, "{\"symbol_sets\":[{\"chunk_id\":\"$chunk\",\"release_id\":null,\"content_hash\":\"$hash\",\"content_length\":5}]$more}")
+    if r.status != 201 { return body_of(r) }
+    let url: Option<str> = try { std.json.Cursor.new(body_of(r)).field("id_map")?.field(chunk)?.field("presigned_put_url")?.as_str()? }
+    let address = url ?? return ""
+    let at: Option<u64> = try address.find("/api/")
+    address[(at ?? return "")..].clone()
+}
+
+test "a map goes in as PostHog's tools send it, and errors come out with the developer's names" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        // PostHog's tools want a key that starts with phx_.
+        let me = "Host: stats.shop.example\r\nAuthorization: Bearer phx_${s.key}\r\n"
+        let early = exception(s.token, shop_frames("chunk-1", "app-1a.js", "c"))
+        assert http.call(.Post, "/e/", "", early).status == 200
+        assert !Maps.any()
+        let check = "{\"symbol_sets\":[{\"chunk_id\":\"chunk-1\",\"content_hash\":\"aa\"},{\"chunk_id\":\"chunk-2\",\"content_hash\":\"bb\"}]}"
+        assert body_of(http.call(.Post, "$SETS/bulk_check_upload", me, check)) == "{\"chunk_ids_to_upload\":[\"chunk-1\",\"chunk-2\"]}"
+        let map = std.text.from_utf8_lossy(packed_map(SMALL, SMALL_MAP))
+        for chunk in ["chunk-1", "chunk-2"] {
+            let to = start_upload(me, chunk, if chunk == "chunk-1" { "aa" } else { "bb" }, "")
+            let id = to[to.len() - 163..].clone()
+            let _ = id
+            let finish = "{\"content_hashes\":{\"${map_id(chunk)}\":\"aa\"}}"
+            assert http.call(.Post, "$SETS/bulk_finish_upload", me, finish).status == 400
+            // The address opens without the key, but only as it is.
+            assert http.call(.Put, to.replace("for=", "for=0"), "", map).status == 403 && http.call(.Put, "${to}0", "", map).status == 403 && http.call(.Put, "$SETS/upload", "", map).status == 403
+            assert http.call(.Put, to, "", "something else").status == 400
+            // Older versions send a form.
+            let form = "--x1\r\nContent-Disposition: form-data; name=\"key\"\r\n\r\nv\r\n--x1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"file\"\r\n\r\n$map\r\n--x1--\r\n"
+            let sent = if chunk == "chunk-1" { http.call(.Put, to, "", map) } else { http.call(.Post, to, "Content-Type: multipart/form-data; boundary=x1\r\n", form) }
+            assert sent.status == 200 && body_of(sent) == ""
+            assert http.call(.Post, "$SETS/bulk_finish_upload", me, finish).status == 201
+        }
+        Maps.work(now_ms())
+        // Now it is here, so the same content isn't needed, and other content only if somebody insists.
+        assert body_of(http.call(.Post, "$SETS/bulk_check_upload", me, check)) == "{\"chunk_ids_to_upload\":[]}"
+        assert start_upload(me, "chunk-1", "cc", "").contains("content_hash_mismatch") && start_upload(me, "chunk-1", "cc", ",\"skip_on_conflict\":true") == "" && start_upload(me, "chunk-1", "cc", ",\"force\":true").len() > 100
+        // Two releases, in which the file and the small names differ, and a frame without a map.
+        let odd = "{\"function\":\"q\",\"filename\":\"https://shop.example/other.js\",\"lineno\":3,\"in_app\":true}"
+        assert http.call(.Post, "/e/", "", exception(s.token, shop_frames("chunk-1", "app-1a.js", "c"))).status == 200
+        assert http.call(.Post, "/batch/", "", "{\"api_key\":\"${s.token}\",\"batch\":[{\"event\":\"plain\",\"distinct_id\":\"ada\"},${exception(s.token, "$odd,${shop_frames("chunk-2", "app-2b.js", "d")}")}]}").status == 200
+        let a = ask("SELECT properties.$$issue, properties.$$issue_place, count() FROM events WHERE event = '$$exception' GROUP BY 1, 2 ORDER BY 3 DESC", now_ms())?
+        assert a.rows.len() == 2 && a.rows[0][2].num() == .Some(2.0) && a.rows[0][1].show() == "priceOf (../src/pay.ts:6)" && a.rows[1][1].show() == "c (https://shop.example/app-1a.js:1)"
+        // The API has PostHog's fields, also for the error that came before its map.
+        for where in ["properties.$$issue = '${a.rows[0][0].show()}'", "properties.$$issue = '${a.rows[1][0].show()}'"] {
+            let id = ask("SELECT uuid FROM events WHERE event = '$$exception' AND $where LIMIT 1", now_ms())?.rows[0][0].show()
+            let json = body_of(http.call(.Get, "/api/projects/1/events/$id/", me))
+            let stack = std.json.Cursor.new(json).field("properties")?.field("$$exception_list")?.index(0)?.field("stacktrace")?
+            let frames = stack.field("frames")?
+            let n: u64 = 0
+            let list = frames
+            while list.next_elem()? is .Some(_) { n += 1 }
+            let f = frames.index(n - 1)?
+            assert stack.field("type")?.as_str()? == "resolved" && f.field("resolved")?.as_bool()? && f.field("source")?.as_str()? == "../src/pay.ts" && f.field("line")?.as_u64()? == 6 && f.field("column")?.as_u64()? == 11 && f.field("resolved_name")?.as_str()? == "priceOf"
+            assert f.field("context")?.field("line")?.field("number")?.as_u64()? == 6 && f.field("context")?.field("line")?.field("line")?.as_str()? == "    throw new TypeError(`Order $${order.id} is empty`);" && !json.contains("made up")
+            assert frames.index(n - 2)?.field("resolved_name")?.as_str()? == "Till.addOrder" && frames.index(n - 3)?.field("resolved_name")?.as_str()? == "checkOut"
+        }
+        // So do the page, the list of errors, and the tools for agents.
+        let cookie = signed_in(s.key)
+        for row in a.rows {
+            let page = body_of(http.call(.Get, "/error?id=${row[0].show()}", cookie))
+            assert page.contains("<b>priceOf</b> ../src/pay.ts:6") && page.contains("<mark>    throw new TypeError(`Order $${order.id} is empty`);</mark>")
+            let told = body_of(http.call(.Post, "/mcp", me, "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"error\",\"arguments\":{\"issue\":\"${row[0].show()}\"}}}"))
+            assert told.contains("at priceOf (../src/pay.ts:6)") && told.contains("> |     throw new TypeError")
+        }
+        for text in [body_of(http.call(.Get, "/errors", cookie)), body_of(http.call(.Get, "/api/projects/1/error_tracking/issues/", me)), body_of(http.call(.Post, "/mcp", me, "{\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"errors\"}}"))] { assert text.contains("priceOf (../src/pay.ts:6)") && !text.contains("app-1a.js") }
+        // Nobody sees code without the key, and nobody else can add a map.
+        for path in ["$SETS/", "$SETS/bulk_start_upload", "/maps/${map_id("chunk-1")}.map", "/error?id=${a.rows[0][0].show()}"] { assert http.call(.Get, path).status == 401 || http.call(.Get, path).status == 303 }
+        assert http.call(.Post, "$SETS/bulk_start_upload", "Authorization: Bearer ${s.token}\r\n", check).status == 401
+        // An address is only good for an hour.
+        let to = start_upload(me, "chunk-3", "dd", "")
+        std.sys.Clock.Test.advance(std.time.millis(HOUR_MS + 1000))
+        assert http.call(.Put, to, "", map).status == 403
+        // An error notes that the map is needed, so it stays when the others go.
+        let then = now_ms()
+        assert http.call(.Post, "/e/", "", early).status == 200
+        Maps.tidy(then)
+        let left = std.sys.Fs.list("/d/maps")?
+        assert left.len() == 1 && left[0].name == "${map_id("chunk-1")}.map"
+    }
+}
+
+test "uploads that make no sense, and a server that stopped halfway" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d") } {
+        std.sys.Fs.make_dir_all("/d/maps")?
+        // It had this upload, and was reading that one.
+        let sent: Vec<u8> = Vec.filled(32, 1)
+        sent.push_bytes(packed_map(SMALL, SMALL_MAP))
+        std.sys.Fs.write("/d/maps/${map_id("a")}.new", sent)?
+        std.sys.Fs.write("/d/maps/${map_id("b")}.now", sent)?
+        std.sys.Fs.write("/d/maps/${map_id("c")}.now", [1, 2, 3])?
+        std.sys.Fs.write("/d/maps/${map_id("d")}.map", [1, 2, 3])?
+        provide { Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+            Maps.work(5)
+            for chunk in ["a", "b"] { assert Maps.trace(chunk, 1, 42, false, false, 5) is .Ok(o) && o.name == "priceOf" && o.line == 6 }
+            assert Maps.trace("c", 1, 42, false, false, 5) is .Err(why) && why.starts_with("The source map can't be used.")
+            assert Maps.trace("d", 1, 42, false, false, 5) is .Err(_) && Maps.trace("e", 1, 42, false, false, 5) is .Err(_)
+            assert Maps.trace("a", 9, 9, false, false, 5) is .Err(_)
+            let me = "Authorization: Bearer ${Desk.read().key}\r\n"
+            for (path, body) in [("bulk_start_upload", ""), ("bulk_start_upload", "[]"), ("bulk_start_upload", "{\"symbol_sets\":[{}]}"), ("bulk_start_upload", "{\"symbol_sets\":[{\"chunk_id\":\"\"}]}"), ("bulk_start_upload", "{\"symbol_sets\":[{\"chunk_id\":\"x\"},{\"chunk_id\":\"x\"}]}"), ("bulk_finish_upload", "{\"content_hashes\":{\"../../settings\":\"a\"}}"), ("bulk_finish_upload", "{\"content_hashes\":7}")] { assert http.call(.Post, "$SETS/$path", me, body).status == 400 }
+            assert http.call(.Post, "$SETS/bulk_start_upload", me, "{\"symbol_sets\":[]}").status == 201
+            // The same release always has the same id.
+            let release = "{\"hash_id\":\"ab\",\"version\":\"1\",\"project\":\"shop\"}"
+            let r = http.call(.Post, "/api/environments/1/error_tracking/releases", me, release)
+            assert r.status == 201 && std.json.Cursor.new(body_of(r)).field("id")?.as_str()? == std.json.Cursor.new(body_of(http.call(.Post, "/api/projects/1/error_tracking/releases/", me, release))).field("id")?.as_str()?
+            assert http.call(.Get, "/api/projects/1/error_tracking/releases/hash/ab", me).status == 404 && http.call(.Get, "$SETS/", me).status == 405
+        }
+    }
+}

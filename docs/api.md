@@ -44,6 +44,7 @@ All of them start with `/api/projects/1/`.
 | `session_recordings/`, `session_recordings/{id}/`, `session_recordings/{id}/snapshots/` | Read | `distinct_ids`, `session_ids`, `date_from`, `date_to` |
 | `heatmaps/`, and `/api/heatmap/` | Read [where people click](heatmaps.md#the-api) | `type`, `url_exact`, `url_pattern`, `date_from`, `date_to`, `viewport_width_min`, `viewport_width_max`, `aggregation` |
 | `error_tracking/issues/`, `error_tracking/issues/{id}/` | Read, and change the `status` to `active`, `resolved` or `suppressed` (`PATCH`) | |
+| `error_tracking/symbol_sets/bulk_check_upload` and what else PostHog's tools need | [Send source maps](source-maps.md) (`POST`) | |
 | `insights/`, `insights/{id}/` | Read, make (`POST`), change (`PATCH`), delete (`DELETE`) | `search` |
 | `dashboards/`, `dashboards/1/` | Read, with the numbers of every chart | |
 | `event_definitions/`, `property_definitions/` | Read | `search` |
@@ -52,12 +53,14 @@ Lists come in pages. `limit` is 100 if you leave it out, and 1,000 at most. `nex
 
 For the project itself there are `/api/projects/`, `/api/projects/1/` and `/api/users/@me/`, with their main fields.
 
+With [source maps](source-maps.md), the frames of an error have `resolved`, `source`, `line`, `column` and `resolved_name`. In the API they have the code around the line as well, in `context`.
+
 In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of an issue, next to its `id`.
 
 ## Differences from PostHog
 
 - **Not in Bloodstat:** feature flags (apps that ask get an empty list), experiments, surveys, funnels, retention, cohorts, actions, logs, alerts and the data warehouse.
-- **Not yet:** source maps, and deleting one person. Errors show the line in the file that the browser ran. With `--keep`, everything older than some days is deleted.
+- **Not yet:** deleting one person. With `--keep`, everything older than some days is deleted.
 - **One of each:** one project, one key and one dashboard. The key reads everything, and has no scopes.
 - **Charts are SQL.** `query/` and `insights/` take `HogQLQuery`, also inside a `DataVisualizationNode`. Other kinds, such as `TrendsQuery`, are refused with a reason.
 - **Less SQL:** there are no joins, no `WITH`, and no `IN (SELECT …)`.

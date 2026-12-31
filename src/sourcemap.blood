@@ -1,0 +1,1179 @@
+/// Source maps. A build tool makes one next to every script it makes smaller: it says for each place in that script
+/// where it was in the developer's own code. It is read once, when it is uploaded, and becomes a file in which a
+/// place can be looked up without reading the rest.
+namespace bloodstat
+
+/// The most that a script and its map can be together, after unzipping.
+const MAX_UNZIPPED: u64 = 64_000_000
+const NOWHERE: u32 = 4_294_967_295
+const FAR_PLACE: i64 = 2_000_000_000
+
+/// A place in the small script, and the place it came from.
+@derive(Copy, Eq)
+priv struct Spot { line: u32 = 0, col: u32 = 0, source: u32 = NOWHERE, at_line: u32 = 0, at_col: u32 = 0, name: u32 = NOWHERE }
+
+/// Spots in order. Every so many start a block, so that a search only has to read one.
+priv struct Spots { index: Vec<u8> = [], data: Vec<u8> = [], count: u64 = 0, last: Spot = Spot {} }
+
+const BLOCK: u64 = 64
+/// A line, a column and a number, four bytes each: the start of a block, or of a function.
+const ENTRY: u64 = 12
+
+@overflow(wrap)
+priv fn push_small(mut out: Vec<u8>, move n: u32) {
+    while n >= 128 {
+        out.push((n & 127).to_u8() | 128)
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+}
+
+@overflow(wrap)
+priv fn read_small(data: [u8], mut at: u64) -> u32 {
+    let n: u32 = 0
+    let shift: u32 = 0
+    while at < data.len() && shift < 35 {
+        let b = data[at]
+        at += 1
+        n = n | (b & 127).to_u32() << shift
+        if b < 128 { break }
+        shift += 7
+    }
+    n
+}
+
+/// A difference, which can be below zero, as a number that stays small.
+@inline
+@overflow(wrap)
+priv fn fold(a: u32, b: u32) -> u32 {
+    let d = a - b
+    (d << 1) ^ (if d >> 31 != 0 { NOWHERE } else { 0 })
+}
+
+@inline
+@overflow(wrap)
+priv fn unfold(n: u32, b: u32) -> u32 { b + ((n >> 1) ^ (if n & 1 != 0 { NOWHERE } else { 0 })) }
+
+@inline
+priv fn before(line: u32, col: u32, line2: u32, col2: u32) -> bool { line < line2 || line == line2 && col < col2 }
+
+/// Adds a spot. One that comes before the last one can't be found later, so it is left out.
+@overflow(wrap)
+priv fn Spots.push(mut s: Spots, spot: Spot) {
+    if s.count > 0 && before(spot.line, spot.col, s.last.line, s.last.col) { return }
+    if s.count % BLOCK == 0 {
+        push_entry(mut s.index, spot.line, spot.col, s.data.len().to_u32())
+        s.last = Spot {}
+    }
+    let l = s.last
+    let has = spot.source != NOWHERE
+    s.data.push((if spot.line != l.line { 1u8 } else { 0 }) | (if has { 2u8 } else { 0 }) | (if has && spot.source != l.source { 4u8 } else { 0 }) | (if has && spot.at_line != l.at_line { 8u8 } else { 0 }) | (if spot.name != NOWHERE { 16u8 } else { 0 }))
+    if spot.line != l.line { push_small(mut s.data, spot.line - l.line) }
+    push_small(mut s.data, if spot.line != l.line { spot.col } else { spot.col - l.col })
+    // What this spot doesn't say stays as it was, for the next one to count from.
+    let next = Spot { line: spot.line, col: spot.col, source: l.source, at_line: l.at_line, at_col: l.at_col }
+    if has {
+        if spot.source != l.source { push_small(mut s.data, spot.source) }
+        if spot.at_line != l.at_line { push_small(mut s.data, fold(spot.at_line, l.at_line)) }
+        push_small(mut s.data, fold(spot.at_col, l.at_col))
+        next.source = spot.source
+        next.at_line = spot.at_line
+        next.at_col = spot.at_col
+    }
+    if spot.name != NOWHERE { push_small(mut s.data, spot.name) }
+    s.last = next
+    s.count += 1
+}
+
+@overflow(wrap)
+priv fn push_entry(mut out: Vec<u8>, line: u32, col: u32, n: u32) {
+    out.push_u32_le(line)
+    out.push_u32_le(col)
+    out.push_u32_le(n)
+}
+
+/// The number of the last entry that isn't after a place.
+@overflow(wrap)
+priv fn last_entry(list: [u8], line: u32, col: u32) -> Option<u64> {
+    let low: u64 = 0
+    let high = list.len() / ENTRY
+    while low < high {
+        let mid = (low + high) / 2
+        if before(line, col, std.bytes.load_u32_le(list, mid * ENTRY), std.bytes.load_u32_le(list, mid * ENTRY + 4)) { high = mid } else { low = mid + 1 }
+    }
+    if low == 0 { .None } else { .Some(low - 1) }
+}
+
+/// The last spot in a block that isn't after a place and is on the same line.
+@overflow(wrap)
+priv fn spot_in(block: [u8], line: u32, col: u32) -> Option<Spot> {
+    let at: u64 = 0
+    let n: u64 = 0
+    let now = Spot {}
+    let found: Option<Spot> = .None
+    while at < block.len() && n < BLOCK {
+        let marks = block[at]
+        at += 1
+        n += 1
+        if marks & 1 != 0 {
+            now.line = now.line + read_small(block, mut at)
+            now.col = 0
+        }
+        now.col = now.col + read_small(block, mut at)
+        if marks & 2 != 0 {
+            if marks & 4 != 0 { now.source = read_small(block, mut at) }
+            if marks & 8 != 0 { now.at_line = unfold(read_small(block, mut at), now.at_line) }
+            now.at_col = unfold(read_small(block, mut at), now.at_col)
+        }
+        let name = if marks & 16 != 0 { read_small(block, mut at) } else { NOWHERE }
+        if before(line, col, now.line, now.col) { break }
+        if now.line == line { found = .Some(Spot { source: if marks & 2 != 0 { now.source } else { NOWHERE }, name, ..now }) }
+    }
+    found
+}
+
+@overflow(wrap)
+priv fn Spots.find(s: Spots, line: u32, col: u32) -> Option<Spot> {
+    let .Some(i) = last_entry(s.index, line, col) else { return .None }
+    let from = std.bytes.load_u32_le(s.index, i * ENTRY + 8).to_u64()
+    let to = if (i + 1) * ENTRY < s.index.len() { std.bytes.load_u32_le(s.index, (i + 1) * ENTRY + 8).to_u64() } else { s.data.len() }
+    spot_in(s.data.view_range(from, to), line, col)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Reading a map
+
+/// What is in a map, or in all sections of one.
+priv struct Drawn {
+    spots: Spots = Spots {}
+    names: Vec<str> = []
+    sources: Vec<Origin> = []
+}
+
+/// A file of the developer. `text` says which text in the list of its map is its code.
+priv struct Origin { name: str, map: u64, text: u64, ignored: bool = false }
+
+@inline
+@overflow(wrap)
+priv fn sixty_four(c: u8) -> u32 {
+    if c >= 'A' && c <= 'Z' { (c - 'A').to_u32() } else if c >= 'a' && c <= 'z' { (c - 'a').to_u32() + 26 } else if c >= '0' && c <= '9' { (c - '0').to_u32() + 52 } else if c == '+' { 62 } else if c == '/' { 63 } else { 64 }
+}
+
+/// Reads the mappings: numbers in letters, each the difference with the one before. A comma ends a spot, and a
+/// semicolon a line. Returns whether they make sense.
+@overflow(wrap)
+priv fn read_mappings(text: [u8], line: u32, col: u32, sources: u64, names: u64, mut out: Drawn) -> bool {
+    let base_source = out.sources.len().to_i64() - sources.to_i64()
+    let base_name = out.names.len().to_i64() - names.to_i64()
+    let now: [i64; 5] = [col.to_i64(), 0, 0, 0, 0]
+    let row = line.to_i64()
+    let i: u64 = 0
+    while i < text.len() {
+        if text[i] == ';' {
+            row += 1
+            now[0] = 0
+            i += 1
+            continue
+        }
+        if text[i] == ',' {
+            i += 1
+            continue
+        }
+        let n: u64 = 0
+        while i < text.len() && text[i] != ',' && text[i] != ';' {
+            let v: i64 = 0
+            let shift: u32 = 0
+            loop {
+                let d = if i < text.len() { sixty_four(text[i]) } else { 64 }
+                if d == 64 || shift > 30 || n > 4 { return false }
+                i += 1
+                v = v | (d & 31).to_i64() << shift.to_i64()
+                shift += 5
+                if d & 32 == 0 { break }
+            }
+            now[n] = now[n] + (if v & 1 != 0 { -(v >> 1) } else { v >> 1 })
+            if now[n] < 0 || now[n] > FAR_PLACE { return false }
+            n += 1
+        }
+        if row > FAR_PLACE { return false }
+        let spot = Spot { line: row.to_u32(), col: now[0].to_u32() }
+        if n >= 4 && now[1] < sources.to_i64() {
+            spot.source = (now[1] + base_source).to_u32()
+            spot.at_line = now[2].to_u32()
+            spot.at_col = now[3].to_u32()
+            if n == 5 && now[4] < names.to_i64() { spot.name = (now[4] + base_name).to_u32() }
+        } else if n != 1 && n < 4 { return false }
+        out.spots.push(spot)
+    }
+    true
+}
+
+/// Reads one map without sections. `number` is its place among the sections, and it starts at this line and column.
+@overflow(wrap)
+priv fn read_plain_map(map: std.json.Cursor, number: u64, line: u32, col: u32, mut out: Drawn) -> bool fails { std.json.Bad } {
+    let .Some(mappings) = map.opt_field("mappings")? else { return false }
+    let root = map.str_or("sourceRoot", "")?
+    if root.len() > 0 && !root.ends_with("/") { root.push("/") }
+    let first = out.sources.len()
+    if map.opt_field("sources")? is .Some(list) {
+        let c = list
+        while c.next_elem()? is .Some(e) {
+            let name = if e.kind()? is .Str { e.as_str()? } else { "" }
+            let whole = name.starts_with("/") || name.contains("://")
+            let at = out.sources.len() - first
+            out.sources.push(Origin { name: if whole { move name } else { "$root$name" }, map: number, text: at })
+        }
+    }
+    let had = out.names.len()
+    if map.opt_field("names")? is .Some(list) {
+        let c = list
+        while c.next_elem()? is .Some(e) { out.names.push(if e.kind()? is .Str { e.as_str()? } else { "" }) }
+    }
+    // Code of others, such as a framework, that the build tool says to skip.
+    for key in ["ignoreList", "x_google_ignoreList"] {
+        if map.opt_field(key)? is .Some(list) {
+            let c = list
+            while c.next_elem()? is .Some(e) {
+                let i: Option<u64> = try e.as_u64()
+                if i is .Some(n) && n < out.sources.len() - first { out.sources[first + n].ignored = true }
+            }
+        }
+    }
+    let sources = out.sources.len() - first
+    let names = out.names.len() - had
+    let raw = mappings.as_str_raw()?
+    // Some tools write a slash as two signs.
+    if std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len() { read_mappings(std.bytes.of_str(mappings.as_str()?), line, col, sources, names, mut out) } else { read_mappings(raw, line, col, sources, names, mut out) }
+}
+
+/// Hands over the maps in a map: itself, or its sections, with the number of each and the place where it starts.
+/// Returns whether all of them are fine.
+@overflow(wrap)
+priv fn each_map(json: [u8], f: (std.json.Cursor, u64, u32, u32) -> bool) -> bool fails { std.json.Bad } {
+    let start: u64 = 0
+    // A line in front that keeps other websites from reading it as a script.
+    if std.bytes.starts_with(json, ")]}") { start = std.num.min(std.bytes.find_byte(json, 0, json.len(), '\n') + 1, json.len()) }
+    let top = std.json.Cursor.new(json[start..])
+    if !(top.kind()? is .Object) { return false }
+    let .Some(list) = top.opt_field("sections")? else { return f(top, 0, 0, 0) }
+    let c = list
+    let n: u64 = 0
+    while c.next_elem()? is .Some(e) {
+        let .Some(map) = e.opt_field("map")? else { continue }
+        let .Some(offset) = e.opt_field("offset")? else { continue }
+        let line = offset.u64_or("line", 0)?
+        let col = offset.u64_or("column", 0)?
+        if line > 2_000_000_000 || col > 2_000_000_000 || map.opt_field("sections")? is .Some(_) { return false }
+        if !f(map, n, line.to_u32(), col.to_u32()) { return false }
+        n += 1
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The names of functions. A map doesn't say in which function a place is, so this goes over the small script once,
+// finds where every function begins and ends, and asks the map for the name it had.
+
+@derive(Copy, Eq)
+priv enum Kind { None, Word, Text, Number, Equals, Key, Colon, Arrow, Dot, Star, Semi, Comma, Close, Sign }
+
+/// A word or a sign of the script.
+@derive(Copy)
+priv struct Token { kind: Kind = .None, from: u32 = 0, to: u32 = 0 }
+
+@derive(Copy, Eq)
+priv enum Around { Block, Function, Lambda, Class, Object, Round, Square, Template }
+
+/// What a function is called: a word in the script, and the number of the name in front of it, plus one.
+@derive(Copy)
+priv struct Called { word: Token = Token {}, front: u32 = 0, class: bool = false }
+
+/// A bracket that is open, or a function without brackets: `x => x + 1`.
+@derive(Copy)
+priv struct Open {
+    kind: Around
+    /// What this frame's code gets a name from: `name = …` or `name: …`.
+    target: Called = Called {}
+    /// The same of the bracket around it, as in `name = wrap(() => …)`.
+    around: Called = Called {}
+    /// The number of the name of this class or object, plus one.
+    own: u32 = 0
+    /// The word before this bracket, and the one before the last pair of round brackets in it.
+    before: Token = Token {}
+    round_before: Token = Token {}
+    /// Where this bracket starts, and where the last pair of round brackets in it did.
+    from: u32 = 0
+    round_from: u32 = 0
+    /// There was `function` or `class`, and its body is still to come.
+    function: bool = false
+    class: bool = false
+    called: Called = Called {}
+    /// That function or class is a statement and no value.
+    alone: bool = false
+    /// This one is, so nothing goes on after its last bracket.
+    statement: bool = false
+    questions: u32 = 0
+}
+
+/// No script that people use is deeper than this, or has more functions.
+const MAX_DEPTH: u64 = 5_000
+const MAX_FUNCTIONS: u64 = 1_000_000
+/// The names of places outside of every function, and of functions without a name.
+const OUTSIDE: u32 = 0
+const NAMELESS: u32 = 1
+
+priv struct Scan {
+    names: Vec<Called> = []
+    /// From this place on, the code is in this function: 0 for none, 1 for one without a name, or a number in `names` plus 2.
+    turns: Vec<(u32, u32)> = []
+    stack: Vec<Open> = []
+    /// The functions that are open, by the same number.
+    inside: Vec<u32> = []
+    last: Token = Token {}
+    second: Token = Token {}
+}
+
+@inline
+priv fn is_letter(b: u8) -> bool { b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b == '_' || b == '$' || b >= 128 || b == '#' || b == '\\' }
+@inline
+priv fn is_figure(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// Whether a token is one of these words, which have spaces between them.
+@inline(never)
+@overflow(wrap)
+priv fn word_is(s: [u8], b: Token, any: str) -> bool {
+    if b.kind != .Word { return false }
+    let w = s[b.from.to_u64()..b.to.to_u64()]
+    let all: [u8] = any
+    let from: u64 = 0
+    while from < all.len() {
+        let end = std.bytes.find_byte(all, from, all.len(), ' ')
+        if std.bytes.eq(all[from..end], w) { return true }
+        from = end + 1
+    }
+    false
+}
+
+/// Words that a value follows, so a slash after one of them starts a pattern and a brace starts an object.
+const LEADS: str = "return typeof case in of delete void throw new instanceof yield await default extends"
+const NO_VALUES: str = "else do try finally static if while"
+
+priv fn Scan.top(s: Scan) -> u64 { s.stack.len() - 1 }
+
+/// What comes next in this bracket gets its name from here.
+@inline(never)
+priv fn Scan.aim(mut s: Scan, at: u64, c: Called) { s.stack[at].target = c }
+
+@inline(never)
+priv fn Scan.open(mut s: Scan, at: u64, kind: Around, around: Called) {
+    s.stack.push(Open { kind, around, before: s.last, from: at.to_u32() })
+    s.push(.None, 0, 0)
+}
+
+@overflow(wrap)
+@inline(never)
+priv fn Scan.push(mut s: Scan, kind: Kind, from: u64, to: u64) {
+    s.second = s.last
+    s.last = Token { kind, from: from.to_u32(), to: to.to_u32() }
+}
+
+/// The number of a name, plus one.
+@overflow(wrap)
+priv fn Scan.number(mut s: Scan, c: Called) -> u32 {
+    if c.word.kind == .None || s.names.len() >= MAX_FUNCTIONS { return 0 }
+    s.names.push(c)
+    s.names.len().to_u32()
+}
+
+/// The code from here on is in a function, or in a class. What is between the brackets in front of a function is in it as well.
+@overflow(wrap)
+priv fn Scan.enter(mut s: Scan, at: u64, c: Called) {
+    let n = s.number(c)
+    let name = if n == 0 { NAMELESS } else { n + 1 }
+    let around = s.now()
+    s.inside.push(name)
+    if s.turns.len() >= MAX_FUNCTIONS * 2 { return }
+    // Functions in there were found before this one.
+    let k = s.turns.len()
+    while k > 0 && s.turns[k - 1].0.to_u64() >= at { k -= 1 }
+    for i in k..s.turns.len() { if s.turns[i].1 == around { s.turns[i].1 = name } }
+    s.turns.insert(k, (at.to_u32(), name)) ?? ()
+}
+
+/// The function that the code is in now.
+priv fn Scan.now(s: Scan) -> u32 { if s.inside.len() > 0 { s.inside[s.inside.len() - 1] } else { OUTSIDE } }
+
+@overflow(wrap)
+priv fn Scan.leave(mut s: Scan, at: u64) {
+    s.inside.truncate(std.num.max(s.inside.len(), 1) - 1)
+    let name = s.now()
+    if s.turns.len() < MAX_FUNCTIONS * 2 { s.turns.push((at.to_u32(), name)) }
+}
+
+/// Ends the functions without brackets that end here.
+@overflow(wrap)
+priv fn Scan.end_lambdas(mut s: Scan, at: u64) {
+    while s.stack.len() > 1 && s.stack[s.stack.len() - 1].kind == .Lambda {
+        s.stack.truncate(s.stack.len() - 1)
+        s.leave(at)
+    }
+}
+
+/// The name for a function that starts here and has none of its own.
+@overflow(wrap)
+priv fn Scan.wanted(s: Scan) -> Called {
+    let o = s.stack[s.stack.len() - 1]
+    if o.target.word.kind != .None { o.target } else { o.around }
+}
+
+/// Goes over a script. If it can't make sense of it, the names it found until there count.
+@overflow(wrap)
+priv fn scan(s: [u8]) -> Scan {
+    let x = Scan {}
+    x.stack.push(Open { kind: .Block })
+    let i: u64 = 0
+    let line_ended = false
+    while i < s.len() {
+        let c = s[i]
+        if c == '\n' { line_ended = true }
+        if c <= ' ' {
+            i += 1
+            continue
+        }
+        let next: u8 = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        if c == '/' && next == '/' || c == '#' && next == '!' && i == 0 {
+            i = std.bytes.find_byte(s, i, s.len(), '\n')
+            continue
+        }
+        if c == '/' && next == '*' {
+            let end = std.bytes.find(s, i + 2, s.len(), "*/")
+            i = std.num.min(end + 2, s.len())
+            continue
+        }
+        let new_line = line_ended
+        line_ended = false
+        let t = x.top()
+        if is_letter(c) {
+            let from = i
+            while i < s.len() && (is_letter(s[i]) || is_figure(s[i])) { i += 1 }
+            let w = Token { kind: .Word, from: from.to_u32(), to: i.to_u32() }
+            // Without a semicolon, a word after a value on the line before starts something new.
+            if new_line && ends_value(s, x.last) && !word_is(s, w, "in of instanceof as") {
+                x.end_lambdas(from)
+                let t = x.top()
+                if x.stack[t].kind != .Round && x.stack[t].kind != .Square { x.aim(t, Called {}) }
+            }
+            let t = x.top()
+            let dotted = x.last.kind == .Dot
+            if !dotted && word_is(s, w, "function class") {
+                if word_is(s, w, "class") { x.stack[t].class = true } else { x.stack[t].function = true }
+                x.stack[t].called = x.wanted()
+                let before = if word_is(s, x.last, "async") { x.second } else { x.last }
+                x.stack[t].alone = before.kind == .Semi || before.kind == .Colon || word_is(s, before, "export default else do") || before.kind == .None && (x.stack[t].kind == .Block || x.stack[t].kind == .Function)
+            } else if (word_is(s, x.last, "function class") || x.last.kind == .Star && word_is(s, x.second, "function")) && (x.stack[t].function || x.stack[t].class) && !word_is(s, w, "extends") {
+                x.stack[t].called = Called { word: w }
+            }
+            x.push(.Word, from, i)
+            continue
+        }
+        if is_figure(c) || c == '.' && is_figure(next) {
+            let from = i
+            while i < s.len() && (is_letter(s[i]) || is_figure(s[i]) || s[i] == '.' || (s[i] == '-' || s[i] == '+') && (s[i - 1] == 'e' || s[i - 1] == 'E') && s[from] != '0') { i += 1 }
+            x.push(.Number, from, i)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            let from = i
+            i = text_end(s, i)
+            x.push(.Text, from, i)
+            continue
+        }
+        if c == '`' {
+            i = template_end(s, i + 1)
+            if i >= 1 && i < s.len() && s[i] == '{' {
+                if x.stack.len() >= MAX_DEPTH { break }
+                x.open(i, .Template, Called {})
+                i += 1
+            } else { x.push(.Text, i - 1, i) }
+            continue
+        }
+        if c == '/' && !ends_value(s, x.last) {
+            i = pattern_end(s, i)
+            x.push(.Text, i - 1, i)
+            continue
+        }
+        match c {
+            '(' | '[' => {
+                if x.stack.len() >= MAX_DEPTH { break }
+                let around = x.wanted()
+                x.open(i, if c == '(' { .Round } else { .Square }, around)
+            }
+            '{' => {
+                if x.stack.len() >= MAX_DEPTH { break }
+                x.open_brace(s, i)
+            }
+            ')' | ']' | '}' => {
+                x.end_lambdas(i)
+                let t = x.top()
+                let o = x.stack[t]
+                let fits = match o.kind { .Round => c == ')', .Square => c == ']', .Lambda => false, _ => c == '}' }
+                if !fits || t == 0 { break }
+                x.stack.truncate(t)
+                if o.kind == .Template {
+                    i = template_end(s, i + 1)
+                    if i < s.len() && s[i] == '{' && s[i - 1] == '$' {
+                        x.open(i, .Template, Called {})
+                        i += 1
+                    } else { x.push(.Text, i - 1, i) }
+                    continue
+                }
+                let p = t - 1
+                if o.kind == .Function || o.kind == .Class { x.leave(i + 1) }
+                if o.kind == .Round {
+                    x.stack[p].round_before = o.before
+                    x.stack[p].round_from = o.from
+                    // `if (…)` is no value, so a slash after it starts a pattern.
+                    x.push(if word_is(s, o.before, "if while for with") { .Sign } else { .Close }, i, i + 1)
+                } else {
+                    // A block ends what came before it. An object or the value of a function can go on: `x = {…}.y`.
+                    let ends = o.kind == .Block || o.statement
+                    x.push(if ends { .Semi } else { .Close }, i, i + 1)
+                    if ends { x.aim(p, Called {}) }
+                }
+            }
+            ';' => {
+                x.end_lambdas(i)
+                let t = x.top()
+                x.aim(t, Called {})
+                x.stack[t].function = false
+                x.stack[t].class = false
+                x.stack[t].questions = 0
+                x.push(.Semi, i, i + 1)
+            }
+            ',' => {
+                x.end_lambdas(i)
+                let t = x.top()
+                x.aim(t, Called {})
+                x.stack[t].questions = 0
+                x.push(.Comma, i, i + 1)
+            }
+            '=' => {
+                if next == '>' {
+                    i += 2
+                    if x.stack.len() >= MAX_DEPTH { break }
+                    x.stack[t].round_from = if x.last.kind == .Close { x.stack[t].round_from } else { x.last.from }
+                    x.push(.Arrow, i, i + 1)
+                    // With a brace, that opens the function.
+                    let j = i
+                    while j < s.len() && s[j] <= ' ' { j += 1 }
+                    if j < s.len() && s[j] != '{' {
+                        let c = x.wanted()
+                        let from = x.stack[t].round_from
+                        x.open(i, .Lambda, Called {})
+                        x.enter(from.to_u64(), c)
+                    }
+                    continue
+                }
+                if next == '=' {
+                    i += if i + 2 < s.len() && s[i + 2] == '=' { 3 } else { 2 }
+                    x.push(.Sign, i, i + 1)
+                    continue
+                }
+                if x.last.kind == .Word || x.last.kind == .Text && x.stack[t].kind == .Class {
+                    let front = if x.stack[t].kind == .Class { x.own_name(t) } else { 0 }
+                    x.aim(t, Called { word: x.last, front })
+                }
+                x.push(.Equals, i, i + 1)
+            }
+            '?' => {
+                if next == '.' && !(i + 2 < s.len() && is_figure(s[i + 2])) {
+                    x.push(.Dot, i, i + 1)
+                    i += 2
+                    continue
+                }
+                if next == '?' {
+                    x.push(.Sign, i, i + 1)
+                    i += 2
+                    continue
+                }
+                x.stack[t].questions += 1
+                x.push(.Sign, i, i + 1)
+            }
+            ':' => {
+                while x.stack[x.top()].kind == .Lambda && x.stack[x.top()].questions == 0 {
+                    let last = x.top()
+                    x.stack.truncate(last)
+                    x.leave(i)
+                }
+                let t = x.top()
+                if x.stack[t].questions > 0 {
+                    x.stack[t].questions -= 1
+                    x.push(.Sign, i, i + 1)
+                } else if x.stack[t].kind == .Object {
+                    if x.last.kind == .Word || x.last.kind == .Text {
+                        let front = x.own_name(t)
+                        x.aim(t, Called { word: x.last, front })
+                    }
+                    x.push(.Key, i, i + 1)
+                } else { x.push(.Colon, i, i + 1) }
+            }
+            '.' => x.push(.Dot, i, i + 1)
+            '*' => x.push(.Star, i, i + 1)
+            '+' | '-' => {
+                // `a++ / b` goes on with a value.
+                if next == c && ends_value(s, x.last) {
+                    i += 2
+                    continue
+                }
+                x.push(.Sign, i, i + 1)
+            }
+            _ => x.push(.Sign, i, i + 1)
+        }
+        i += 1
+    }
+    x
+}
+
+/// The number of the name of a class or an object, plus one. An object has the name of what it is put in.
+@overflow(wrap)
+priv fn Scan.own_name(mut x: Scan, t: u64) -> u32 {
+    if x.stack[t].own == 0 && x.stack[t].around.word.kind != .None {
+        let c = x.stack[t].around
+        let n = x.number(c)
+        x.stack[t].own = n
+    }
+    x.stack[t].own
+}
+
+@overflow(wrap)
+priv fn Scan.open_brace(mut x: Scan, s: [u8], i: u64) {
+    let t = x.top()
+    let o = x.stack[t]
+    if x.last.kind == .Arrow {
+        let c = x.wanted()
+        x.open(i, .Function, Called {})
+        x.enter(o.round_from.to_u64(), c)
+    } else if o.function && x.last.kind == .Close {
+        x.stack[t].function = false
+        x.open(i, .Function, Called {})
+        x.stack[t + 1].statement = o.alone
+        x.enter(o.round_from.to_u64(), o.called)
+    } else if o.class {
+        x.stack[t].class = false
+        x.open(i, .Class, o.called)
+        x.stack[t + 1].statement = o.alone
+        x.enter(i, Called { class: true, ..o.called })
+    } else if x.last.kind == .Close && (o.kind == .Class || o.kind == .Object) {
+        // A method: `name(…) {`.
+        let named = o.round_before.kind == .Word || o.round_before.kind == .Text || o.round_before.kind == .Number
+        let making = o.kind == .Class && word_is(s, o.round_before, "constructor")
+        let c = if making { Called { class: true, ..o.around } } else if named {
+            let front = x.own_name(t)
+            Called { word: o.round_before, front }
+        } else { Called {} }
+        x.open(i, .Function, Called {})
+        x.enter(o.round_from.to_u64(), c)
+    } else {
+        let value = match x.last.kind {
+            .Equals | .Key | .Comma | .Sign => true
+            .Word => word_is(s, x.last, LEADS)
+            .None => o.kind == .Round || o.kind == .Square || o.kind == .Template
+            _ => false
+        }
+        // `if (…) {` ends in a sign too, but one that closes.
+        if x.last.kind == .Sign && s[x.last.from.to_u64()] == ')' { value = false }
+        let around = if value { x.wanted() } else { Called {} }
+        x.open(i, if value { .Object } else { .Block }, around)
+    }
+}
+
+/// After a value, a slash divides. Anywhere else it starts a pattern.
+@overflow(wrap)
+priv fn ends_value(s: [u8], b: Token) -> bool {
+    match b.kind {
+        .Word => !word_is(s, b, LEADS) && !word_is(s, b, NO_VALUES)
+        .Text | .Number | .Close => true
+        _ => false
+    }
+}
+
+/// Where a text between quotes ends.
+@overflow(wrap)
+priv fn text_end(s: [u8], from: u64) -> u64 {
+    let i = from + 1
+    while i < s.len() {
+        i = std.bytes.find_byte3(s, i, s.len(), s[from], '\\', '\n')
+        if i >= s.len() { break }
+        if s[i] != '\\' { return i + 1 }
+        i += 2
+    }
+    s.len()
+}
+
+/// Where a template ends, or the brace of the next `${` in it.
+@overflow(wrap)
+priv fn template_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        i = std.bytes.find_byte3(s, i, s.len(), '`', '\\', '$')
+        if i >= s.len() { break }
+        if s[i] == '`' { return i + 1 }
+        if s[i] == '$' && i + 1 < s.len() && s[i + 1] == '{' { return i + 1 }
+        i += if s[i] == '\\' { 2 } else { 1 }
+    }
+    s.len()
+}
+
+/// Where a pattern such as `/a[/]b/g` ends. It is always on one line.
+@overflow(wrap)
+priv fn pattern_end(s: [u8], from: u64) -> u64 {
+    let i = from + 1
+    let set = false
+    while i < s.len() && s[i] != '\n' {
+        match s[i] {
+            '\\' => i += 1
+            '[' => set = true
+            ']' => set = false
+            '/' if !set => return i + 1
+            _ => {}
+        }
+        i += 1
+    }
+    std.num.min(i, s.len())
+}
+
+/// Goes through a text from place to place, and counts lines and columns as browsers do: in pieces of 16 bits.
+@derive(Copy)
+priv struct Ruler { at: u64 = 0, line: u32 = 0, col: u32 = 0 }
+
+@overflow(wrap)
+priv fn Ruler.go(mut r: Ruler, s: [u8], to: u64) {
+    let end = std.num.min(to, s.len())
+    while r.at < end {
+        let b = s[r.at]
+        r.at += 1
+        if b == '\n' {
+            r.line += 1
+            r.col = 0
+        } else if b < 128 || b >= 192 { r.col += if b >= 240 { 2 } else { 1 } }
+    }
+}
+
+/// The word that starts at a column of a line of the developer's code, without words such as `async` in front of it.
+@overflow(wrap)
+priv fn word_at(line: [u8], col: u32) -> str {
+    let r = Ruler {}
+    while r.at < line.len() && r.col < col {
+        let next = r.at + 1
+        r.go(line, next)
+        while r.at < line.len() && line[r.at] >= 128 && line[r.at] < 192 { r.at += 1 }
+    }
+    let i = r.at
+    for _ in 0..5u64 {
+        while i < line.len() && (line[i] == ' ' || line[i] == '*') { i += 1 }
+        let from = i
+        while i < line.len() && i - from < 200 && (is_letter(line[i]) || is_figure(line[i])) { i += 1 }
+        // Not in the middle of a letter.
+        while i < line.len() && line[i] >= 128 && line[i] < 192 { i += 1 }
+        let word = Token { kind: .Word, from: from.to_u32(), to: i.to_u32() }
+        if !word_is(line, word, "function async get set static class const let var export default public private protected readonly override abstract") { return std.text.from_utf8_lossy(line[from..i]) }
+    }
+    ""
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The file
+
+const MAP_MARK: u64 = 0x3330_7061_6d64_6c62
+/// Our mark, when an error last needed the map, and the mark of what was uploaded. Then five numbers: how many bytes of
+/// blocks, functions and spots there are, which item is the first source, and how many sources there are. The items come
+/// last: where each starts, and then all of them. If the upload was no good, there is only the reason.
+const HEAD: u64 = 68
+/// Code is kept in pieces of this many lines. Each starts with a few lines of the one before.
+const PIECE: u64 = 200
+/// How many lines are shown before and after the line of an error.
+const AROUND: u64 = 5
+const LONGEST_LINE: u64 = 300
+
+/// Things of any length in a file: names of functions, zipped pieces of code, and sources. A source has the number of its
+/// first piece, how many lines it has, and whether it is code of others, and then its name.
+priv struct Items { starts: Vec<u32> = [], bytes: Vec<u8> = [] }
+
+@overflow(wrap)
+priv fn Items.add(mut w: Items, item: [u8]) {
+    w.starts.push(w.bytes.len().to_u32())
+    w.bytes.push_bytes(item)
+}
+
+priv fn clip_bytes(s: [u8], max: u64) -> [u8] from { s } { if s.len() <= max { s } else { s[..std.bytes.utf8_safe_prefix_len(s, max)] } }
+
+/// A name that the map doesn't have, to look up in the developer's code.
+@derive(Copy)
+priv struct Wish { line: u32, col: u32, name: u64 }
+
+/// The developer's code, on its way to the file.
+priv struct Code {
+    /// The names of functions. The ones that the map doesn't have are filled in when their code comes by.
+    words: Vec<str>
+    /// The number of a source and the number of a wish in one number, in order.
+    wishes: Vec<u64>
+    wished: Vec<Wish>
+    wish: u64 = 0
+    items: Items = Items {}
+    sources: Vec<Vec<u8>> = []
+}
+
+/// Adds the code that is in one map, one file after the other, so that only one is in memory.
+@overflow(wrap)
+priv fn Code.add_map(mut c: Code, map: std.json.Cursor, number: u64, sources: Vec<Origin>) fails { std.json.Bad } {
+    let first = sources.find_index({ o => o.map == number }) ?? return
+    let contents = map.opt_field("sourcesContent")?
+    let list = contents ?? map
+    let more = contents is .Some(_)
+    for k in first..sources.len() {
+        if sources[k].map != number { break }
+        let text = ""
+        // Without the code, the names of the files still help.
+        let next: Option<Option<std.json.Cursor>> = if more { try list.next_elem() } else { .None }
+        if (next ?? .None) is .Some(e) {
+            let s: Option<str> = try e.as_str()
+            text = s ?? ""
+        } else { more = false }
+        c.add_text(text, k, sources[k])
+    }
+}
+
+@overflow(wrap)
+priv fn Code.add_text(mut c: Code, text: str, k: u64, o: Origin) {
+    let source: Vec<u8> = []
+    source.push_u32_le(c.items.starts.len().to_u32())
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let n: u64 = 0
+    // The lines of this piece, and where each starts, because the next one begins with the last ones of it.
+    let piece: Vec<u8> = []
+    let starts: Vec<u64> = []
+    let lines: Vec<u64> = []
+    while from < bytes.len() {
+        lines.push(from)
+        let end = std.bytes.find_byte(bytes, from, bytes.len(), '\n')
+        let line = bytes[from..if end > from && bytes[end - 1] == '\r' { end - 1 } else { end }]
+        if n > 0 && n % PIECE == 0 {
+            c.items.add(std.compress.gzip.compress(piece))
+            piece = piece.view_range(starts[starts.len() - AROUND], piece.len()).to_vec()
+            starts = []
+        }
+        starts.push(piece.len())
+        push_line(mut piece, line)
+        from = end + 1
+        n += 1
+    }
+    c.items.add(std.compress.gzip.compress(piece))
+    while c.wish < c.wishes.len() && c.wishes[c.wish] >> 32 == k {
+        let w = c.wished[c.wishes[c.wish] & 0xffff_ffff]
+        c.wish += 1
+        if w.line.to_u64() < n {
+            let start = lines[w.line.to_u64()]
+            let word = word_at(bytes[start..std.bytes.find_byte(bytes, start, bytes.len(), '\n')], w.col)
+            if word.len() > 0 { c.words[w.name] = word }
+        }
+    }
+    source.push_u32_le(n.to_u32())
+    source.push_u32_le(if o.ignored || o.name.contains("node_modules") { 1 } else { 0 })
+    source.push_bytes(clip_bytes(o.name, 1000))
+    c.sources.push(source)
+}
+
+/// Makes the file for lookups out of an upload, with the mark of its content in front. If that can't be done, the file says why.
+pub fn make_map(move sent: Vec<u8>, now: i64) -> Vec<u8> {
+    let head: Vec<u8> = Vec.with_capacity(HEAD)
+    head.push_u64_le(MAP_MARK)
+    head.push_u64_le(now.to_u64())
+    head.push_bytes(sent.view_range(0, std.num.min(32, sent.len())))
+    for i in head.len()..HEAD { head.push(0) }
+    match draw_map(move sent, head) {
+        .Ok(file) => file
+        .Err(why) => {
+            head.push_bytes(why)
+            head
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn draw_map(move sent: Vec<u8>, head: Vec<u8>) -> Result<Vec<u8>, str> {
+    let (data, middle) = match unzip_upload(sent.view_range(std.num.min(32, sent.len()), sent.len())) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    sent = []
+    let script = data.view_range(8, middle)
+    let out = Drawn {}
+    let json = data.view_range(middle + 8, data.len())
+    let read: Option<bool> = try each_map(json, { map, number, line, col =>
+        let fine: Option<bool> = try read_plain_map(map, number, line, col, mut out)
+        fine == .Some(true)
+    })
+    if read != .Some(true) { return .Err("The source map is damaged.") }
+    if out.spots.count == 0 { return .Err("The source map is empty.") }
+    let x = scan(script)
+
+    // Where the names are in the script, and what they were.
+    let order: Vec<u64> = [x.names[i].word.from.to_u64() << 32 | i for i in 0..x.names.len()]
+    order.sort()
+    let words: Vec<str> = Vec.filled(x.names.len(), "")
+    let wishes: Vec<u64> = []
+    let wished: Vec<Wish> = []
+    let ruler = Ruler {}
+    for n in order {
+        let i = n & 0xffff_ffff
+        let b = x.names[i].word
+        ruler.go(script, b.from.to_u64())
+        let written = std.text.from_utf8_lossy(clip_bytes(script[b.from.to_u64()..b.to.to_u64()], 200))
+        if b.kind == .Text { written = written.replace("\"", "").replace("'", "") }
+        let spot = out.spots.find(ruler.line, ruler.col)
+        if spot is .Some(p) && b.kind == .Word {
+            // Some tools put the name at the end of the word.
+            let after = ruler
+            after.go(script, b.to.to_u64())
+            let end = out.spots.find(after.line, after.col) ?? p
+            let exact = p.col == ruler.col
+            let same = end.at_col == p.at_col && end.at_line == p.at_line && end.source == p.source
+            let name = if exact && p.name != NOWHERE { p.name } else if end.col == after.col && (same || !exact) { end.name } else { NOWHERE }
+            if name != NOWHERE { written = out.names[name.to_u64()].clone() } else if exact && p.source != NOWHERE {
+                wishes.push(p.source.to_u64() << 32 | wished.len())
+                wished.push(Wish { line: p.at_line, col: p.at_col, name: i })
+            }
+        }
+        words[i] = written
+    }
+    let file: Vec<u8> = Vec.with_capacity(HEAD + out.spots.data.len() * 2)
+    file.push_bytes(head)
+    file.push_bytes(out.spots.index)
+    let turns_at = file.len()
+
+    wishes.sort()
+    let code = Code { words, wishes, wished }
+    let done: Option<bool> = try each_map(json, { map, number, _, _ =>
+        let fine: Option<()> = try code.add_map(map, number, out.sources)
+        fine is .Some(_)
+    })
+    let _ = done
+    let Code { words, items, sources, .. } = move code
+
+    // Every function with its whole name, each name once.
+    let known: Map<str, u32> = Map.new()
+    let r = Ruler {}
+    let was = NOWHERE
+    for (at, which) in x.turns {
+        let id = which
+        if which > NAMELESS {
+            let whole = whole_name(x.names, words, which.to_u64() - 2)
+            if whole.len() == 0 { id = NAMELESS } else if known.get_cloned(whole) is .Some(n) { id = n } else {
+                id = items.starts.len().to_u32() + 2
+                items.add(clip_bytes(whole, 1000))
+                known.insert(whole, id)
+            }
+        }
+        r.go(script, at.to_u64())
+        if id == was { continue }
+        was = id
+        push_entry(mut file, r.line, r.col, id)
+    }
+    let spots_at = file.len()
+    file.push_bytes(out.spots.data)
+    let at = HEAD - 20
+    for n in [turns_at - HEAD, spots_at - turns_at, file.len() - spots_at, items.starts.len(), sources.len()] { for i in 0..4u64 {
+        file[at] = (n >> (i * 8)).to_u8()
+        at += 1
+    } }
+    for source in sources { items.add(source) }
+    items.add([])
+    let start = (file.len() + items.starts.len() * 4).to_u32()
+    for n in items.starts { file.push_u32_le(n + start) }
+    file.push_bytes(items.bytes)
+    .Ok(file)
+}
+
+/// Adds a line that is not longer than people want to see.
+@overflow(wrap)
+priv fn push_line(mut out: Vec<u8>, line: [u8]) {
+    let s = clip_bytes(line, LONGEST_LINE)
+    out.push_bytes(s)
+    if s.len() < line.len() { out.push_bytes(std.bytes.of_str(" …")) }
+    out.push('\n')
+}
+
+/// `Till.addOrder`, or `new Till` for what makes one.
+@overflow(wrap)
+priv fn whole_name(names: Vec<Called>, words: Vec<str>, i: u64) -> str {
+    let out = words[i].clone()
+    let c = names[i]
+    let front = c.front
+    for _ in 0..3u64 {
+        if front == 0 { break }
+        let f = front.to_u64() - 1
+        if words[f].len() > 0 { out = "${words[f]}.$out" }
+        front = names[f].front
+    }
+    if c.class && out.len() > 0 { "new $out" } else { out }
+}
+
+/// What PostHog's tools send: a mark, a version, a type, how it is zipped, and then the length of the script, the
+/// script, the length of the map, and the map. Returns the last four, and where the second length is.
+@overflow(wrap)
+priv fn unzip_upload(sent: [u8]) -> Result<(Vec<u8>, u64), str> {
+    if upload_problem(sent) is .Some(why) { return .Err(why.clone()) }
+    let version = std.bytes.load_u32_le(sent, 22)
+    let data = if version == 2 && sent[30] == 1 { unzip(sent[31..], MAX_UNZIPPED) ?? return .Err("It is damaged, or larger than ${MAX_UNZIPPED / 1_000_000} MB after unzipping.") } else { sent[if version == 2 { 31 } else { 30 }..].to_vec() }
+    if data.len() < 16 { return .Err("It is damaged.") }
+    let script = std.bytes.load_u64_le(data, 0)
+    if script > data.len() - 16 { return .Err("It is damaged.") }
+    if std.bytes.load_u64_le(data, 8 + script) != data.len() - 16 - script { return .Err("It is damaged.") }
+    .Ok((data, 8 + script))
+}
+
+/// What is wrong with an upload at first sight.
+@overflow(wrap)
+pub fn upload_problem(sent: [u8]) -> Option<str> {
+    if sent.len() < 32 || !std.bytes.starts_with(sent, "posthog_error_tracking") { return .Some("This isn't a source map from PostHog's tools.") }
+    let version = std.bytes.load_u32_le(sent, 22)
+    if std.bytes.load_u32_le(sent, 26) != 2 { return .Some("Bloodstat only reads source maps of JavaScript.") }
+    if version != 1 && version != 2 || version == 2 && sent[30] > 1 { return .Some("Bloodstat doesn't know this version of PostHog's tools yet.") }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Looking up
+
+/// The part of a file that is kept in memory: where its blocks and its functions start.
+pub struct MapTable {
+    pub used: i64
+    pub mark: Vec<u8>
+    /// Why the upload was no good.
+    pub why: str = ""
+    priv index: Vec<u8> = []
+    priv turns: Vec<u8> = []
+    priv parts: Vec<u32> = []
+}
+
+pub fn MapTable.size(t: MapTable) -> u64 { t.index.len() + t.turns.len() + 200 }
+
+/// The developer's own place.
+pub struct Origins {
+    pub source: str
+    pub line: u64
+    pub col: u64
+    /// The name of the function. Nothing if the place is in none, or if the script couldn't be read.
+    pub name: str = ""
+    /// It is code of others.
+    pub ignored: bool = false
+    /// The lines around it, with the number of the first.
+    pub first: u64 = 0
+    pub code: Vec<str> = []
+}
+
+@overflow(wrap)
+priv fn read_part(fd: std.os.Fd, at: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if len > MAX_UNZIPPED { return .None }
+    let b = std.bytes.Bytes.with_capacity(len)
+    let n: Option<u64> = try std.sys.Fs.read_at(fd, at, len, mut b)
+    if n == .Some(len) { .Some(std.bytes.Bytes.into_vec(move b)) } else { .None }
+}
+
+@overflow(wrap)
+pub fn open_table(path: str) -> Option<MapTable> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let head = read_part(fd, 0, HEAD) ?? return .None
+    if std.bytes.load_u64_le(head, 0) != MAP_MARK { return .None }
+    let t = MapTable { used: std.bytes.load_u64_le(head, 8).to_i64(), mark: head.view_range(16, 48).to_vec(), parts: [std.bytes.load_u32_le(head, 48 + i * 4) for i in 0..5u64] }
+    if t.parts[0] == 0 {
+        t.why = std.text.from_utf8_lossy(read_part(fd, HEAD, std.num.max(std.sys.Fs.size(fd)?, HEAD) - HEAD) ?? [])
+        return .Some(t)
+    }
+    t.index = read_part(fd, HEAD, t.parts[0].to_u64()) ?? return .None
+    t.turns = read_part(fd, HEAD + t.parts[0].to_u64(), t.parts[1].to_u64()) ?? return .None
+    if (t.index.len() + t.turns.len()) % ENTRY != 0 || t.turns.len() % ENTRY != 0 { return .None }
+    .Some(t)
+}
+
+/// Notes in the file that the map is still needed.
+pub fn MapTable.note_use(mut t: MapTable, path: str, now: i64) needs { std.sys.Fs } {
+    t.used = now
+    let b: Vec<u8> = []
+    b.push_u64_le(now.to_u64())
+    write_at(path, 8, b) ?? ()
+}
+
+priv fn write_at(path: str, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let _ = std.sys.Fs.write_at(fd, at, bytes)?
+}
+
+/// One of the items of a file.
+@overflow(wrap)
+priv fn read_item(fd: std.os.Fd, items: u64, i: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let place = read_part(fd, items + i * 4, 8) ?? return .None
+    let from = std.bytes.load_u32_le(place, 0).to_u64()
+    read_part(fd, from, std.bytes.load_u32_le(place, 4).to_u64() - from)
+}
+
+/// What a table says about a place, to read the rest with.
+@derive(Copy)
+pub struct MapStep { priv mark: u64, priv from: u64, priv to: u64, priv line: u32, priv col: u32, priv function: u32, priv items: u64, priv source: u32, priv sources: u32 }
+
+/// Looks a place up in the table. Lines and columns start at 1, as browsers count them.
+@overflow(wrap)
+pub fn MapTable.step(t: MapTable, line: u64, col: u64) -> Option<MapStep> {
+    if line == 0 || col == 0 || line > 2_000_000_000 || col > 2_000_000_000 { return .None }
+    let (l, c) = ((line - 1).to_u32(), (col - 1).to_u32())
+    let i = last_entry(t.index, l, c) ?? return .None
+    let spots = HEAD + t.index.len() + t.turns.len()
+    let from = std.bytes.load_u32_le(t.index, i * ENTRY + 8).to_u64()
+    let to = if (i + 1) * ENTRY < t.index.len() { std.bytes.load_u32_le(t.index, (i + 1) * ENTRY + 8).to_u64() } else { t.parts[2].to_u64() }
+    if to < from { return .None }
+    let function = if last_entry(t.turns, l, c) is .Some(k) { std.bytes.load_u32_le(t.turns, k * ENTRY + 8) } else { OUTSIDE }
+    .Some(MapStep { mark: std.bytes.load_u64_le(t.mark, 0), from: spots + from, to: spots + to, line: l, col: c, function, items: spots + t.parts[2].to_u64(), source: t.parts[3], sources: t.parts[4] })
+}
+
+/// Reads where a place came from, with the code around it if that is asked for.
+@overflow(wrap)
+pub fn MapStep.read(m: MapStep, path: str, code: bool) -> Option<Origins> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    // The file can be another one by now.
+    if std.bytes.load_u64_le(read_part(fd, 16, 8) ?? return .None, 0) != m.mark { return .None }
+    let spot = spot_in(read_part(fd, m.from, m.to - m.from) ?? return .None, m.line, m.col) ?? return .None
+    if spot.source >= m.sources { return .None }
+    let source = read_item(fd, m.items, (m.source + spot.source).to_u64()) ?? return .None
+    if source.len() < 12 { return .None }
+    let name = if m.function == NAMELESS { "<anonymous>" } else if m.function == OUTSIDE { "" } else { std.text.from_utf8_lossy(read_item(fd, m.items, (m.function - 2).to_u64()) ?? []) }
+    let n = spot.at_line.to_u64()
+    let out = Origins { source: std.text.from_utf8_lossy(source.view_range(12, source.len())), line: n + 1, col: spot.at_col.to_u64() + 1, name, ignored: std.bytes.load_u32_le(source, 8) != 0 }
+    let lines = std.bytes.load_u32_le(source, 4).to_u64()
+    if !code || n >= lines { return .Some(out) }
+    // Close to the end of a piece, the lines after it are in the next one.
+    let piece = n / PIECE
+    let start = piece * PIECE - (if piece > 0 { AROUND } else { 0 })
+    let first = std.bytes.load_u32_le(source, 0).to_u64() + piece
+    let text = piece_lines(fd, m.items, first)
+    if n % PIECE + AROUND >= PIECE && (piece + 1) * PIECE < lines {
+        let more = piece_lines(fd, m.items, first + 1)
+        for k in AROUND..std.num.min(more.len(), AROUND * 2) { text.push(more[k].clone()) }
+    }
+    let from = std.num.max(n, AROUND) - AROUND
+    // Without the line itself, the others say nothing.
+    if n - start >= text.len() { return .Some(out) }
+    for k in from..n + AROUND + 1 { if k - start < text.len() { out.code.push(text[k - start].clone()) } }
+    out.first = from + 1
+    .Some(out)
+}
+
+@overflow(wrap)
+priv fn piece_lines(fd: std.os.Fd, items: u64, i: u64) -> Vec<str> needs { std.sys.Fs } {
+    let zipped = read_item(fd, items, i) ?? return []
+    let plain: Option<Vec<u8>> = try std.compress.gzip.decompress(zipped, 4_000_000)
+    let lines = std.text.from_utf8_lossy(plain ?? return []).split("\n")
+    // The text ends with the end of a line.
+    lines.truncate(std.num.max(lines.len(), 1) - 1)
+    lines
+}

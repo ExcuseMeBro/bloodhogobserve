@@ -12,11 +12,11 @@ const TOOLS: str = r##"{"tools":[
 {"name":"sql","description":"Ask a question in SQL about events, sessions or persons. Answers with a table.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"For example: SELECT properties.$pathname, uniq(person_id) FROM events WHERE event = '$pageview' AND timestamp > now() - INTERVAL 7 DAY GROUP BY 1 ORDER BY 2 DESC LIMIT 20"}},"required":["query"]},"annotations":{"readOnlyHint":true}},
 {"name":"properties","description":"List the events and properties that this app sends, with how often.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
 {"name":"errors","description":"List open errors of the last days: what, where, how often and how many people had them.","inputSchema":{"type":"object","properties":{"days":{"type":"number","description":"How many days back. 7 if you leave it out."}}},"annotations":{"readOnlyHint":true}},
-{"name":"error","description":"One error in full: its stack trace, browsers, pages, and recordings of visits in which it happened.","inputSchema":{"type":"object","properties":{"issue":{"type":"string","description":"The issue, from the tool errors."}},"required":["issue"]},"annotations":{"readOnlyHint":true}},
+{"name":"error","description":"One error in full: its stack trace with the code around it if there are source maps, browsers, pages, and recordings of visits in which it happened.","inputSchema":{"type":"object","properties":{"issue":{"type":"string","description":"The issue, from the tool errors."}},"required":["issue"]},"annotations":{"readOnlyHint":true}},
 {"name":"add_chart","description":"Put a chart on the dashboard.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"query":{"type":"string","description":"SQL. For a line or bars, the first column is a time or a name and the second a number."},"kind":{"type":"string","enum":["line","bars","number","table"]}},"required":["title","query","kind"]}}
 ]}"##
 
-pub fn mcp_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn mcp_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if !ask.post { return http.Response.status(405).with_header("Allow", "POST") }
     let body = req.body_bytes()
     let id = "null"
@@ -66,7 +66,7 @@ pub fn plain_table(a: Answer) -> str {
     out
 }
 
-priv fn use_tool(tool: str, args: str, now: i64) -> (str, bool) needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn use_tool(tool: str, args: str, now: i64) -> (str, bool) needs { Maps, Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let a = std.json.Cursor.new(args)
     match tool {
         "sql" => say_table(text_field(args, "query"), now)
@@ -79,13 +79,13 @@ priv fn use_tool(tool: str, args: str, now: i64) -> (str, bool) needs { Store, P
         "errors" => {
             let days: Option<Option<f64>> = try a.opt_f64("days")
             let n = std.num.max(round_off((days ?? .None) ?? 7.0, 36_500.0), 0).to_u64()
-            say_table("SELECT properties.$$issue AS issue, any(properties.$$issue_type) AS type, any(properties.$$issue_message) AS message, any(properties.$$issue_place) AS place, count() AS times, uniq(person_id) AS people, max(timestamp) AS last FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL $n DAY GROUP BY issue ORDER BY people DESC, times DESC LIMIT 50", now)
+            (open_errors(n, now), false)
         }
         "error" => {
             let issue = text_field(args, "issue").replace("'", "")
             let filter = "WHERE event = '$$exception' AND properties.$$issue = '$issue'"
-            let (trace, bad) = say_table("SELECT timestamp, properties.$$current_url AS url, properties.$$exception_list AS exceptions FROM events $filter ORDER BY timestamp DESC LIMIT 1", now)
-            if bad { return (trace, true) }
+            let trace = trace_of(filter, now)
+            if trace.len() == 0 { return ("There is no error with that issue. The tool errors has a list.", true) }
             let (browsers, _) = say_table("SELECT properties.$$browser AS browser, properties.$$browser_version AS version, count() AS times FROM events $filter GROUP BY 1, 2 ORDER BY 3 DESC LIMIT 10", now)
             let (pages, _) = say_table("SELECT properties.$$pathname AS page, count() AS times, uniq(person_id) AS people FROM events $filter GROUP BY 1 ORDER BY 2 DESC LIMIT 10", now)
             let (visits, _) = say_table("SELECT DISTINCT $$session_id AS visit FROM events $filter AND $$session_id IS NOT NULL LIMIT 10", now)
@@ -102,6 +102,30 @@ priv fn use_tool(tool: str, args: str, now: i64) -> (str, bool) needs { Store, P
         }
         _ => ("There is no tool $tool.", true)
     }
+}
+
+/// The errors of the last days. One that came in before its source map gets its real place here.
+@inline(never)
+priv fn open_errors(n: u64, now: i64) -> str needs { Maps, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type) AS type, any(properties.$$issue_message) AS message, any(properties.$$issue_place) AS place, count() AS times, uniq(person_id) AS people, max(timestamp) AS last, any(properties.$$issue_at) FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL $n DAY GROUP BY issue ORDER BY people DESC, times DESC LIMIT 50", now)
+    for i in 0..a.rows.len() {
+        a.rows[i][3] = .Text(show_place(cell(a, i, 3).show(), cell(a, i, 7).show(), now))
+        a.rows[i].truncate(7)
+    }
+    a.names.truncate(7)
+    plain_table(a)
+}
+
+/// The newest time that an error happened: when, where, and its stack with the code around it.
+@inline(never)
+priv fn trace_of(filter: str, now: i64) -> str needs { Maps, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT timestamp, properties.$$current_url AS url, properties.$$issue_type AS type, properties.$$issue_message AS message, properties.$$exception_list FROM events $filter ORDER BY timestamp DESC LIMIT 1", now)
+    if a.rows.len() == 0 { return "" }
+    let steps = steps_text(steps_of(show_exceptions(cell(a, 0, 4).show(), now)))
+    a.rows[0].truncate(4)
+    a.names.truncate(4)
+    a.more = false
+    "${plain_table(a)}\n\n$steps"
 }
 
 priv fn text_field(json: str, key: str) -> str {

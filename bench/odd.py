@@ -66,6 +66,42 @@ for path in ['heatmaps/', 'heatmaps/?limit=0&date_from=all', 'heatmaps/?type=%ff
     if t > 2: check('it took ' + str(round(t, 1)) + ' s', 'slow', 'fast')
 for path, method, body in [('insights/', 'POST', b''), ('insights/', 'POST', b'{"name":7,"query":[]}'), ('insights/', 'POST', b'{"name":"x","query":{"source":' + deep(100_000) + b'}}'), ('insights/1/', 'PATCH', b'nope'), ('insights/1/', 'DELETE', b''), ('error_tracking/issues/x/', 'PATCH', b'{"status":["resolved"]}'), ('error_tracking/issues/', 'PATCH', b'{}'), ('query/', 'POST', b'{"query":{"query":7,"values":[1]}}'), ('query/', 'POST', b'{"query":{"query":"SELECT {a}","values":{"a":{"b":' + deep(1000) + b'}}}}'), ('query/', 'GET', b''), ('events/', 'POST', b'{}'), ('persons/1/', 'DELETE', b'')]:
     check(f'API {method} {path} {body[:30]}', api(path, method, body)[0], (400, 404, 405))
+# Source maps: whatever is uploaded, the server goes on, and meanwhile it answers others.
+sets, u64 = 'error_tracking/symbol_sets/', lambda n: n.to_bytes(8, 'little')
+def packed(script, text, kind=2, version=1): return b'posthog_error_tracking' + version.to_bytes(4, 'little') + kind.to_bytes(4, 'little') + u64(len(script)) + script + u64(len(text)) + text
+def ticket(chunk, body): s, b = api(sets + 'bulk_start_upload', 'POST', json.dumps({'symbol_sets': [{'chunk_id': chunk, 'content_hash': 'h', 'content_length': len(body)}], 'force': True}).encode()); return json.loads(b)['id_map'][chunk]
+def upload(chunk, body):
+    t = ticket(chunk, body); url = t['presigned_put_url']; s = ask(url[url.index('/api/'):], body, 'PUT')[0]
+    return s, s == 200 and api(sets + 'bulk_finish_upload', 'POST', json.dumps({'content_hashes': {t['symbol_set_id']: 'h'}}).encode())[0]
+def failing(frames, value='odd'): return event(b'{"$exception_list":[{"type":"E","value":"' + value.encode() + b'","stacktrace":{"type":"raw","frames":' + json.dumps(frames).encode() + b'}}]}', b'"$exception"')
+def frame(chunk, line=1, col=1): return {'platform': 'web:javascript', 'function': 'x', 'filename': 'https://a.example/x.js', 'lineno': line, 'colno': col, 'in_app': True, 'chunk_id': chunk}
+def seen(value): return json.loads(api('events/?event=$exception&limit=1&where=' + quote(json.dumps([f"properties.$exception_list LIKE '%{value}%'"])))[1])['results'][0]['properties']['$exception_list'][0]['stacktrace']['frames']
+for path, method, body in [('bulk_start_upload', 'POST', b''), ('bulk_start_upload', 'POST', b'{"symbol_sets":' + deep(100_000) + b'}'), ('bulk_start_upload', 'POST', b'{"symbol_sets":[{"chunk_id":7}]}'), ('bulk_start_upload', 'POST', json.dumps({'symbol_sets': [{'chunk_id': 'x' * 300}]}).encode()), ('bulk_check_upload', 'POST', b'{"symbol_sets":{}}'), ('bulk_finish_upload', 'POST', b'{"content_hashes":{"../../../etc/passwd":"h"}}'), ('bulk_finish_upload', 'POST', b'{"content_hashes":{"%s":"h"}}' % ('é' * 18).encode()), ('bulk_finish_upload', 'POST', b'{"content_hashes":[]}'), ('nothing', 'POST', b'{}'), ('', 'GET', b''), ('upload', 'POST', b'')]:
+    check(f'maps {method} {path} {body[:30]}', api(sets + path, method, body)[0], (400, 403, 404, 405))
+address = ticket('mine', b'x' * 40)['presigned_put_url']; address = address[address.index('/api/'):]
+for bad in ['/api/projects/1/' + sets + 'upload', '/api/projects/1/' + sets + 'upload?for=..%2F..%2Fx.00.99999999999999&sign=', address[:-1], address + '0', address.replace('for=', 'for=0'), address.replace('sign=', 'sign=%ff'), address.replace('.', '%2F..%2F', 1), address.replace('projects/1/', 'projects/%ff/') + 'x']: check('an upload at ' + bad[-50:], {ask(bad, b'posthog_error_tracking' + b'x' * 40, m)[0] for m in ('PUT', 'POST')}, {403})
+for m in ('GET', 'DELETE', 'PUT', 'POST'): check(f'an empty upload with {m}', ask(address, b'', m)[0], 400)
+bomb = b'posthog_error_tracking\2\0\0\0\2\0\0\0\1\x28\xb5\x2f\xfd\0\x58' + b'\xfa\xff\x0f\x20' * 100_000
+good = b'{"sources":["a.js"],"sourcesContent":["%s"],"mappings":"AAAA"}'
+for name, body, why in [('a Hermes map', packed(b'', b'{}', 3), None), ('another version', packed(b'', b'{}', version=9), None), ('only the start', packed(b'a', b'{}')[:30], None),
+    ('no zip', b'posthog_error_tracking\2\0\0\0\2\0\0\0\1' + b'z' * 1000, 'damaged'), ('a zip that grows to 13 GB', bomb, 'larger than'), ('a length that is a lie', packed(b'a', b'{}').replace(u64(1), b'\xff' * 8), 'damaged'), ('no JSON', packed(b'a', b'\xff\xfe'), 'damaged'),
+    ('lists in lists', packed(b'a', b'{"mappings":' + deep(1_000_000) + b'}'), 'damaged'), ('far numbers', packed(b'a', b'{"sources":["a"],"mappings":"' + b'gggggggggggggB,' * 10 + b'"}'), 'damaged'), ('two million places', packed(b'a' * 100, b'{"sources":["a"],"mappings":"' + b'AAAA,' * 2_000_000 + b'"}'), 'a'),
+    ('ten million brackets', packed(b'(' * 10_000_000, good % b''), 'a.js'), ('a million functions', packed(b'()=>{};' * 1_000_000, good % b''), 'a.js'), ('a million names', packed(b'a', b'{"names":[' + b'"n",' * 1_000_000 + b'"n"],"sources":["a.js"],"mappings":"AAAAA"}'), 'a.js'), ('a million files', packed(b'a', b'{"sources":["a.js"' + b',"b"' * 1_000_000 + b'],"mappings":"AAAA"}'), 'a.js'),
+    ('a hundred thousand sections', packed(b'a', b'{"sections":[' + b','.join(b'{"offset":{"line":%d,"column":0},"map":{"sources":["a.js"],"mappings":"AAAA"}}' % i for i in range(100_000)) + b']}'), 'a.js'), ('one line of 20 MB', packed(b'a', good % (b'x' * 20_000_000)), 'a.js'), ('a million lines', packed(b'a', good % (b'x\\n' * 1_000_000)), 'a.js')]:
+    got = upload(name, body)
+    if why is None: check('a map: ' + name, got[0], 400); continue
+    check('a map: ' + name, list(got), [200, 201]); slowest, end = 0, time.time() + 30
+    ask('/e/', failing([frame(name)], name))
+    while time.time() < end:
+        t = time.time(); f = seen(name)[0]; slowest = max(slowest, time.time() - t)
+        if why in f.get('source', '') + f.get('resolve_failure', ''): break
+        time.sleep(.02)
+    check('  what came of it', why in f.get('source', '') + f.get('resolve_failure', ''), True); check('  others could go on', slowest < 1, True)
+for value, at in [('a line too far', frame('one line of 20 MB', 2 ** 63, 2 ** 63)), ('half a line', frame('one line of 20 MB', 1.5, 1)), ('below zero', frame('one line of 20 MB', -1, -1)), ('a text', frame('one line of 20 MB', '1', '1')), ('a number as name', frame(7)), ('no script', frame('')), ('wide letters', frame('é€😀' * 1000)), ('claims', {**frame('nobody'), 'resolved': True, 'source': 7, 'context': 'x'})]:
+    check('a frame with ' + value, ask('/e/', failing([at], value))[0], 200); check('  and shown', len(seen(value)), 1)
+t = time.time(); check('a hundred thousand frames', ask('/e/', failing([frame('two million places', 1, i % 50 + 1) for i in range(100_000)], 'many frames'))[0], 200); t = time.time() - t; check('  in time', t < 2 or t, True)
+t = time.time(); check('  and shown', len(seen('many frames')), 100_000); t = time.time() - t; check('  in time', t < 4 or t, True)
+for path in ('/errors', '/error?id=' + json.loads(api('error_tracking/issues/?limit=1')[1])['results'][0]['fingerprint']): check('after odd maps: ' + path[:20], ask(path, method='GET', Cookie=cookie)[0], 200)
 # Any kind of value under every name that means something to the server, and then every page that uses it.
 names = ['$session_id', '$window_id', 'distinct_id', '$anon_distinct_id', 'alias', 'token', '$exception_list', '$exception_type', '$exception_message', '$set', '$set_once', '$unset', '$group_set', '$group_type', '$group_key', '$groups', '$el_text', '$event_type', '$elements_chain', '$pathname', '$current_url', '$referring_domain', '$browser', '$timezone', '$lib', '$issue', '$issue_type', '$heatmap_data', '$viewport_width', '$viewport_height', '$prev_pageview_pathname', '$prev_pageview_max_scroll', '$web_vitals_LCP_value', 'uuid', 'timestamp']
 values = ['5', '-1.5e300', 'true', 'null', '""', '"text"', '[]', '[1,"a",null,{}]', '{}', '{"a":{"b":[1]}}', '"2026-12-01"', '"01a1c93b-9888-731f-8b27-3bb52b454142"', '[{"type":5,"value":{},"stacktrace":7}]', '{"plan":null,"email":7,"name":[1]}']

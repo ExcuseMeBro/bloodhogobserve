@@ -69,7 +69,7 @@ If your app is already live, [switch step by step](docs/switch.md). You can let 
 
 ## Compatible with PostHog's SDKs and API
 
-Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does everything in this table with the first two, in a real browser.
+Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does everything in this table with the first two and PostHog's tools for source maps, in a real browser.
 
 | PostHog feature | Bloodstat |
 | --- | --- |
@@ -85,6 +85,7 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Heatmaps (clicks, rage clicks, movement, scrolling) | 🩸&nbsp;Supported |
 | Error tracking | 🩸&nbsp;Supported |
 | Exception autocapture | 🩸&nbsp;Supported |
+| [Source maps](docs/source-maps.md) | 🩸&nbsp;Supported |
 | Web vitals | 🩸&nbsp;Supported |
 | AI events | 🩸&nbsp;Supported |
 | Dashboards | 🩸&nbsp;Supported |
@@ -100,8 +101,6 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Heatmaps API | 🩸&nbsp;Supported |
 | Dashboards and insights API | 🩸&nbsp;Supported |
 | Personal API keys | 🩸&nbsp;Supported |
-| Source maps | Not yet |
-| Feature flags, experiments, surveys, funnels, cohorts | Not in Bloodstat |
 
 Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API reference](https://posthog.com/docs/api) for the features that Bloodstat supports. The main differences are listed in [Differences from PostHog](docs/api.md#differences-from-posthog).
 
@@ -112,6 +111,7 @@ Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API ref
 - [Run Bloodstat on a server](docs/server.md)
 - [Switch from PostHog step by step](docs/switch.md)
 - [Connect an AI agent](docs/ai-agents.md)
+- [See your own code in errors](docs/source-maps.md)
 - [Use SQL and the API](docs/api.md)
 - [See how Bloodstat works](docs/how-it-works.md)
 - [Build Bloodstat yourself](docs/build.md)

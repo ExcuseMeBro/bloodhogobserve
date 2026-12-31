@@ -2,7 +2,7 @@
 // addresses have to give it back. Needs Chrome, and `npm install` in tools/.
 //
 //   node bench/parity.mjs ./bloodstat
-import { createRequire } from 'node:module'; import { spawn } from 'node:child_process';
+import { createRequire } from 'node:module'; import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs'; import http from 'node:http'; import os from 'node:os'; import path from 'node:path';
 
 const need = createRequire(new URL('../tools/package.json', import.meta.url));
@@ -37,12 +37,37 @@ const script = (await build({
     posthog.init('${token}', { api_host: '${home}', defaults: '2025-11-30', opt_out_useragent_filter: true }); window.posthog = posthog;` },
   bundle: true, write: false, format: 'iife',
 })).outputFiles[0].text;
+// ---- Two releases of a small till, made small by esbuild, with their source maps sent by PostHog's own tools ----
+const till = n => `${'// Release 2\n'.repeat(n - 1)}export class Till {
+  addOrder(order: { id: number, lines: string[] }) {
+    return this.priceOf(order) * ${n};
+  }
+  priceOf(order: { id: number, lines: string[] }) {
+    if (order.lines.length === 0) throw new TypeError(\`Order \${order.id} is empty\`);
+    return order.lines.length * 7;
+  }
+}
+${n > 1 ? 'export const change = (paid: number, due: number) => { console.log(paid); return paid - due; };\n' : ''}`;
+// Both tools tell PostHog how they are used, and only one lets you turn that off. What isn't for this server goes nowhere.
+const dead = 'http://127.0.0.1:9', cli = (name, ...args) => execFileSync(process.execPath, [path.join(path.dirname(need.resolve(name + '/package.json')), need(name + '/package.json').bin[name === 'hog' ? 'hog' : 'posthog-cli']), ...args], { cwd: folder, stdio: 'pipe', env: {
+  ...process.env, HOME: folder, HTTPS_PROXY: dead, https_proxy: dead, NO_PROXY: 'localhost', no_proxy: 'localhost', DO_NOT_TRACK: '1', HOG_NO_UPDATE_CHECK: '1',
+  POSTHOG_CLI_HOST: home, POSTHOG_CLI_API_KEY: 'phx_' + key, POSTHOG_CLI_PROJECT_ID: '1', HOG_HOST: home, HOG_PERSONAL_API_KEY: 'phx_' + key, HOG_PROJECT_ID: '1' } }).toString();
+let uploaded = ''; for (const n of [1, 2]) {
+  fs.mkdirSync(`${folder}/src${n}/src`, { recursive: true }); fs.writeFileSync(`${folder}/src${n}/src/till.ts`, till(n));
+  fs.writeFileSync(`${folder}/src${n}/src/main.ts`, `import { Till${n > 1 ? ', change' : ''} } from './till';\n${n > 1 ? 'change(10, 7);\n' : ''}const till = new Till();\nsetTimeout(() => { till.addOrder({ id: 40 + ${n}, lines: [] }); }, 300);\n`);
+  await build({ entryPoints: ['src/main.ts'], absWorkingDir: `${folder}/src${n}`, bundle: true, minify: true, sourcemap: true, outfile: `${folder}/src${n}/dist/till.js` });
+  try {
+    if (n === 1) for (const what of ['inject', 'upload']) cli('@posthog/cli', 'sourcemap', what, '--directory', `src${n}/dist`, '--release-name', 'till', '--release-version', '1');
+    else cli('hog', 'error-tracking', 'process', `src${n}/dist`, '--kind', 'js', '--release-name', 'till', '--release-version', '2');
+  } catch (e) { uploaded += `${e.message} ${e.stdout} ${e.stderr}`; }
+}
 const site = http.createServer((q, r) => {
   if (q.url === '/app.js') { r.setHeader('content-type', 'text/javascript'); return r.end(script); }
+  if (q.url.endsWith('/till.js')) { r.setHeader('content-type', 'text/javascript'); return r.end(fs.readFileSync(`${folder}/src${q.url[1]}/dist/till.js`)); }
   r.setHeader('content-type', 'text/html; charset=utf-8');
   if (q.headers.host.startsWith('elsewhere')) return r.end('Another website');
   r.end(`<!doctype html><title>Shop</title><h1>Garlic</h1><button id="buy">Buy garlic</button> <a id="next" href="/next">Next</a> <a id="away" href="http://elsewhere.localhost:${site.address().port}/">Elsewhere</a> <button id="dead">Broken</button>
-    <form id="order" onsubmit="event.preventDefault()"><select name="size" id="size"><option>small</option><option>large</option></select><input name="village" id="village"><button id="send">Order</button></form><script src="/app.js"></script>`);
+    <form id="order" onsubmit="event.preventDefault()"><select name="size" id="size"><option>small</option><option>large</option></select><input name="village" id="village"><button id="send">Order</button></form><script src="/app.js"></script>${q.url.startsWith('/till') ? `<script src="/${q.url[5]}/till.js"></script>` : ''}`);
 }).listen(0); await new Promise(r => site.once('listening', r));
 const shop = `http://localhost:${site.address().port}`;
 
@@ -73,7 +98,9 @@ let asked = ''; try {
   await tab.getByText('How was the garlic?').waitFor({ timeout: 5000 }); await tab.getByRole('button', { name: /Rate 9$|^9$/ }).first().click(); await tab.getByRole('button', { name: 'Submit' }).click();
   await tab.getByText('What did you miss?').waitFor({ timeout: 3000 }); await tab.locator('textarea').fill('More bats'); await tab.getByRole('button', { name: 'Submit' }).click(); asked = 'yes';
 } catch (e) { asked = String(e).slice(0, 300); }
-await wait(700); await tab.click('#away'); await wait(700); await browser.close();
+await wait(700);
+for (const n of [1, 2]) { await tab.goto(shop + '/till' + n); await wait(900); }
+await tab.click('#away'); await wait(700); await browser.close();
 
 // ---- A server with posthog-node ----
 const node = new PostHog(token, { host: home, personalApiKey: key }), wrong = []; node.on('error', e => wrong.push(e));
@@ -106,7 +133,7 @@ const person = async id => (await api('persons/?distinct_id=' + id)).results[0];
 const issues = async () => (await api('error_tracking/issues/')).results.map(i => i.name + ': ' + i.description);
 const recording = (await api('session_recordings/')).results?.[0], frames = recording ? (await api(`session_recordings/${recording.id}/snapshots/?source=blob_v2&blob_key=0`)).text.trim().split('\n').map(l => JSON.parse(l)[1]) : [];
 
-console.log(`posthog-js ${version('posthog-js')} and posthog-node ${version('posthog-node')}\n`);
+console.log(`posthog-js ${version('posthog-js')}, posthog-node ${version('posthog-node')}, @posthog/cli ${version('@posthog/cli')} and hog ${version('hog')}\n`);
 await row('Custom events', async () => JSON.stringify(await sql("SELECT properties.amount, properties.basket.size FROM events WHERE event = 'order paid'")) === '[[12.5,"large"]]');
 await row('Pageviews', async () => JSON.stringify(await sql("SELECT properties.$pathname FROM events WHERE event = '$pageview' ORDER BY timestamp LIMIT 3")) === '[["/"],["/cart"],["/next"]]' && await one("SELECT count() FROM events WHERE event = '$pageleave'") > 0);
 await row('Autocapture: clicks', () => kinds('click', "AND properties.$el_text = 'Buy garlic'"));
@@ -150,6 +177,14 @@ await row('Trends and retention', async () => {
 await row('Cohorts', async () => web.nobles === true && (await api(`cohorts/${nobles.id}/persons/`)).results.length === 1 && await one("SELECT uniq(person_id) FROM events WHERE person_id IN COHORT 'Nobles'") === 1 && (await api('cohorts/')).results[0].count === 1 || web);
 await row('Error tracking', async () => { const all = await issues(); return all.includes('RangeError: too much garlic') && all.includes('Error: spider not found') || all; });
 await row('Exception autocapture', async () => { const all = await issues(); return all.includes('TypeError: no mirror') && all.includes('Error: no answer') || all; });
+await row('Source maps', async () => {
+  if (uploaded) return uploaded;
+  const errors = (await api('events/?event=$exception&limit=100')).results.map(e => e.properties.$exception_list[0]).filter(e => /^Order 4\d is empty$/.test(e.value));
+  const stacks = errors.map(e => e.stacktrace.frames.map(f => [f.resolved, f.source.split('/').slice(-2).join('/'), f.line, f.resolved_name, f.context.line.line.trim().slice(0, 30)].join(' ')).reverse().slice(0, 2).join(', ')).sort();
+  const mine = (await api('error_tracking/issues/')).results.filter(i => i.description.startsWith('Order 4'));
+  return stacks.length === 2 && stacks[0] === 'true src/till.ts 6 Till.priceOf if (order.lines.length === 0) , true src/till.ts 3 Till.addOrder return this.priceOf(order) * 1' && stacks[1] === 'true src/till.ts 7 Till.priceOf if (order.lines.length === 0) , true src/till.ts 4 Till.addOrder return this.priceOf(order) * 2'
+    && errors[0].stacktrace.frames.some(f => f.function !== f.resolved_name) && mine.length === 1 && mine[0].occurrences === 2 || { stacks, mine };
+});
 await row('AI events', async () => await one("SELECT properties.$ai_total_cost_usd FROM events WHERE properties.$ai_model = 'opus'") === 0.02);
 await row('AI costs', async () => await one("SELECT properties.$ai_total_cost_usd FROM events WHERE properties.$ai_model = 'gpt-4.1-mini'") === 1.2);
 await row('Web vitals', async () => await one("SELECT count() FROM events WHERE event = '$web_vitals'") > 0);

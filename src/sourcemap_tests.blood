@@ -1,0 +1,175 @@
+namespace bloodstat
+
+/// What a tool uploads: the mark, version 1, type 2, and then the script and the map with their lengths.
+pub fn packed_map(script: str, map: str) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("posthog_error_tracking")
+    out.push_u32_le(1)
+    out.push_u32_le(2)
+    out.push_u64_le(script.len())
+    out.push_bytes(script)
+    out.push_u64_le(map.len())
+    out.push_bytes(map)
+    out
+}
+
+/// A small shop, made by esbuild.
+pub const SMALL: str = r##"function c(e){if(e.lines.length===0)throw new TypeError(`Order ${e.id} is empty`);return e.lines.length*7}var r=class{total=0;addOrder(n){let i=c(n);return this.total+=i,this.total}};var o=new r,t=e=>(console.log("checking out",e),o.addOrder({id:e,lines:[]}));document.querySelector("#pay")?.addEventListener("click",()=>{t(41)});window.checkOut=t;"##
+pub const SMALL_MAP: str = r##"{"version":3,"sources":["../src/pay.ts","../src/main.ts"],"sourcesContent":["export interface Order { id: number; lines: string[] }\n\n/** Works out what an order costs — with a euro sign € to test wide letters. */\nexport function priceOf(order: Order): number {\n  if (order.lines.length === 0) {\n    throw new TypeError(`Order ${order.id} is empty`);\n  }\n  return order.lines.length * 7;\n}\n\nexport class Till {\n  private total = 0;\n  addOrder(order: Order) {\n    const price = priceOf(order);\n    this.total += price;\n    return this.total;\n  }\n}\n","import { Till } from './pay';\n\nconst till = new Till();\nconst checkOut = (id: number) => {\n  console.log('checking out', id);\n  return till.addOrder({ id, lines: [] });\n};\ndocument.querySelector('#pay')?.addEventListener('click', () => { checkOut(41); });\n(window as any).checkOut = checkOut;\n"],"mappings":"AAGO,SAASA,EAAQC,EAAsB,CAC5C,GAAIA,EAAM,MAAM,SAAW,EACzB,MAAM,IAAI,UAAU,SAASA,EAAM,EAAE,WAAW,EAElD,OAAOA,EAAM,MAAM,OAAS,CAC9B,CAEO,IAAMC,EAAN,KAAW,CACR,MAAQ,EAChB,SAASD,EAAc,CACrB,IAAME,EAAQH,EAAQC,CAAK,EAC3B,YAAK,OAASE,EACP,KAAK,KACd,CACF,ECfA,IAAMC,EAAO,IAAIC,EACXC,EAAYC,IAChB,QAAQ,IAAI,eAAgBA,CAAE,EACvBH,EAAK,SAAS,CAAE,GAAAG,EAAI,MAAO,CAAC,CAAE,CAAC,GAExC,SAAS,cAAc,MAAM,GAAG,iBAAiB,QAAS,IAAM,CAAED,EAAS,EAAE,CAAG,CAAC,EAChF,OAAe,SAAWA","names":["priceOf","order","Till","price","till","Till","checkOut","id"]}"##
+
+/// `file:line:column function` of the place in a script where this text is.
+priv fn place_in(script: str, map: str, text: str) -> str {
+    provide { std.sys.MemFs } {
+        let sent: Vec<u8> = Vec.filled(32, 7)
+        sent.push_bytes(packed_map(script, map))
+        std.sys.Fs.write("/m", make_map(move sent, 5)) ?? return "no file"
+        let at: Option<u64> = try script.find(text)
+        let line: u64 = 1
+        let col: u64 = 1
+        let front = script[..at ?? return "no such text"].clone()
+        for b in std.bytes.of_str(front.replace("€", "e")) {
+            if b == '\n' {
+                line += 1
+                col = 1
+            } else { col += 1 }
+        }
+        let table: Option<Option<MapTable>> = try open_table("/m")
+        let t = (table ?? .None) ?? return "no table"
+        if t.why.len() > 0 { return t.why }
+        let step = t.step(line, col) ?? return "nowhere"
+        let found: Option<Option<Origins>> = try step.read("/m", true)
+        let o = (found ?? .None) ?? return "nowhere"
+        "${o.source}:${o.line}:${o.col} ${o.name}"
+    }
+}
+
+test "a place in a small script leads to the developer's own line and function" {
+    assert place_in(SMALL, SMALL_MAP, "new TypeError") == "../src/pay.ts:6:11 priceOf"
+    assert place_in(SMALL, SMALL_MAP, "c(n)") == "../src/pay.ts:14:19 Till.addOrder"
+    assert place_in(SMALL, SMALL_MAP, "addOrder({") == "../src/main.ts:6:15 checkOut"
+    assert place_in(SMALL, SMALL_MAP, "t(41)") == "../src/main.ts:8:67 <anonymous>"
+    assert place_in(SMALL, SMALL_MAP, "o=new") == "../src/main.ts:3:7 "
+}
+
+test "names of functions, however they are written" {
+    // Every place marked with @ is in the function that the list says. There is no map with names, so these are the ones in the script.
+    for (script, names) in [
+        ("function a(){@}@", "a|")
+        ("var b=function(){@},c=()=>@1,d=async x=>{@};e.f=function(){@}", "b|c|d|f")
+        ("var g=function h(){@}", "h")
+        ("class A{constructor(){@}m(){@}static n(){@}get o(){@}#p(){@}q=()=>{@}['r'](){@}}", "new A|A.m|A.n|A.o|A.#p|A.q|<anonymous>")
+        ("var B=class{m(){@}};var o={k(){@},l:()=>{@},'s t':function(){@}}", "B.m|o.k|o.l|o.s t")
+        ("var u=wrap(()=>{@},[()=>@2]);go(()=>{@})", "u|u|<anonymous>")
+        ("function v(x=()=>{@},{y:z}={}){@}", "x|v")
+        ("var w=a?()=>@1:()=>@2;@", "w|w|")
+        // Signs in texts and patterns are no brackets.
+        ("function a(){}/[{(]\\/{12}/.test('}')&&`$${(()=>{@})()}}`;function b(){return/}/g.test(x)/2/1,@}", "<anonymous>|b")
+        ("if(x)/}/.test(y);else{}function c(){a++/2;@/*}*/}//}\n@", "c|")
+        ("x=>x\nfunction d(){@}", "d")
+        // What makes no sense ends the search.
+        ("function e(){@}}}}function f(){@}", "e|")
+    ] {
+        let marks: Vec<u64> = []
+        let clean: Vec<u8> = []
+        for b in std.bytes.of_str(script) { if b == '@' { marks.push(clean.len()) } else { clean.push(b) } }
+        let x = scan(clean)
+        let words = [std.text.from_utf8_lossy(clean.view_range(c.word.from.to_u64(), c.word.to.to_u64())).replace("'", "") for c in x.names]
+        let found: Vec<str> = []
+        for m in marks {
+            let id = OUTSIDE
+            for (at, n) in x.turns { if at.to_u64() <= m { id = n } }
+            found.push(if id == OUTSIDE { "" } else if id == NAMELESS { "<anonymous>" } else { whole_name(x.names, words, id.to_u64() - 2) })
+        }
+        if std.text.join(found, "|") != names { let _ = dbg("$script: ${std.text.join(found, "|")}") }
+        assert std.text.join(found, "|") == names
+    }
+}
+
+test "the original name comes from the map, or from the developer's code" {
+    // Without names in the map, the word in the code counts.
+    let nameless = SMALL_MAP.replace("\"priceOf\"", "\"\"")
+    assert place_in(SMALL, nameless.replace("SAASA", "SAAS").replace("AAGO,", "AAGO,"), "new TypeError").starts_with("../src/pay.ts:6:11")
+    let script = "function a(b){throw b}"
+    // `a` is at column 9, and was at column 22 of `export async function pay(money) {`.
+    let map = "{\"version\":3,\"sources\":[\"x.js\"],\"sourcesContent\":[\"// é€😀\\nexport async function pay(money) {\\n  throw money\\n}\"],\"names\":[],\"mappings\":\"AACA,SAAsB,KACpB\"}"
+    assert place_in(script, map, "throw") == "x.js:3:3 pay"
+}
+
+test "columns count as in browsers, and a map can have sections" {
+    // é is one step, and 😀 two. The place after both is column 12 here.
+    let script = "a='é😀';f=()=>{b()}"
+    let one = "{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AAAA,UACA,MAAK\"}"
+    provide { std.sys.MemFs } {
+        for (map, line, col, want) in [
+            (one.clone(), 1u64, 10u64, "a.js 1:1 ")
+            (one.clone(), 1, 11, "a.js 2:1 f")
+            (one.clone(), 1, 17, "a.js 2:6 f")
+            (one.clone(), 2, 1, "nowhere")
+            (one.clone(), 0, 5, "nowhere")
+            (one.clone(), 18_446_744_073_709_551_615, 18_446_744_073_709_551_615, "nowhere")
+            // Two sections: the second one starts at column 17, and has a folder of its own.
+            ("{\"version\":3,\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":$one},{\"offset\":{\"line\":0,\"column\":16},\"map\":{\"version\":3,\"sourceRoot\":\"lib\",\"sources\":[\"b.js\"],\"mappings\":\"AAUA;AACA\"}}]}", 1, 17, "lib/b.js 11:1 f")
+            ("{\"version\":3,\"sections\":[{\"offset\":{\"line\":4,\"column\":7},\"map\":$one}]}", 5, 9, "a.js 1:1 ")
+        ] {
+            let sent: Vec<u8> = Vec.filled(32, 0)
+            sent.push_bytes(packed_map(script, map))
+            std.sys.Fs.write("/m", make_map(move sent, 5))?
+            let t = open_table("/m")? ?? return
+            let got = "nowhere"
+            if t.step(line, col) is .Some(step) && step.read("/m", true)? is .Some(o) { got = "${o.source} ${o.line}:${o.col} ${o.name}" }
+            assert got == want
+        }
+    }
+}
+
+test "the code around a line, also where a piece ends" {
+    let code = ""
+    let mappings = ""
+    for i in 0..450u64 {
+        code.push(if i == 7 { "${"é".repeat(400)}\\n" } else { "line ${i + 1}\\r\\n" })
+        mappings.push(if i == 0 { "AAAA" } else { ";AACA" })
+    }
+    let map = "{\"version\":3,\"sources\":[\"node_modules/x/a.js\"],\"sourcesContent\":[\"$code\"],\"mappings\":\"$mappings\"}"
+    provide { std.sys.MemFs } {
+        let sent: Vec<u8> = Vec.filled(32, 0)
+        sent.push_bytes(packed_map("", map))
+        std.sys.Fs.write("/m", make_map(move sent, 5))?
+        let t = open_table("/m")? ?? return
+        for line in [1u64, 3, 8, 195, 196, 199, 200, 201, 205, 206, 399, 400, 401, 406, 446, 450] {
+            let step = t.step(line, 1) ?? return
+            let o = step.read("/m", true)? ?? return
+            let from = std.num.max(line, 6) - 5
+            assert o.line == line && o.first == from && o.code.len() == std.num.min(line + 5, 450) - from + 1 && o.ignored
+            for i in 0..o.code.len() { assert o.code[i] == (if from + i == 8 { "${"é".repeat(150)} …" } else { "line ${from + i}" }) }
+        }
+        assert (t.step(451, 1) is .Some(x)) && x.read("/m", true)? is .None
+    }
+}
+
+test "a broken map says why, and never stops the server" {
+    for (map, why) in [
+        ("", "damaged"), ("[]", "damaged"), ("7", "damaged"), ("{", "damaged"), ("{}", "damaged"), ("{\"mappings\":7}", "damaged"), ("{\"mappings\":\"\"}", "empty"), ("{\"mappings\":\";;;,,,\"}", "empty"),
+        ("{\"mappings\":\"AAAA\"}", "nowhere"), ("{\"mappings\":\"A!\"}", "damaged"), ("{\"mappings\":\"g\"}", "damaged"), ("{\"mappings\":\"AA\"}", "damaged"), ("{\"mappings\":\"AAAAAA\"}", "damaged"), ("{\"mappings\":\"D\"}", "damaged"),
+        ("{\"mappings\":\"ggggggggggggggggB\"}", "damaged"), ("{\"mappings\":\"AggggggC\"}", "damaged"), ("{\"sources\":[null,5],\"mappings\":\"AAAA\"}", ":1:1 "), ("{\"sources\":7,\"mappings\":\"AAAA\"}", "damaged"),
+        ("{\"sources\":[\"a\"],\"names\":[\"b\"],\"sourcesContent\":7,\"mappings\":\"AAAAC\"}", "a:1:1 "), ("{\"sources\":[\"a\"],\"ignoreList\":[-1,9,\"x\",{}],\"mappings\":\"AAAA\"}", "a:1:1 "), ("{\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":{\"sections\":[]}}]}", "damaged"),
+        ("{\"sections\":[{\"offset\":{\"line\":-1},\"map\":{\"mappings\":\"AAAA\"}}]}", "damaged"), ("{\"sections\":[]}", "empty"), ("{\"sections\":[7]}", "damaged")
+    ] {
+        let got = place_in("x()", map, "x")
+        if !got.contains(why) { let _ = dbg("$map: $got") }
+        assert got.contains(why)
+    }
+    // Everything that can be wrong with the package around it.
+    let good: Vec<u8> = Vec.filled(32, 0)
+    good.push_bytes(packed_map(SMALL, SMALL_MAP))
+    assert make_map(good.clone(), 1).len() > 500
+    for n in [0u64, 1, 31, 32, 40, 60, 62, 63, 70, 80, 500, good.len() - 1] { assert make_map(good.view_range(0, n).to_vec(), 1).len() < 200 }
+    for i in 32..good.len() {
+        if i > 100 && i % 7 != 0 { continue }
+        for wrong in [255u8, 0, '"', 'A'] {
+            let other = good.clone()
+            other[i] = wrong
+            assert make_map(other, 1).len() >= HEAD
+        }
+    }
+    // Brackets without an end, and names inside of names.
+    for script in ["(".repeat(100_000), "${"{".repeat(100_000)}", "`$${".repeat(50_000), "()=>".repeat(100_000), "a={a:".repeat(20_000), "class A{x=".repeat(20_000), "function ".repeat(50_000), "'\\", "/", "`", "/*", "`\\", "?.", "é€("] { let _ = scan(script) }
+}

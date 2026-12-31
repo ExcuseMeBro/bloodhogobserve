@@ -36,7 +36,7 @@ sudo systemctl enable --now bloodstat
 journalctl -u bloodstat
 ```
 
-`--keep 365` forgets events, recordings and heat after a year. They are gone from every answer at once, and from the disk when everything in their file is that old, mostly within a day. Leave it out to keep everything.
+`--keep 365` forgets events, recordings and heat after a year, and source maps that no error needed for a year. They are gone from every answer at once, and from the disk when everything in their file is that old, mostly within a day. Leave it out to keep everything.
 
 ## 3. Put HTTPS in front
 
