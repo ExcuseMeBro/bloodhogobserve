@@ -55,6 +55,10 @@ docker build -t bloodstat https://github.com/ogentoai/bloodstat.git
 docker run -d --restart always -p 127.0.0.1:7777:7777 -v bloodstat:/data bloodstat
 ```
 
+## A copy in Postgres
+
+Bloodstat needs no database. If you have a Postgres, it can [keep a copy of your events there](postgres.md).
+
 ## The token and the key
 
 | Starts with | What it is | Where you use it |
@@ -71,7 +75,7 @@ Days begin at midnight where the server is. To choose another place, start Blood
 ## Backups and updates
 
 - **Who can look inside:** only the user that runs it. Your key is in the data folder, so keep it that way.
-- **Backup:** everything is in the data folder. Stop Bloodstat for a moment, and copy the folder.
+- **Backup:** everything is in the data folder. Stop Bloodstat for a moment, and copy the folder. With [a copy in Postgres](postgres.md), start that again after you put a backup back.
 - **Update:** run the install command again, put the new program in place of the old one, and restart it. The data stays as it is.
 - **Back to an older version:** put the old program back. Version 0.2.0 doesn't know flags, cohorts, experiments and surveys, and leaves them alone. They are there again with the new version.
 

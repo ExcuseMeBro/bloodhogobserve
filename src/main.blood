@@ -16,6 +16,7 @@ const HELP: str = "Bloodstat counts what people do in your app. It takes events 
   --port N        another port than 7777              (or PORT)
   --public        accept connections from outside, not only from this computer
   --keep DAYS     delete events, recordings and heat that are older
+  --postgres URL  copy events, flags and lists to it  (or BLOODSTAT_POSTGRES)
   --events N      how many events the demo makes, 300000 if you leave it out
   --days N        over how many days the demo spreads them, 60 if you leave it out
   --print         write the events of the demo to the terminal, instead of starting a server
@@ -31,6 +32,8 @@ priv struct Options {
     port: u64 = PORT
     public_: bool = false
     keep: u64 = 0
+    postgres: str = ""
+    warning: str = ""
     events: u64 = 300_000
     days: u64 = 60
     json: bool = false
@@ -42,8 +45,8 @@ priv struct Usage { why: str }
 /// Another program is writing in the folder.
 priv struct Busy { dir: str }
 
-priv fn read_options(args: Vec<str>, port: str, data: str) -> Options fails { Usage } {
-    let o = Options { data: data.clone() }
+priv fn read_options(args: Vec<str>, port: str, data: str, postgres: str) -> Options fails { Usage } {
+    let o = Options { data: data.clone(), postgres: postgres.clone() }
     if port.len() > 0 { o.port = std.num.parse_u64(port) ?? fail Usage { why: "PORT should be a number, and is $port" } }
     let i: u64 = 0
     let first = true
@@ -76,6 +79,14 @@ priv fn read_options(args: Vec<str>, port: str, data: str) -> Options fails { Us
                 o.data = v
                 continue
             }
+            if a == "--postgres" {
+                // Everybody on this computer can read the arguments of a program, so a password belongs in BLOODSTAT_POSTGRES.
+                if v.contains(":") && v.contains("@") && (pg.Config.from_url(v) ?? pg.Config { host: "", user: "", database: "" }).password.len() > 0 {
+                    o.warning = "The Postgres password is in the arguments, where everybody on this computer can see it. Use BLOODSTAT_POSTGRES instead."
+                }
+                o.postgres = v
+                continue
+            }
             let n = std.num.parse_u64(v) ?? fail Usage { why: "$a needs a number, and got $v" }
             match a {
                 "--port" => o.port = n
@@ -93,13 +104,19 @@ priv fn read_options(args: Vec<str>, port: str, data: str) -> Options fails { Us
     }
     if o.port == 0 || o.port > 65_535 { fail Usage { why: "A port is a number from 1 to 65535" } }
     if o.data.len() == 0 { o.data = if o.verb == "demo" { "bloodstat-demo" } else { "bloodstat-data" } }
+    // A made-up shop has no business in the copy of a real one.
+    if o.verb == "demo" && !args.contains("--postgres") { o.postgres = "" }
+    if o.postgres.len() > 0 && (o.verb == "serve" || o.verb == "demo" || o.verb == "import") {
+        let _ = postgres_goal(o.postgres) catch { e => fail Usage { why: "The address of Postgres isn't right: ${pg_trouble(e)}. It looks like postgresql://user:password@server/database" } }
+    }
     o
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
-            let o = read_options(std.os.args(), std.sys.Env.var("PORT") ?? "", std.sys.Env.var("BLOODSTAT_DATA") ?? "")?
+            let o = read_options(std.os.args(), std.sys.Env.var("PORT") ?? "", std.sys.Env.var("BLOODSTAT_DATA") ?? "", std.sys.Env.var("BLOODSTAT_POSTGRES") ?? "")?
+            if o.warning.len() > 0 { std.sys.Stdio.eprintln(o.warning) }
             match o.verb {
                 "help" => std.sys.Stdio.write_out(HELP)?
                 "version" => std.sys.Stdio.write_out("bloodstat $VERSION\n")?
@@ -149,7 +166,10 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let is_demo = o.verb == "demo"
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Maps.Disk(o.data.clone()), Crowd.Here } {
+    // Before anything runs side by side: a thread that is older than this would let a signal end the program on Linux.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone(), o.postgres.len() > 0), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Maps.Disk(o.data.clone()), Crowd.Here } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
         }
@@ -175,17 +195,18 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
   Data    ${o.data}, ${with_commas(t.events)} events
 
 ")?
-        let signals = std.sys.Signals.open([.Int, .Term])?
-        defer signals.close() ?? ()
         let stop = std.sync.Atomic.new<bool>(false)
+        let copying: u64 = if o.postgres.len() > 0 { 4 } else { 0 }
+        let worries = std.sync.Mutex.new<Worries>(Worries.none(copying))
+        defer { let _ = std.sync.Mutex.into_inner(move worries) }
         let limits = http.Config { max_body: 32 * 1024 * 1024, max_head: 64 * 1024, max_headers: 100 }
         let how = http.ServeOptions { config: limits, tick_ms: .Some(500), drain_ms: 2000, max_conns: 10_000 }
         let doors = std.num.max(std.tasks.Tasks.width(), 1)
         scope {
             // One door for every core. A visitor may take any of them. Three others have no door, and work in the back.
             let crew = fork {
-                std.tasks.run_workers(doors + 2, { i =>
-                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else { hold_door(listener, how, stop) }
+                std.tasks.run_workers(doors + 2 + copying, { i =>
+                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else if i >= 3 && i < 3 + copying { copy_postgres(stop, worries, o.data, o.postgres, i - 3, copying) } else { hold_door(listener, how, stop) }
                 })
             }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
@@ -296,7 +317,7 @@ priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails {
     if o.rest.len() == 0 { fail Usage { why: "Name a file to import" } }
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Heat.Disk(o.data.clone()) } {
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone(), o.postgres.len() > 0), Heat.Disk(o.data.clone()) } {
         // An import can be broken off and started again, so what is here already is known.
         Store.remember()?
         for path in o.rest {
@@ -305,6 +326,7 @@ priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails {
         }
         Store.flush()?
         Heat.tidy(std.i64.MAX, 0)?
+        if o.postgres.len() > 0 { copy_import(std.sync.Atomic.new<bool>(false), o.data, o.postgres) }
     }
 }
 
@@ -431,16 +453,24 @@ priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done:
 }
 
 test "options" {
-    let o = read_options(["--port", "80", "ask", "SELECT 1", "--data", "/x"], "", "")?
-    assert o.verb == "ask" && o.port == 80 && o.rest == ["SELECT 1"] && o.data == "/x"
-    assert read_options([], "5000", "")?.port == 5000
-    assert read_options(["demo"], "", "")?.data == "bloodstat-demo"
-    let bad = try read_options(["--port", "many"], "", "")
+    let o = read_options(["--port", "80", "ask", "SELECT 1", "--data", "/x"], "", "", "")?
+    assert o.verb == "ask" && o.port == 80 && o.rest == ["SELECT 1"] && o.data == "/x" && o.postgres.len() == 0
+    assert read_options([], "5000", "", "")?.port == 5000
+    assert read_options(["demo"], "", "", "")?.data == "bloodstat-demo"
+    assert read_options(["--postgres", "postgres://u:p@db/events"], "", "", "")?.postgres == "postgres://u:p@db/events"
+    assert read_options([], "", "", "postgres://u:p@db/from-env")?.postgres == "postgres://u:p@db/from-env"
+    assert read_options(["--postgres", "postgres://u:p@db/events"], "", "", "")?.warning.len() > 0
+    assert read_options(["--postgres", "postgres://u@db/events"], "", "", "")?.warning.len() == 0
+    assert read_options([], "", "", "postgres://u:p@db/from-env")?.warning.len() == 0
+    assert (try read_options(["--postgres", "mysql://u:p@db/events"], "", "", "")) is .Err(u) && u.why.contains("postgresql://") && !u.why.contains("u:p")
+    assert read_options(["ask", "SELECT 1"], "", "", "nonsense")?.verb == "ask"
+    assert read_options(["demo"], "", "", "postgres://u:p@db/real")?.postgres == "" && read_options(["demo", "--postgres", "postgres://u:p@db/x"], "", "", "")?.postgres.len() > 0
+    let bad = try read_options(["--port", "many"], "", "", "")
     assert bad is .Err(u) && u.why == "--port needs a number, and got many"
 }
 
 test "a file from PostHog can be imported" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Heat.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Heat.Disk("/d") } {
         std.sys.write_text("/f", "{\"event\":\"a\",\"distinct_id\":\"x\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n\nnot json\n{\"batch\":[{\"event\":\"b\",\"distinct_id\":\"y\"},{\"event\":\"c\",\"distinct_id\":\"y\"}]}")?
         let n = import_file("/f")?
         assert n.events == 3 && n.twice == 0 && n.bad == 1 && Store.totals().events == 3

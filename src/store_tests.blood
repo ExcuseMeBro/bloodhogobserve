@@ -32,20 +32,20 @@ priv fn count_all() -> (u64, u64) needs { Store, std.sys.Fs } fails { std.sys.Io
 
 test "events are there at once, after a restart, and after a table became a file" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert Store.add(request(0, 1000), arrival(5000), false)?.events == 1000
             assert count_all()? == (1000, 499_500)
             assert Store.look(["n"], 5001, 9000, ALL).hot.len() == 0
         }
         // No flush: this start reads the log.
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (1000, 499_500)
             Store.flush()?
             assert Store.totals().parts == 1
             assert count_all()? == (1000, 499_500)
             assert Store.add(request(1000, 10), arrival(6000), false)?.events == 10
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (1010, 509_545)
             assert People.counts() == (100, 0)
             assert Store.properties() == [("n", 1010)]
@@ -56,7 +56,7 @@ test "events are there at once, after a restart, and after a table became a file
 
 test "a full table becomes a file by itself, and no event is lost or counted twice" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let n: u64 = 0
             while n < 130_000 {
                 let _ = Store.add(request(n, 5000), arrival(5000), false)?
@@ -65,7 +65,7 @@ test "a full table becomes a file by itself, and no event is lost or counted twi
             assert Store.totals().parts == 2
             assert count_all()? == (130_000, 130_000 * 129_999 / 2)
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (130_000, 130_000 * 129_999 / 2)
         }
     }
@@ -73,19 +73,19 @@ test "a full table becomes a file by itself, and no event is lost or counted twi
 
 test "a crash in the middle of a write loses only the request that was being written" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let _ = Store.add(request(0, 10), arrival(1), false)?
             let _ = Store.add(request(10, 10), arrival(1), false)?
         }
         let log = std.sys.Fs.read("/d/logs/00-1.log")?
         for cut in [1u64, 30, 200] {
             std.sys.Fs.write("/d/logs/00-1.log", log.view_range(0, log.len() - cut).to_vec())?
-            provide { People.Disk("/d"), Store.Disk("/d") } {
+            provide { People.Disk("/d"), Store.Disk("/d", false) } {
                 assert count_all()? == (10, 45)
                 // The log goes on where the good part ended.
                 let _ = Store.add(request(50, 1), arrival(1), false)?
             }
-            provide { People.Disk("/d"), Store.Disk("/d") } {
+            provide { People.Disk("/d"), Store.Disk("/d", false) } {
                 assert count_all()? == (11, 95)
             }
         }
@@ -95,7 +95,7 @@ test "a crash in the middle of a write loses only the request that was being wri
 test "a log whose table was already written is not read again" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let log: Vec<u8> = []
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let _ = Store.add(request(0, 10), arrival(1), false)?
             log = std.sys.Fs.read("/d/logs/00-1.log")?
             Store.flush()?
@@ -103,7 +103,7 @@ test "a log whose table was already written is not read again" {
         // As if the power went out between writing the part and removing the log.
         std.sys.Fs.write("/d/logs/00-1.log", log)?
         std.sys.Fs.write("/d/parts/00-2.part.tmp", b"half a file")?
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (10, 45)
             assert !std.sys.Fs.exists("/d/logs/00-1.log")? && !std.sys.Fs.exists("/d/parts/00-2.part.tmp")?
         }
@@ -116,13 +116,13 @@ test "an event that is sent again counts once, also after a restart" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let a = person_event("01a2c93b-9888-731f-8b27-3bb52b454142", "a", "p", "")
         let b = person_event("01a2c93b-9888-731f-8b27-3bb52b454143", "a", "p", "")
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert Store.add(a, arrival(1), false)?.events == 1
             assert Store.add(a, arrival(2), false)?.events == 0
             assert Store.add("{\"api_key\":\"phc_a\",\"batch\":[$b,$a,$b]}", arrival(3), false)?.events == 1
             assert count_all()? == (2, 2)
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (2, 2)
             assert Store.add(b, arrival(4), false)?.events == 0
             // The same id with another name or person is another event.
@@ -134,13 +134,13 @@ test "an event that is sent again counts once, also after a restart" {
 
 test "a log is read, also when the part before it is gone" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let _ = Store.add(request(0, 10), arrival(1000), false)?
             Store.flush()?
             assert Store.forget(5000)? == 10
             let _ = Store.add(request(10, 5), arrival(9000), false)?
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (5, 60)
             Store.flush()?
             let _ = Store.add(request(20, 1), arrival(9000), false)?
@@ -149,7 +149,7 @@ test "a log is read, also when the part before it is gone" {
         let log = std.sys.Fs.read("/d/logs/00-3.log")?
         std.sys.Fs.remove("/d/parts/00-2.part")?
         std.sys.Fs.write("/d/logs/00-2.log", log)?
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (2, 40) && std.sys.Fs.exists("/d/parts/00-2.part")? && !std.sys.Fs.exists("/d/logs/00-2.log")?
         }
     }
@@ -159,7 +159,7 @@ priv fn sign_in(who: str, token: str) -> str { person_event("01a2c93b-9888-731f-
 
 test "a refused request joins nobody, and who came first stays first" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let no = try Store.add(sign_in("wrong", "phc_b"), arrival(1), false)
             assert no is .Err(_) && People.merged().len() == 0
             let _ = Store.add(sign_in("a", "phc_a"), arrival(5), false)?
@@ -170,7 +170,7 @@ test "a refused request joins nobody, and who came first stays first" {
         let cut = LOG_HEAD + std.bytes.load_u32_le(log, 0).to_u64()
         std.sys.Fs.write("/d/logs/01-1.log", log.view_range(0, cut).to_vec())?
         std.sys.Fs.write("/d/logs/00-1.log", log.view_range(cut, log.len()).to_vec())?
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let device = People.find(std.hash.wyhash("device", Store.seed())) ?? 99
             let first = People.find(std.hash.wyhash("a", Store.seed())) ?? 98
             assert People.merged() == [(device, first)]
@@ -179,7 +179,7 @@ test "a refused request joins nobody, and who came first stays first" {
 }
 
 test "large batches fit, however full the table is" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d", false) } {
         for i in 0..14u64 { assert Store.add(request(i * 9999, 9999), arrival(1), false)?.events == 9999 }
         assert count_all()?.0 == 14 * 9999
     }
@@ -187,7 +187,7 @@ test "large batches fit, however full the table is" {
 
 test "looking at a folder changes nothing in it" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let _ = Store.add(request(0, 10), arrival(1), false)?
             Store.flush()?
             let _ = Store.add(request(10, 10), arrival(1), false)?
@@ -203,7 +203,7 @@ test "looking at a folder changes nothing in it" {
 }
 
 test "a table that filled up in a rush makes room when it is quiet" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d", false) } {
         let n: u64 = 0
         while n < 15_000 {
             let _ = Store.add(request(n, 5000), arrival(1), false)?
@@ -221,7 +221,7 @@ test "a table that filled up in a rush makes room when it is quiet" {
 }
 
 test "requests that are refused leave nothing behind" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d", false) } {
         let _ = Store.add(request(0, 10), arrival(1), false)?
         // The mistake is at the end, after all values were read.
         let long = "x".repeat(9_000_000)
@@ -245,7 +245,7 @@ test "requests that are refused leave nothing behind" {
 
 test "old events can be forgotten" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             let _ = Store.add(request(0, 10), arrival(1000), false)?
             Store.flush()?
             let _ = Store.add(request(10, 5), arrival(9000), false)?
@@ -253,14 +253,14 @@ test "old events can be forgotten" {
             assert Store.forget(5000)? == 10
             assert count_all()? == (5, 60)
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert count_all()? == (5, 60)
         }
     }
 }
 
 test "a request with too many events is refused as a whole" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d", false) } {
         let r = try Store.add(request(0, 65_600), arrival(1), false)
         assert r is .Err(AddError.Upload(BadUpload.TooMany))
         assert count_all()? == (0, 0)
@@ -271,12 +271,12 @@ test "a file can be imported again, also when its events are long in a file of o
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let lines: Vec<str> = []
         for i in 0..30u64 { lines.push(person_event("01a2c93b-9888-731f-8b27-3bb52b4541${10 + i}", "a", if i % 3 == 0 { "01a2c93b-9888-731f-8b27-3bb52b454142" } else { "p$i" }, "")) }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             for i in 0..20u64 { assert Store.add(lines[i], arrival(1), false)?.events == 1 }
             Store.flush()?
             for i in 20..25u64 { assert Store.add(lines[i], arrival(1), false)?.events == 1 }
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             Store.remember()?
             let fresh: u64 = 0
             let twice: u64 = 0
@@ -294,11 +294,11 @@ test "an event from a file has the same time after a restart, whenever it was se
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let old = "{\"uuid\":\"01a2c93b-9888-731f-8b27-3bb52b454142\",\"event\":\"a\",\"distinct_id\":\"b\",\"timestamp\":\"2026-03-01T00:00:00.000Z\",\"sent_at\":\"2026-03-01T01:00:00.000Z\"}"
         let now: i64 = 1_798_711_200_000
-        provide { People.Disk("/d"), Store.Disk("/d") } {
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
             assert Store.add(old, Arrival { now, trusted: true, past: true }, false)?.events == 1 && Store.totals().first == 1_772_323_200_000
             // A phone whose clock is an hour behind is put right, before and after a restart.
             assert Store.add(old.replace("2142", "2143").replace("454142", "454143"), Arrival { now, trusted: true }, false)?.events == 1 && Store.totals().last == now - 3_600_000
         }
-        provide { People.Disk("/d"), Store.Disk("/d") } { assert Store.totals().events == 2 && Store.totals().first == 1_772_323_200_000 && Store.totals().last == now - 3_600_000 }
+        provide { People.Disk("/d"), Store.Disk("/d", false) } { assert Store.totals().events == 2 && Store.totals().first == 1_772_323_200_000 && Store.totals().last == now - 3_600_000 }
     }
 }

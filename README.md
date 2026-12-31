@@ -1,6 +1,6 @@
 # <img align="absmiddle" width="40" alt="" src="web/icon.svg"> Bloodstat
 
-> The PostHog alternative that is one 3 MB program. Written in [Blood](https://blood-lang.org), and 100% open source.
+> The PostHog alternative that is one program and a 2 MB download. Written in [Blood](https://blood-lang.org), and 100% open source.
 
 - Switch from PostHog by changing 2 lines.
 - See page views, clicks and your own events as they come in.
@@ -20,7 +20,7 @@
 
 > It's 100% yours.
 
-- One program and one folder, on your own machine. Nothing is sent anywhere else.
+- One program and one folder, on your own machine. Nothing is sent anywhere else, unless you want [a copy in your own Postgres](docs/postgres.md).
 - Change anything you want. Bloodstat is open source.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.png"><img src="docs/overview.png" alt="The overview of a made-up shop, with visitors per day as a pool of blood"></picture>
@@ -72,7 +72,7 @@ If your app is already live, [switch step by step](docs/switch.md). You can let 
 
 ## Compatible with PostHog's SDKs and API
 
-Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does everything in this table with the first two and PostHog's tools for source maps, in a real browser. Other scripts compare who gets a flag, how sure an experiment is, and what AI calls cost with [PostHog's own code](docs/build.md#check-it).
+Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does what is in this table with the first two and PostHog's tools for source maps, in a real browser. Other scripts compare who gets a flag, how sure an experiment is, and what AI calls cost with [PostHog's own code](docs/build.md#check-it). For the exports, [a script](bench/postgres.py) compares Postgres with the original.
 
 | PostHog feature | Bloodstat |
 | --- | --- |
@@ -100,6 +100,7 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Dashboards | 🩸&nbsp;Supported |
 | HogQL on events | 🩸&nbsp;Supported |
 | HogQL on sessions | 🩸&nbsp;Supported |
+| [Batch exports to Postgres](docs/postgres.md) | 🩸&nbsp;Supported |
 | Agent tools (MCP) | 🩸&nbsp;Supported |
 | Query API | 🩸&nbsp;Supported |
 | Events API | 🩸&nbsp;Supported |
@@ -122,6 +123,7 @@ Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API ref
 - [Flags, experiments and surveys](docs/flags.md)
 - [What your AI calls cost](docs/ai-costs.md)
 - [Run Bloodstat on a server](docs/server.md)
+- [Copy your events to your own Postgres](docs/postgres.md)
 - [Switch from PostHog step by step](docs/switch.md)
 - [Connect an AI agent](docs/ai-agents.md)
 - [See your own code in errors](docs/source-maps.md)

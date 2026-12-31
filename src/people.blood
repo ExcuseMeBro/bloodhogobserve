@@ -12,6 +12,9 @@ pub shareable service People {
     fn counts() -> (u64, u64)
     /// Every id that belongs to another one, with the person it belongs to.
     fn merged() -> Vec<(u32, u32)>
+    /// The same, but only what is on the disk for good. After a crash, the other ids can get other numbers. Nothing if
+    /// it isn't known yet.
+    fn settled() -> Option<Vec<(u32, u32)>>
     /// The number of an id that is known already.
     fn find(hash: u64) -> Option<u32>
     /// The person that an id belongs to.
@@ -30,6 +33,10 @@ priv struct Book {
     unsaved: Vec<(u32, u32)> = []
     flat: Vec<(u32, u32)> = []
     flat_of: u64 = 0
+    /// The merges when everything was on the disk, from the moment that somebody asks for them.
+    settled: Option<Vec<(u32, u32)>> = .None
+    settled_of: u64 = 0
+    asked: bool = false
 }
 
 priv fn Book.join(mut b: Book, id: u32, person: u32, force: bool) {
@@ -47,6 +54,19 @@ priv fn Book.merged(mut b: Book) -> Vec<(u32, u32)> {
     b.flat.clone()
 }
 
+/// Everything is on the disk now.
+priv fn Book.settle(mut b: Book) {
+    if !b.asked || (b.settled is .Some(_) && b.settled_of == b.merges.pairs.len()) { return }
+    b.settled = .Some(b.merged())
+    b.settled_of = b.merges.pairs.len()
+}
+
+priv fn Book.settled(mut b: Book) -> Option<Vec<(u32, u32)>> {
+    b.asked = true
+    if b.unsaved.len() == 0 && b.saved_people == b.people.hashes.len() { b.settle() }
+    b.settled.clone()
+}
+
 /// Only in memory.
 pub layer People.Memory: People {
     let book: Shared<Mutex<Book>> = std.sync.Shared.new_mutex<Book>(Book {})
@@ -56,6 +76,7 @@ pub layer People.Memory: People {
     fn join(id: u32, person: u32, force: bool) { std.sync.Shared.with_mutex(book, { mut b => b.join(id, person, force) }) }
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.people.hashes.len(), b.sessions.hashes.len()) }) }
     fn merged() -> Vec<(u32, u32)> { std.sync.Shared.with_mutex(book, { mut b => b.merged() }) }
+    fn settled() -> Option<Vec<(u32, u32)>> { std.sync.Shared.with_mutex(book, { mut b => b.settled() }) }
     fn find(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => b.people.find(hash) }) }
     fn owner(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => if b.people.find(hash) is .Some(n) { .Some(b.merges.person(n)) } else { .None } }) }
     fn save() fails { std.sys.IoError } {}
@@ -70,6 +91,7 @@ pub layer People.Disk(move dir: str): People needs { std.sys.Fs } fails { std.sy
     fn join(id: u32, person: u32, force: bool) { std.sync.Shared.with_mutex(book, { mut b => b.join(id, person, force) }) }
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.people.hashes.len(), b.sessions.hashes.len()) }) }
     fn merged() -> Vec<(u32, u32)> { std.sync.Shared.with_mutex(book, { mut b => b.merged() }) }
+    fn settled() -> Option<Vec<(u32, u32)>> { std.sync.Shared.with_mutex(book, { mut b => b.settled() }) }
     fn find(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => b.people.find(hash) }) }
     fn owner(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => if b.people.find(hash) is .Some(n) { .Some(b.merges.person(n)) } else { .None } }) }
 
@@ -88,6 +110,7 @@ pub layer People.Look(move dir: str): People needs { std.sys.Fs } fails { std.sy
     fn join(id: u32, person: u32, force: bool) { std.sync.Shared.with_mutex(book, { mut b => b.join(id, person, force) }) }
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.people.hashes.len(), b.sessions.hashes.len()) }) }
     fn merged() -> Vec<(u32, u32)> { std.sync.Shared.with_mutex(book, { mut b => b.merged() }) }
+    fn settled() -> Option<Vec<(u32, u32)>> { std.sync.Shared.with_mutex(book, { mut b => b.settled() }) }
     fn find(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => b.people.find(hash) }) }
     fn owner(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => if b.people.find(hash) is .Some(n) { .Some(b.merges.person(n)) } else { .None } }) }
     fn save() fails { std.sys.IoError } {}
@@ -102,6 +125,7 @@ priv fn Book.save(mut b: Book, dir: str) needs { std.sys.Fs } fails { std.sys.Io
     for (a, z) in b.unsaved { pairs.push((a.to_u64() << 32) | z.to_u64()) }
     append_u64s("$dir/people.merges", pairs)?
     b.unsaved.clear()
+    b.settle()
 }
 
 priv fn append_u64s(path: str, xs: [u64]) needs { std.sys.Fs } fails { std.sys.IoError } {

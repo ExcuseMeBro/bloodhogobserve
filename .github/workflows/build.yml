@@ -68,9 +68,35 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "bloodstat-${{ matrix.name }}", path: dist/*.tar.gz }
 
+  # The copy in Postgres, with a real one beside it.
+  postgres:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env: { POSTGRES_PASSWORD: test-password, POSTGRES_DB: bloodstat }
+        ports: ["127.0.0.1:5432:5432"]
+        options: --health-cmd "pg_isready -U postgres -d bloodstat" --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Blood, and a compiler for it
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang-18 lld-18 llvm-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"; echo BLOOD_CC=/usr/lib/llvm-18/bin/clang >> "$GITHUB_ENV"
+      - run: blood build -o bloodstat --opt z --lto full
+      - name: Stop Bloodstat and Postgres in turn while events pour in, and compare them
+        env:
+          BLOODSTAT_POSTGRES: postgresql://postgres:test-password@127.0.0.1:5432/bloodstat?sslmode=disable
+          BLOODSTAT_POSTGRES_CONTAINER: ${{ job.services.postgres.id }}
+        run: python3 bench/postgres.py ./bloodstat
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, postgres]
     runs-on: ubuntu-24.04
     permissions: { contents: write }
     steps:

@@ -1,0 +1,743 @@
+/// An optional copy of the events in Postgres, with who is who, the settings, and what somebody made. The column files and logs stay the source of truth.
+namespace bloodstat
+
+/// The public part of settings.json. The dashboard key and the things file have types of their own, so neither can leak here.
+@derive(std.Json)
+priv struct SettingsCopy {
+    token: str
+    old_tokens: Vec<str>
+    record: bool
+    charts: Vec<Chart>
+    last_chart: u64
+    solved: Vec<Solved>
+    ignored: Vec<str>
+    zone: str
+    groups: Vec<str>
+}
+
+/// The number of a JSON escape like `\\u00e9` at `i`, if there is one.
+priv fn escape_at(b: [u8], i: u64) -> Option<u32> {
+    if i + 6 > b.len() || b[i] != '\\' || b[i + 1] != 'u' { return .None }
+    let n: u32 = 0
+    for k in 2..6u64 {
+        let d = if b[i + k] < '0' { 255 } else { hex_value(b[i + k] | 32) }
+        if d > 15 { return .None }
+        n = n * 16 + d.to_u32()
+    }
+    .Some(n)
+}
+
+/// Postgres jsonb can't hold a null, not even escaped as `\\u0000`, and no half of an emoji. They become U+FFFD, the way
+/// text does. An escaped backslash before `u0000` is plain text, and stays.
+pub fn pg_safe_json(json: str) -> str {
+    let b = std.bytes.of_str(json)
+    if std.bytes.find_byte_opt(b, '\\') is .None { return json.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        let size: u64 = 2
+        if escape_at(b, i) is .Some(n) {
+            size = 6
+            if n >= 0xD800 && n < 0xDC00 && escape_at(b, i + 6) is .Some(low) && low >= 0xDC00 && low < 0xE000 {
+                size = 12
+            } else if n == 0 || (n >= 0xD800 && n < 0xE000) {
+                out.push_str("\\ufffd")
+                i += 6
+                continue
+            }
+        }
+        let end = std.num.min(i + size, b.len())
+        out.push_bytes(b[i..end])
+        i = end
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+pub fn settings_copy_json(s: Settings) -> str {
+    pg_safe_json(std.json.encode(SettingsCopy { token: s.token.clone(), old_tokens: s.old_tokens.clone(), record: s.record, charts: s.charts.clone(), last_chart: s.last_chart, solved: s.solved.clone(), ignored: s.ignored.clone(), zone: s.zone.clone(), groups: s.groups.clone() }))
+}
+
+priv fn thing_id(t: Thing) -> str { if t.kind == "survey" { t.uuid() } else { "${t.id}" } }
+
+pub fn thing_copy_json(t: Thing) -> str {
+    "{\"kind\":${std.json.encode(t.kind)},\"id\":${std.json.encode(thing_id(t))},\"body\":${t.json},\"changed_at\":${std.json.encode(iso(t.changed))}}"
+}
+
+pub fn member_copy_json(cohort: u64, distinct_id: str) -> str {
+    "{\"cohort\":${std.json.encode("$cohort")},\"distinct_id\":${std.json.encode(distinct_id)}}"
+}
+
+/// One parsed event, ready for Postgres.
+pub struct EventRow {
+    pub uuid: str
+    pub event: str
+    pub distinct_id: str
+    /// Nothing for an event without a person.
+    pub person_id: Option<u32>
+    pub timestamp: i64
+    pub properties: str
+    pub received_at: i64
+}
+
+/// Writes a field in Postgres COPY text form. Postgres text can't hold a null byte.
+priv fn push_copy_text(mut out: std.bytes.Bytes, text: str) {
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != '\\' && b != '\t' && b != '\n' && b != '\r' && b != 0 { continue }
+        out.push_bytes(bytes[from..i])
+        match b {
+            '\\' => out.push_str("\\\\")
+            '\t' => out.push_str("\\t")
+            '\n' => out.push_str("\\n")
+            '\r' => out.push_str("\\r")
+            _ => out.push_str("�")
+        }
+        from = i + 1
+    }
+    out.push_bytes(bytes[from..])
+}
+
+/// Writes one row for COPY FROM STDIN.
+pub fn push_copy_row(mut out: std.bytes.Bytes, row: EventRow) {
+    push_copy_text(mut out, row.uuid)
+    out.push_byte('\t')
+    push_copy_text(mut out, row.event)
+    out.push_byte('\t')
+    push_copy_text(mut out, row.distinct_id)
+    out.push_byte('\t')
+    if row.person_id is .Some(n) { out.push_u64(n.to_u64()) } else { out.push_str("\\N") }
+    out.push_byte('\t')
+    push_copy_text(mut out, iso(row.timestamp))
+    out.push_byte('\t')
+    push_copy_text(mut out, row.properties)
+    out.push_byte('\t')
+    push_copy_text(mut out, iso(row.received_at))
+    out.push_byte('\n')
+}
+
+/// All properties of one event, as Bloodstat keeps them. Postgres jsonb rejects a null escaped in a JSON string too.
+priv fn properties_of(t: Hot, r: u64, mut keys: Vec<str>) -> str {
+    while keys.len() < t.cols.len() {
+        let c = keys.len()
+        keys.push(if c < 2 { "" } else { std.json.encode(t.cols[c].key.replace("\0", "�")) })
+    }
+    let out = "{"
+    for c in 2..t.cols.len() {
+        if r >= t.cols[c].codes.len() { continue }
+        let code = t.cols[c].codes[r].to_u64()
+        if code == 0 { continue }
+        if out.len() > 1 { out.push(",") }
+        out.push(keys[c])
+        out.push(":")
+        let entry = t.cols[c].dict.entry(code)
+        if entry[0] == TAG_STR || entry[0] == TAG_UUID {
+            out.push(std.json.encode(entry_text(entry).replace("\0", "�")))
+        } else {
+            push_entry_json(mut out, entry)
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Reads one event back out of the columns.
+priv fn event_row(t: Hot, r: u64, received_at: i64, mut keys: Vec<str>) -> EventRow {
+    let uuid = std.bytes.Bytes.with_capacity(36)
+    push_uuid(mut uuid, t.uuids.view_range(r * 16, r * 16 + 16))
+    let event_code = t.cols[COL_EVENT].codes[r].to_u64()
+    let person_code = t.cols[COL_PERSON].codes[r].to_u64()
+    EventRow {
+        uuid: std.bytes.Bytes.into_str_lossy(move uuid)
+        event: entry_text(t.cols[COL_EVENT].dict.entry(event_code))
+        distinct_id: entry_text(t.cols[COL_PERSON].dict.entry(person_code))
+        person_id: if person_code == 0 { .None } else { .Some(t.cols[COL_PERSON].numbers[person_code - 1]) }
+        timestamp: t.ts[r]
+        properties: pg_safe_json(properties_of(t, r, mut keys))
+        received_at
+    }
+}
+
+/// Turns the events from `first` onwards into COPY text.
+pub fn copy_rows(t: Hot, first: u64, received_at: i64, mut keys: Vec<str>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for r in first..t.rows() { push_copy_row(mut out, event_row(t, r, received_at, mut keys)) }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Where a log is read, and how many UUIDs its table made before that point.
+@derive(Copy, Eq)
+pub struct LogCursor {
+    pub offset: u64 = 0
+    pub made: u64 = 0
+}
+
+pub struct LogBatch {
+    pub rows: Vec<u8> = []
+    pub next: LogCursor
+    pub records: u64 = 0
+    pub done: bool = false
+}
+
+/// A cursor is only saved after Postgres commits. Damage to it simply sends records again.
+pub fn read_cursor(path: str) -> LogCursor needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return LogCursor {} }
+    let bytes = std.sys.Fs.read(path)?
+    if bytes.len() != 16 { return LogCursor {} }
+    LogCursor { offset: std.bytes.load_u64_le(bytes, 0), made: std.bytes.load_u64_le(bytes, 8) }
+}
+
+pub fn save_cursor(path: str, cursor: LogCursor) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(cursor.offset)
+    bytes.push_u64_le(cursor.made)
+    std.sys.Fs.write_durable(path, bytes, .Ordered)?
+}
+
+pub fn postgres_log_path(dir: str, shard: u64, gen: u64) -> str {
+    let name = if shard < 10 { "0$shard" } else { "$shard" }
+    "$dir/postgres/$name-$gen.log"
+}
+
+/// Where the copy goes, and the file with the authority that signed the certificate if that isn't a public one.
+pub struct PgGoal { pub config: pg.Config, pub roots: str = "" }
+
+/// Without `sslmode` in the URL, the copy only talks to a Postgres that proves who it is, unless that Postgres is on
+/// this computer. pg's own default would go on without TLS when somebody in between says the server has none.
+pub fn postgres_goal(url: str) -> PgGoal fails { pg.Error } {
+    let at = url.find("?") ?? url.len()
+    let roots = ""
+    let rest: Vec<str> = []
+    let (mode, time) = (false, false)
+    let given = if at < url.len() { url[at + 1..url.len()].clone() } else { "" }
+    for p in given.split("&") {
+        if p.len() == 0 { continue }
+        if p.starts_with("sslrootcert=") {
+            roots = std.text.from_utf8_lossy(std.enc.percent_decode_bytes(p[12..p.len()]) ?? fail pg.Error.Config("the file in sslrootcert isn't written well"))
+            continue
+        }
+        // Neon has this in the addresses it gives out. Here the whole certificate is checked instead.
+        if p.starts_with("channel_binding=") { continue }
+        if p.starts_with("sslmode=") { mode = true }
+        if p.starts_with("connect_timeout=") { time = true }
+        rest.push(p.clone())
+    }
+    let config = pg.Config.from_url(if rest.len() > 0 { "${url[0..at]}?${std.text.join(rest, "&")}" } else { url[0..at].clone() })?
+    // While it dials, the program can't stop.
+    if !time { config.connect_timeout_ms = 5000 }
+    // On this computer nobody is in between, and a Postgres there often has a certificate that nobody signed.
+    if !mode { config.sslmode = if roots.len() == 0 && (config.host == "localhost" || config.host == "127.0.0.1") { .Disable } else { .VerifyFull } }
+    PgGoal { config, roots }
+}
+
+priv fn pg_dial(goal: PgGoal) -> pg.Conn needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, crypto.Crypto, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    if goal.roots.len() == 0 { return pg.connect(goal.config)? }
+    let pem = std.sys.Fs.read(goal.roots)?
+    let roots = tls.TrustStore.from_pem(pem) catch { _ => fail pg.Error.Config("there is no certificate in ${goal.roots}") }
+    if roots.len() == 0 { fail pg.Error.Config("there is no certificate in ${goal.roots}") }
+    pg.connect_with_roots(goal.config, move roots)?
+}
+
+priv fn log_cursor_path(dir: str, name: str) -> str { "$dir/postgres/$name.cursor" }
+
+/// Removes the cursor of the log at `path` if it points past `size`. UUIDs make sending the log again safe.
+pub fn forget_cursor_past(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(std.path.parent(path) ?? return) ?? return
+    let at = path.rfind("/") ?? return
+    let cursor = log_cursor_path(dir, path[at + 1..path.len()])
+    if !std.sys.Fs.exists(cursor)? { return }
+    if read_cursor(cursor)?.offset > size { std.sys.Fs.remove(cursor)? }
+}
+
+/// Reads complete log records from the cursor up to `size`. The table's salt and `made` make UUIDs exactly as the store did.
+pub fn read_log_batch(fd: std.os.Fd, seed: u64, shard: u64, gen: u64, cursor: LogCursor, size: u64, limit: u64, max_bytes: u64) -> LogBatch needs { People, std.sys.Fs } fails { std.sys.IoError } {
+    let hot = new_table(seed, shard, gen)
+    hot.made = cursor.made
+    let out = LogBatch { next: cursor }
+    let json: Vec<u8> = []
+    let keys: Vec<str> = []
+    let head = std.bytes.Bytes.new()
+    let record = std.bytes.Bytes.new()
+    while out.records < limit && out.next.offset + LOG_HEAD <= size {
+        head.clear()
+        if std.sys.Fs.read_at(fd, out.next.offset, LOG_HEAD, mut head)? < LOG_HEAD { break }
+        let len = std.bytes.load_u32_le(head, 0).to_u64()
+        let end = out.next.offset + LOG_HEAD + len
+        if end > size { break }
+        record.clear()
+        if std.sys.Fs.read_at(fd, out.next.offset, LOG_HEAD + len, mut record)? < LOG_HEAD + len { break }
+        if std.hash.crc32c(record.view_range(8, record.len())) != std.bytes.load_u32_le(record, 4) { break }
+        let now = std.bytes.load_u64_le(record, 8).to_i64()
+        let sent = std.bytes.load_u64_le(record, 16).to_i64()
+        let mark = std.bytes.load_u32_le(record, 24)
+        let n = (mark & (FROM_FILE - 1)).to_u64()
+        let a = Arrival { now, sent: if sent == std.i64.MIN { .None } else { .Some(sent) }, trusted: true, past: mark & FROM_FILE != 0 }
+        if body_json(record.view_range(LOG_HEAD + n * 4, record.len()), mut json) {
+            let rows = hot.rows()
+            let added: Option<Added> = try hot.read(json, a, false)
+            if added is .Some(_) {
+                hot.leave_out([rows + std.bytes.load_u32_le(record, LOG_HEAD + k * 4).to_u64() for k in 0..n])
+                let payload = copy_rows(hot, rows, now, mut keys)
+                if out.records > 0 && out.rows.len() + payload.len() > max_bytes { break }
+                out.rows.push_bytes(payload)
+            }
+            // Values may stay in the dictionaries. Only the rows go, and `made` stays as it was after the request.
+            hot.truncate(rows)
+        }
+        out.next.offset = end
+        out.next.made = hot.made
+        out.records += 1
+    }
+    out.done = out.next.offset == size
+    out
+}
+
+/// Makes the tables that aren't there. The workers start together, so the first one makes them and the others wait for
+/// it. Somebody without the right to make tables can use tables that somebody else made. The numbers of people only mean
+/// something within one Bloodstat, so a second one can't have its copy in the same place.
+priv fn set_up_postgres(mut c: pg.Conn, seed: u64) needs { People, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let bytes: Vec<u8> = []
+    bytes.push_u64_le(seed)
+    let me = std.enc.hex_str(std.hash.blake3(bytes)[0..8])
+    c.tx({ mut c =>
+        let _ = c.simple_query("SET LOCAL statement_timeout = ${PATIENCE_MS}; SELECT pg_advisory_xact_lock(7266683003)")?
+        let _ = c.simple_query(TABLES.replace("THIS_BLOODSTAT", me))?
+    })?
+    // A folder that was put back from a backup gives numbers to new people that others have in Postgres already. So the
+    // newest person there has to be the same one here. One with a letter that Postgres couldn't keep says nothing.
+    let last = c.simple_query("SELECT person_id, distinct_id FROM bloodstat_events WHERE person_id IS NOT NULL AND strpos(distinct_id, U&'\\FFFD') = 0 ORDER BY person_id DESC LIMIT 1")?
+    if last.len() == 0 { return }
+    for row in last[0].rows {
+        let .Some(text) = row[0].clone() else { return }
+        let .Some(id) = row[1].clone() else { return }
+        let number = std.num.parse_u64(std.text.from_utf8_lossy(text)) ?? return
+        let known: Option<u32> = People.find(std.hash.wyhash(id, seed))
+        if !same_person(known, number) { fail pg.Error.Config("this folder is older than the copy, as when a backup was put back. Use an empty database, or drop the tables that begin with bloodstat_") }
+    }
+}
+
+/// Whether the newest person in Postgres is who this folder thinks it is.
+pub fn same_person(known: Option<u32>, number: u64) -> bool { if known is .Some(n) { n.to_u64() == number } else { false } }
+
+/// Bloodstat tells events apart by their id, their name and who did it, as PostHog does. So does the index, which has
+/// a number for the last two, because a text can be too long for an index.
+const TABLES: str = r#"DO $$ BEGIN
+IF to_regclass('bloodstat_events') IS NULL THEN
+    CREATE TABLE bloodstat_events (uuid uuid not null, event text not null, distinct_id text not null, person_id bigint, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null);
+    CREATE UNIQUE INDEX bloodstat_events_once ON bloodstat_events (uuid, hashtextextended(event, 0), hashtextextended(distinct_id, 0));
+    CREATE INDEX bloodstat_events_timestamp ON bloodstat_events (timestamp);
+    CREATE INDEX bloodstat_events_person ON bloodstat_events (person_id);
+END IF;
+IF to_regclass('bloodstat_merges') IS NULL THEN CREATE TABLE bloodstat_merges (person_id bigint primary key, belongs_to bigint not null); END IF;
+IF to_regclass('bloodstat_things') IS NULL THEN CREATE TABLE bloodstat_things (kind text, id text, body jsonb not null, changed_at timestamptz not null, primary key (kind, id)); END IF;
+IF to_regclass('bloodstat_cohort_members') IS NULL THEN
+    CREATE TABLE bloodstat_cohort_members (cohort text not null, distinct_id text not null);
+    CREATE UNIQUE INDEX bloodstat_cohort_members_once ON bloodstat_cohort_members (cohort, hashtextextended(distinct_id, 0));
+END IF;
+IF to_regclass('bloodstat_settings') IS NULL THEN CREATE TABLE bloodstat_settings (id int primary key default 1 check (id = 1), source text not null, body jsonb not null, changed_at timestamptz not null); END IF;
+INSERT INTO bloodstat_settings (source, body, changed_at) VALUES ('THIS_BLOODSTAT', '{}', now()) ON CONFLICT DO NOTHING;
+IF (SELECT source FROM bloodstat_settings) <> 'THIS_BLOODSTAT' THEN RAISE EXCEPTION 'this database has the copy of another Bloodstat'; END IF;
+END $$"#
+
+/// A statement that takes longer than this is given up by Postgres itself, so that no half-finished work piles up there.
+const PATIENCE_MS: u64 = 50_000
+const MAKE_STAGE: str = "SET LOCAL statement_timeout = 50000; CREATE TEMP TABLE bloodstat_stage (uuid uuid, event text, distinct_id text, person_id bigint, timestamp timestamptz, properties jsonb, received_at timestamptz) ON COMMIT DROP"
+const COPY_STAGE: str = "COPY bloodstat_stage (uuid, event, distinct_id, person_id, timestamp, properties, received_at) FROM STDIN"
+const KEEP_STAGE: str = "INSERT INTO bloodstat_events (uuid, event, distinct_id, person_id, timestamp, properties, received_at) SELECT uuid, event, distinct_id, person_id, timestamp, properties, received_at FROM bloodstat_stage ON CONFLICT DO NOTHING"
+const COPY_AT_ONCE: u64 = 1000
+const COPY_BYTES: u64 = 8_000_000
+/// On a slow line a batch has to be small enough to get there in time, and no batch says how fast a line is.
+const COPY_BYTES_FIRST: u64 = 1_000_000
+const COPY_BYTES_LEAST: u64 = 32_000
+/// What Postgres says when it gave up a statement.
+const TOO_LONG: str = "57014"
+/// Postgres that says nothing for this many seconds is gone.
+const SILENCE: u64 = 60
+
+/// Waits for Postgres, but not for ever: not when the program stops, and not when Postgres says nothing any more.
+layer Patience(stop: std.sync.Atomic<bool>): std.sys.Poll needs { std.sys.Poll } {
+    fn wait(mut p: std.sys.Poller, mut out: Vec<std.sys.PollEvent>, timeout_ns: Option<u64>) -> u64 fails { std.sys.IoError } {
+        let left = timeout_ns ?? SILENCE * 1_000_000_000
+        while true {
+            if stop.load(.Relaxed) { fail std.sys.IoError { path: "the program stops", kind: .Other { code: std.os.ECANCELED } } }
+            let slice = std.num.min(left, 100_000_000)
+            let n = std.sys.Poll.wait(mut p, mut out, .Some(slice))?
+            if n > 0 { return n }
+            left -= slice
+            if left == 0 { break }
+        }
+        if timeout_ns is .None { fail std.sys.IoError { path: "Postgres said nothing for $SILENCE seconds", kind: .TimedOut } }
+        0
+    }
+    ..
+}
+
+/// What is wrong, for the person who runs this. The password is in none of these.
+pub fn pg_trouble(e: pg.Error) -> str {
+    match e {
+        .Server(s) => if s.code == TOO_LONG { "a statement took longer than ${PATIENCE_MS / 1000} seconds. The line or Postgres is slow, or something holds a table" } else { s.message.clone() }
+        .Config(s) => s.clone()
+        .Io(s) => if s.contains("DnsError.NotFound") { "there is no server with that name" } else { s.clone() }
+        .Protocol(s) => s.clone()
+        .Auth(s) => s.clone()
+        .Tls(s) => if s.contains("CertError.UnknownIssuer") {
+            "the certificate is from an authority that this computer doesn't know. If it is yours, name its file with sslrootcert"
+        } else if s.contains("CertError.Expired") {
+            "the certificate has expired"
+        } else { s.clone() }
+        .Codec(s) => s.clone()
+        .Unsupported(s) => s.clone()
+        .Closed => "the connection was closed"
+    }
+}
+
+/// COPY goes into a temporary table. The insert and its transaction finish before the cursor moves.
+priv fn send_batch(mut c: pg.Conn, payload: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    c.tx({ mut c =>
+        let _ = c.simple_query(MAKE_STAGE)?
+        let n = c.copy_in_chunks(COPY_STAGE, [payload.to_vec()])?
+        let _ = c.simple_query(KEEP_STAGE)?
+        n
+    })?
+}
+
+/// SQLSTATE class 22 is data, 23 is a constraint, and 54 is a row or value that is too large. Other errors may be a lost connection or a server problem.
+pub fn pg_data_error(e: pg.Error) -> bool {
+    match e {
+        .Server(s) => s.code.starts_with("22") || s.code.starts_with("23") || s.code.starts_with("54")
+        _ => false
+    }
+}
+
+/// Rows that Postgres rejected are kept up to this size, for each worker. Anyone can send events, so it has to end.
+pub const REJECTED_MAX: u64 = 64_000_000
+
+/// Each worker has a file of its own, so two never write in one at the same time.
+pub fn rejected_path(dir: str, part: u64) -> str { "$dir/postgres/rejected-$part" }
+
+/// Returns where the rows are now, in words.
+priv fn append_rejected(dir: str, part: u64, rows: [u8], e: pg.Error) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = rejected_path(dir, part)
+    let code = if e is .Server(s) { s.code.clone() } else { "" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("-- $code ${pg_trouble(e).replace("\n", " ").replace("\r", " ")}\n")
+    out.push_bytes(rows)
+    let info: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if info is .Ok(stat) && stat.len + out.len() > REJECTED_MAX { return "$path is full, so they are only in Bloodstat" }
+    append(path, out.view_of())?
+    "They are in $path"
+}
+
+/// The whole public state goes in one transaction. What isn't in the new one was deleted here, so it goes there too.
+priv fn sync_state(mut c: pg.Conn, s: Settings, now: i64) needs { Desk, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    let things = std.bytes.Bytes.new()
+    let members = std.bytes.Bytes.new()
+    for t in s.things {
+        for text in [t.kind.clone(), thing_id(t), pg_safe_json(t.json)] {
+            push_copy_text(mut things, text)
+            things.push_byte('\t')
+        }
+        push_copy_text(mut things, iso(t.changed))
+        things.push_byte('\n')
+        if t.kind == "cohort" && t.fields().yes("is_static") {
+            for id in Desk.list(t.id) {
+                members.push_u64(t.id)
+                members.push_byte('\t')
+                push_copy_text(mut members, id)
+                members.push_byte('\n')
+            }
+        }
+    }
+    c.tx({ mut c =>
+        let _ = c.simple_query("SET LOCAL statement_timeout = $PATIENCE_MS; CREATE TEMP TABLE bloodstat_new (kind text, id text, body jsonb, changed_at timestamptz) ON COMMIT DROP; CREATE TEMP TABLE bloodstat_new_members (cohort text, distinct_id text) ON COMMIT DROP")?
+        let _ = c.exec("UPDATE bloodstat_settings SET body = $$1::jsonb, changed_at = $$2::timestamptz", [pg.Param.text(settings_copy_json(s)), pg.Param.text(iso(now))], 0, .None)?
+        if things.len() > 0 { let _ = c.copy_in_chunks("COPY bloodstat_new FROM STDIN", [std.bytes.Bytes.into_vec(move things)])? }
+        if members.len() > 0 { let _ = c.copy_in_chunks("COPY bloodstat_new_members FROM STDIN", [std.bytes.Bytes.into_vec(move members)])? }
+        let _ = c.simple_query(KEEP_STATE)?
+    })?
+}
+
+const KEEP_STATE: str = "INSERT INTO bloodstat_things (kind, id, body, changed_at) SELECT kind, id, body, changed_at FROM bloodstat_new ON CONFLICT (kind, id) DO UPDATE SET body = EXCLUDED.body, changed_at = EXCLUDED.changed_at; DELETE FROM bloodstat_things AS old WHERE NOT EXISTS (SELECT 1 FROM bloodstat_new AS new WHERE new.kind = old.kind AND new.id = old.id); DELETE FROM bloodstat_cohort_members AS old WHERE NOT EXISTS (SELECT 1 FROM bloodstat_new_members AS new WHERE new.cohort = old.cohort AND new.distinct_id = old.distinct_id); INSERT INTO bloodstat_cohort_members (cohort, distinct_id) SELECT cohort, distinct_id FROM bloodstat_new_members ON CONFLICT DO NOTHING"
+
+/// What one connection sent already, besides the events.
+priv struct Sent {
+    /// The version of the settings, things and lists.
+    state: u64 = 0
+    /// Who belongs to whom, in the order in which Bloodstat learned it.
+    merges: Vec<(u32, u32)> = []
+    merges_at: i64 = 0
+}
+
+/// Copies the settings, things and lists after something changed. A save during the copy raises the version again.
+priv fn copy_state(mut c: pg.Conn, dir: str, mut sent: Sent) -> bool needs { Desk, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    let version = Desk.postgres_version()
+    if version == sent.state { return false }
+    let s = Desk.read()
+    let done: Result<(), pg.Error> = try sync_state(mut c, s, now_ms())
+    if done is .Err(e) {
+        if !pg_data_error(e) { fail e }
+        let rows: Vec<str> = [settings_copy_json(s)]
+        for t in s.things {
+            rows.push(thing_copy_json(t))
+            if t.kind == "cohort" && t.fields().yes("is_static") { for id in Desk.list(t.id) { rows.push(member_copy_json(t.id, id)) } }
+        }
+        let rejected = std.text.join(rows, "\n")
+        rejected.push("\n")
+        let place = append_rejected(dir, 0, rejected, e)?
+        std.sys.Stdio.eprintln("Postgres rejected the settings, flags and lists: ${pg_trouble(e)}. $place.")
+    }
+    sent.state = version
+    true
+}
+
+/// An event has the number of its `distinct_id`. This says which of those numbers are the same person, now that they
+/// logged in. A row changes when that person turns out to be yet another one.
+priv fn copy_merges(mut c: pg.Conn, mut sent: Sent, size: u64) -> bool needs { People, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    if now_ms() - sent.merges_at < 1000 { return false }
+    sent.merges_at = now_ms()
+    let .Some(all) = People.settled() else { return false }
+    let rows = std.bytes.Bytes.new()
+    let (n, to): (u64, u64) = (0, 0)
+    while to < all.len() && rows.len() < size {
+        if to >= sent.merges.len() || sent.merges[to] != all[to] {
+            rows.push_u64(all[to].0.to_u64())
+            rows.push_byte('\t')
+            rows.push_u64(all[to].1.to_u64())
+            rows.push_byte('\n')
+            n += 1
+        }
+        to += 1
+    }
+    if n == 0 { return false }
+    c.tx({ mut c =>
+        let _ = c.simple_query("SET LOCAL statement_timeout = $PATIENCE_MS; CREATE TEMP TABLE bloodstat_stage (person_id bigint, belongs_to bigint) ON COMMIT DROP")?
+        let _ = c.copy_in_chunks("COPY bloodstat_stage (person_id, belongs_to) FROM STDIN", [std.bytes.Bytes.into_vec(move rows)])?
+        let _ = c.simple_query("INSERT INTO bloodstat_merges (person_id, belongs_to) SELECT person_id, belongs_to FROM bloodstat_stage ON CONFLICT (person_id) DO UPDATE SET belongs_to = EXCLUDED.belongs_to")?
+    })?
+    for i in 0..to { if i < sent.merges.len() { sent.merges[i] = all[i] } else { sent.merges.push(all[i]) } }
+    // What is left goes right after this.
+    if to < all.len() { sent.merges_at = 0 }
+    true
+}
+
+/// Where to split rows `from..to` in two. `from` if it is one row.
+pub fn middle_row(p: [u8], from: u64, to: u64) -> u64 {
+    if to - from < 2 { return from }
+    let half = from + (to - from) / 2
+    let at = std.bytes.find_byte(p, half, to - 1, '\n')
+    if at < to - 1 { return at + 1 }
+    let first = std.bytes.find_byte(p, from, to - 1, '\n')
+    if first < to - 1 { first + 1 } else { from }
+}
+
+/// The rows in pieces of about this size, the last one first. One request can be much larger than what a slow line can take.
+pub fn pieces(p: [u8], most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < p.len() {
+        let to = if p.len() - from <= most { p.len() } else { std.num.min(std.bytes.find_byte(p, from + most, p.len(), '\n') + 1, p.len()) }
+        out.push((from, to))
+        from = to
+    }
+    out.reverse()
+    out
+}
+
+/// One bad row can't hold back the others. A batch with a data error is split in halves until the bad rows are alone,
+/// so one bad row among n costs about 2 log n tries, and not n.
+priv fn send_rows(mut c: pg.Conn, dir: str, part: u64, payload: [u8], most: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    let todo = pieces(payload, most)
+    let rejected: u64 = 0
+    let (why, place) = ("", "")
+    while todo.len() > 0 {
+        let (from, to) = todo.pop() ?? break
+        let sent: Result<u64, pg.Error> = try send_batch(mut c, payload[from..to])
+        let .Err(e) = sent else { continue }
+        if !pg_data_error(e) { fail e }
+        let m = middle_row(payload, from, to)
+        if m == from {
+            place = append_rejected(dir, part, payload[from..to], e)?
+            rejected += 1
+            why = pg_trouble(e)
+        } else {
+            todo.push((m, to))
+            todo.push((from, m))
+        }
+    }
+    if rejected > 0 { std.sys.Stdio.eprintln("Postgres rejected $rejected events: $why. $place.") }
+}
+
+priv struct LogFile { name: str, path: str, shard: u64, gen: u64, closed: bool }
+
+/// The logs of one worker: those that still grow, and those that are closed, oldest first.
+priv fn log_files(dir: str, part: u64, parts: u64) -> (Vec<LogFile>, Vec<LogFile>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (open, done): (Vec<LogFile>, Vec<LogFile>) = ([], [])
+    for (sub, closed) in [("logs", false), ("postgres", true)] {
+        for f in std.sys.Fs.list("$dir/$sub")? {
+            let .Some((shard, gen)) = parse_name(f.name, ".log") else { continue }
+            if shard % parts != part { continue }
+            let file = LogFile { name: f.name.clone(), path: "$dir/$sub/${f.name}", shard, gen, closed }
+            if closed { done.push(move file) } else { open.push(move file) }
+        }
+    }
+    done.sort_by { a, b => a.gen.cmp(b.gen) }
+    (move open, move done)
+}
+
+/// Sends one batch of a log, or removes a closed one that is all sent. Returns whether there was anything to do.
+priv fn copy_log(mut c: pg.Conn, dir: str, part: u64, file: LogFile, mut size_now: u64) -> bool needs { Store, People, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    let cursor_path = log_cursor_path(dir, file.name)
+    let cursor = read_cursor(cursor_path)?
+    // It may have been closed a moment ago. Then it is in the other folder the next time.
+    let fd = std.sys.Fs.open(file.path, .Read) catch { e => if e.kind is .NotFound { return false } else { fail e } }
+    defer std.sys.Fs.close(move fd) ?? ()
+    let size = std.sys.Fs.size(fd)?
+    // Only what is on the disk for good. So Postgres never has an event that Bloodstat lost in a power cut.
+    let end = if file.closed { size } else { std.num.min(size, Store.settled(file.shard, file.gen)) }
+    let batch = read_log_batch(fd, Store.seed(), file.shard, file.gen, cursor, end, COPY_AT_ONCE, size_now)?
+    if batch.records > 0 {
+        let began = now_ms()
+        if batch.rows.len() > 0 { send_rows(mut c, dir, part, batch.rows, size_now * 2)? }
+        let took = now_ms() - began
+        if took > 10_000 { size_now = std.num.max(size_now / 2, COPY_BYTES_LEAST) } else if took < 1000 { size_now = std.num.min(size_now * 2, COPY_BYTES) }
+        save_cursor(cursor_path, batch.next)?
+        return true
+    }
+    if batch.done {
+        if !Store.log_sent(file.name, size, file.closed)? { return false }
+        std.sys.Fs.remove(cursor_path) ?? ()
+        return true
+    }
+    if !file.closed { return false }
+    // A closed log never grows, so what can't be read now never will be. It must not look as if it still waits.
+    std.sys.Fs.rename(file.path, "${file.path}.damaged")?
+    std.sys.Fs.remove(cursor_path) ?? ()
+    std.sys.Stdio.eprintln("A log is damaged, and its last ${with_commas(size - std.num.min(size, cursor.offset))} bytes can't be copied to Postgres. It is in ${file.path}.damaged. Bloodstat itself has these events.")
+    true
+}
+
+/// One batch of every log that still grows, and some of the oldest one that is closed. A closed log takes up disk until
+/// it is all sent, and going on with one log for as long as it has news would never get to the others on a busy site.
+priv fn copy_logs(mut c: pg.Conn, dir: str, part: u64, parts: u64, mut size: u64) -> bool needs { Store, People, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    let busy = false
+    let (open, done) = log_files(dir, part, parts)?
+    for file in open { if copy_log(mut c, dir, part, file, mut size)? { busy = true } }
+    if done.len() > 0 {
+        busy = true
+        for _ in 0..4u64 { if !copy_log(mut c, dir, part, done[0], mut size)? { break } }
+    }
+    busy
+}
+
+/// How many bytes still have to go to Postgres.
+priv fn waiting(dir: str) -> u64 needs { std.sys.Fs } {
+    let bytes: u64 = 0
+    let (open, done) = log_files(dir, 0, 1) ?? ([], [])
+    for files in [open, done] { for f in files {
+        let info: Option<std.sys.Stat> = try std.sys.Fs.stat(f.path)
+        let cursor = read_cursor(log_cursor_path(dir, f.name)) ?? LogCursor {}
+        if info is .Some(stat) { bytes += stat.len - std.num.min(stat.len, cursor.offset) }
+    } }
+    bytes
+}
+
+/// What a worker learned about its line: how long to wait before the next try, and how much to send at once.
+priv struct Pace { pause: u64 = 1, size: u64 = COPY_BYTES_FIRST }
+
+/// What keeps each worker from copying, and what the person who runs this was told already.
+pub struct Worries { pub of: Vec<str>, pub said: Vec<str> = [] }
+
+pub fn Worries.none(workers: u64) -> Worries { Worries { of: Vec.filled(workers, "") } }
+
+/// Remembers how it goes with a worker, and answers what to say about it: every reason once, whichever worker has it,
+/// until all of them can go on.
+pub fn Worries.tell(mut w: Worries, part: u64, why: str) -> Option<str> {
+    w.of[part] = why.clone()
+    if why.len() > 0 {
+        if w.said.contains(why) || w.said.len() > 20 { return .None }
+        w.said.push(why.clone())
+        return .Some(why.clone())
+    }
+    if w.said.len() == 0 || w.of.any({ x => x.len() > 0 }) { return .None }
+    w.said.clear()
+    .Some("")
+}
+
+priv fn tell(worries: std.sync.Mutex<Worries>, dir: str, part: u64, why: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let news: Option<str> = worries.with({ mut w => w.tell(part, why) })
+    let .Some(what) = news else { return }
+    std.sys.Stdio.eprintln(if what.len() == 0 { "The copy to Postgres goes on." } else {
+        "The copy to Postgres waits, with ${(waiting(dir) + 999_999) / 1_000_000} MB to go: $what. Events are still accepted and kept."
+    })
+}
+
+/// Copies until the program stops, or until something is wrong.
+priv fn copy_along(stop: std.sync.Atomic<bool>, worries: std.sync.Mutex<Worries>, dir: str, goal: PgGoal, part: u64, parts: u64, mut pace: Pace) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    let conn = pg_dial(goal)?
+    defer conn.close()
+    set_up_postgres(mut conn, Store.seed())?
+    let sent = Sent {}
+    let fine = false
+    while !stop.load(.Relaxed) {
+        let busy = copy_logs(mut conn, dir, part, parts, mut pace.size)?
+        if part == 0 {
+            if copy_state(mut conn, dir, mut sent)? { busy = true }
+            if copy_merges(mut conn, mut sent, pace.size)? { busy = true }
+        }
+        // Only now is it sure that it works.
+        if !fine { tell(worries, dir, part, "") }
+        fine = true
+        pace.pause = 1
+        if !busy { std.tasks.sleep(std.time.millis(200)) ?? return }
+    }
+}
+
+/// Keeps the copy going without ever holding up the doors that take events.
+pub fn copy_postgres(stop: std.sync.Atomic<bool>, worries: std.sync.Mutex<Worries>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+    let goal = postgres_goal(url) ?? return
+    provide { crypto.Unaudited, tls.Unaudited, Patience(stop) } {
+        let pace = Pace {}
+        while !stop.load(.Relaxed) {
+            let why = ""
+            try { copy_along(stop, worries, dir, goal, part, parts, mut pace)? } catch {
+                std.sys.IoError { path, kind } => why = "$path: ${std.text.show(kind)}"
+                e => why = pg_trouble(e)
+            }
+            if stop.load(.Relaxed) { return }
+            tell(worries, dir, part, why)
+            pace.size = std.num.max(pace.size / 4, COPY_BYTES_LEAST)
+            for _ in 0..pace.pause {
+                if stop.load(.Relaxed) { return }
+                std.tasks.sleep(std.time.millis(1000)) ?? return
+            }
+            pace.pause = std.num.min(pace.pause * 2, 30)
+        }
+    }
+}
+
+/// An import has no workers in the back, so it copies what it can before it ends. The rest is for the next server.
+pub fn copy_import(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+    let goal = postgres_goal(url) ?? return
+    provide { crypto.Unaudited, tls.Unaudited, Patience(stop) } {
+        let why = ""
+        try {
+            let conn = pg_dial(goal)?
+            defer conn.close()
+            set_up_postgres(mut conn, Store.seed())?
+            let sent = Sent {}
+            let pace = Pace {}
+            while copy_logs(mut conn, dir, 0, 1, mut pace.size)? {}
+            while copy_merges(mut conn, mut sent, pace.size)? {}
+        } catch {
+            std.sys.IoError { path, kind } => why = "$path: ${std.text.show(kind)}"
+            e => why = pg_trouble(e)
+        }
+        if why.len() > 0 { std.sys.Stdio.eprintln("The copy to Postgres isn't complete: $why. The next server with this Postgres does the rest.") }
+    }
+}

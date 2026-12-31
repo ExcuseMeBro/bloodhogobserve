@@ -22,7 +22,7 @@ priv fn start_upload(me: str, chunk: str, hash: str, more: str) -> str needs { h
 }
 
 test "a map goes in as PostHog's tools send it, and errors come out with the developer's names" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         // PostHog's tools want a key that starts with phx_.
@@ -98,7 +98,7 @@ test "a map goes in as PostHog's tools send it, and errors come out with the dev
 }
 
 test "uploads that make no sense, and a server that stopped halfway" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d") } {
         std.sys.Fs.make_dir_all("/d/maps")?
         // It had this upload, and was reading that one.
         let sent: Vec<u8> = Vec.filled(32, 1)

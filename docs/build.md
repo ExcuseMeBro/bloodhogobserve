@@ -14,6 +14,7 @@ sh bench/try.sh ./bloodstat          # start, count, stop, start again
 python3 bench/odd.py ./bloodstat     # requests that no SDK would send
 python3 bench/copies.py ./bloodstat  # flags and surveys as PostHog's API gives them
 python3 bench/crash.py ./bloodstat 4 # kill it while events pour in, and count them
+python3 bench/postgres.py ./bloodstat # stop Bloodstat and Postgres in turn, and compare them. Needs Docker
 node bench/parity.mjs ./bloodstat    # the table in the README, with PostHog's own SDKs. Needs Chrome
 node bench/flags.mjs ./bloodstat     # who gets a flag, against posthog-node
 node bench/costs.mjs ./bloodstat     # what AI calls cost, against PostHog's own code
