@@ -146,6 +146,22 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
     .Ok(out)
 }
 
+priv fn for_anybody(group: str) -> bool { !says(Fields.read(group) ?? Fields {}, "properties") }
+
+/// Whether what somebody says about a flag is how it is.
+priv fn is_the_same(own: Fields, flag: Fields) -> bool {
+    let (a, b) = (Fields.read(own.raw("filters")) ?? Fields {}, Fields.read(flag.raw("filters")) ?? Fields {})
+    if own.has("ensure_experience_continuity") && own.yes("ensure_experience_continuity") != flag.yes("ensure_experience_continuity") { return false }
+    let said = told_in_parameters(own)
+    let have = told_in_parameters(flag)
+    for (key, part) in [("feature_flag_variants", "multivariate"), ("feature_flag_payloads", "payloads"), ("aggregation_group_type_index", "aggregation_group_type_index")] { if a.has(part) && !says_same(key, said.raw(key), have.raw(key)) { return false } }
+    // Conditions have to be the same word for word. A part of everybody is the same as a part of everybody.
+    let (x, y) = (list_of(a.raw("groups")), list_of(b.raw("groups")))
+    if x.len() == 0 { return true }
+    if x.len() == 1 && y.len() == 1 && for_anybody(x[0]) && for_anybody(y[0]) { return says_same("rollout_percentage", said.raw("rollout_percentage"), have.raw("rollout_percentage")) }
+    spread_json(a.raw("groups"), 0) == spread_json(b.raw("groups"), 0)
+}
+
 /// The flag has these from now on, so that there is one place for them.
 pub fn drop_flag_config(mut f: Fields) {
     let p = Fields.read(f.raw("parameters")) ?? return
@@ -162,7 +178,11 @@ pub fn make_flag_for(mut s: Settings, mut f: Fields, sent: Fields, now: i64) -> 
         let variants = variants_of(filters)
         if variants.len() < 2 { return .Some("The flag $key needs two variants or more for an experiment.") }
         if for_groups(filters) { return .Some(ONLY_PEOPLE) }
-        let how = match flag_config(sent, told_in_parameters(flag)) { .Ok(x) => x.clone(), .Err(why) => return .Some(why.clone()) }
+        let own = Fields.read(sent.raw("feature_flag")) ?? Fields {}
+        let rest = sent.clone()
+        // The same flag once more changes nothing.
+        if own.raw("filters").starts_with("{") && is_the_same(own, flag) { rest.all.retain({ x => x.0 != "feature_flag" }) }
+        let how = match flag_config(rest, told_in_parameters(flag)) { .Ok(x) => x.clone(), .Err(why) => return .Some(why.clone()) }
         if how.all.len() > 0 { return .Some("The flag $key is here already, with the variants ${std.text.join(["${v.0} (${show_num(v.1)}%)" for v in variants], ", ")}. The experiment takes it as it is, so say the same or nothing about it.") }
         drop_flag_config(mut f)
         return wrong_baseline(f, s)
@@ -241,7 +261,7 @@ pub fn wrong_baseline(f: Fields, s: Settings) -> Option<str> {
 priv fn left_out(f: Fields) -> Vec<str> { [plain(x) for x in list_of(f.raw("excluded_variants"))] }
 
 /// All variants of the flag of an experiment.
-priv fn variants_named(f: Fields, s: Settings) -> Vec<str> { if s.find_flag(f.text("feature_flag_key")) is .Some(i) { [v.0.clone() for v in variants_of(Fields.read(s.things[i].fields().raw("filters")) ?? Fields {})] } else { [] } }
+priv fn variants_named(f: Fields, s: Settings) -> Vec<str> { if s.flag_called(f.text("feature_flag_key")) is .Some(i) { [v.0.clone() for v in variants_of(Fields.read(s.things[i].fields().raw("filters")) ?? Fields {})] } else { [] } }
 
 /// The variant that the others are compared with: the one that somebody chose, or the one called control, or the first.
 priv fn baseline_of(f: Fields, all: Vec<str>) -> str {

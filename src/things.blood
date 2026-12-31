@@ -112,12 +112,18 @@ pub fn Settings.find_thing(s: Settings, kind: str, id: str) -> Option<u64> {
     .None
 }
 
-/// Finds a flag by its number or by its key.
+/// Finds a flag by its number, or else by its key. A key can look like a number too.
 pub fn Settings.find_flag(s: Settings, name: str) -> Option<u64> {
+    for i in 0..s.things.len() { if s.things[i].kind == "flag" && "${s.things[i].id}" == name && !s.things[i].fields().yes("deleted") { return .Some(i) } }
+    s.flag_called(name)
+}
+
+/// Finds a flag by its key only.
+pub fn Settings.flag_called(s: Settings, key: str) -> Option<u64> {
     for i in 0..s.things.len() {
         if s.things[i].kind != "flag" { continue }
         let f = s.things[i].fields()
-        if ("${s.things[i].id}" == name || f.text("key") == name) && !f.yes("deleted") { return .Some(i) }
+        if f.text("key") == key && !f.yes("deleted") { return .Some(i) }
     }
     .None
 }
@@ -147,7 +153,7 @@ priv fn names_thing(raw: str, t: Thing, key: str, depth: u64) -> bool {
     if !raw.starts_with("{") { return false }
     let f = Fields.read(raw) ?? return false
     if f.text("type") == "cohort" && t.kind == "cohort" && plain(f.raw("value")) == "${t.id}" { return true }
-    if f.text("type") == "flag" && t.kind == "flag" && (plain(f.raw("key")) == "${t.id}" || f.text("key") == key) { return true }
+    if f.text("type") == "flag" && t.kind == "flag" && plain(f.raw("key")) == "${t.id}" { return true }
     f.all.any({ x => names_thing(x.1, t, key, depth + 1) })
 }
 
@@ -173,7 +179,7 @@ pub fn kind_of(name: str) -> str {
 /// Fields that an answer always has, and what is in them if nobody said anything.
 priv fn blank(kind: str) -> str {
     match kind {
-        "flag" => r#"{"name":"","key":"","filters":{"groups":[{"properties":[],"rollout_percentage":100}]},"deleted":false,"active":true,"archived":false,"version":1,"last_modified_by":null,"ensure_experience_continuity":false,"experiment_set":[],"experiment_set_metadata":[],"surveys":[],"features":[],"can_edit":true,"tags":[],"evaluation_contexts":[],"usage_dashboard":null,"analytics_dashboards":[],"has_enriched_analytics":false,"user_access_level":null,"creation_context":"feature_flags","is_remote_configuration":false,"has_encrypted_payloads":false,"status":"ACTIVE","evaluation_runtime":"all","bucketing_identifier":"distinct_id","last_called_at":null,"is_used_in_replay_settings":false,"is_eligible_for_experiment":true,"replication":[],"replica_of":null}"#
+        "flag" => r#"{"name":"","key":"","filters":{"groups":[]},"deleted":false,"active":true,"archived":false,"version":1,"last_modified_by":null,"ensure_experience_continuity":false,"experiment_set":[],"experiment_set_metadata":[],"surveys":[],"features":[],"can_edit":true,"tags":[],"evaluation_contexts":[],"usage_dashboard":null,"analytics_dashboards":[],"has_enriched_analytics":false,"user_access_level":null,"creation_context":"feature_flags","is_remote_configuration":false,"has_encrypted_payloads":false,"status":"ACTIVE","evaluation_runtime":"all","bucketing_identifier":"distinct_id","last_called_at":null,"is_used_in_replay_settings":false,"is_eligible_for_experiment":true,"replication":[],"replica_of":null}"#
         "cohort" => r#"{"name":"","description":"","groups":[],"deleted":false,"filters":{"properties":{"type":"OR","values":[]}},"query":null,"version":1,"pending_version":null,"is_calculating":false,"last_calculation":null,"last_backfill_person_properties_at":null,"errors_calculating":0,"last_error_message":null,"count":null,"last_import_total_count":null,"last_import_unmatched_count":null,"is_static":false,"cohort_type":null,"condition_type":null,"realtime":null,"experiment_set":[],"search_match_type":null}"#
         "experiment" => r#"{"name":"","description":"","start_date":null,"end_date":null,"feature_flag_key":"","feature_flag":null,"holdout":null,"exposure_cohort":null,"parameters":{},"running_time_calculation":null,"excluded_variants":[],"archived":false,"deleted":false,"type":"product","conclusion":null,"conclusion_comment":null,"status":"draft","is_legacy":false,"rule_shipped_variant_key":null,"rule_at_launch":null,"user_access_level":null,"tags":[],"metrics":[],"metrics_secondary":[]}"#
         _ => r#"{"name":"","description":"","type":"popover","schedule":"once","linked_flag":null,"linked_flag_id":null,"linked_insight_id":null,"targeting_flag":null,"internal_targeting_flag":null,"questions":[],"conditions":null,"appearance":{},"start_date":null,"end_date":null,"archived":false,"responses_limit":null,"feature_flag_keys":[],"iteration_count":null,"iteration_frequency_days":null,"iteration_start_dates":[],"current_iteration":null,"current_iteration_start_date":null,"response_sampling_start_date":null,"response_sampling_interval_type":null,"response_sampling_interval":null,"response_sampling_limit":null,"response_sampling_daily_limits":null,"enable_partial_responses":false,"enable_iframe_embedding":false,"base_language":"en","translations":null,"user_access_level":null,"form_content":null,"search_match_type":null}"#
@@ -235,7 +241,11 @@ pub fn check_thing(kind: str, mut f: Fields, s: Settings, id: u64, sent: Fields)
         return if by.len() > 0 { .Some("$by still needs it. Change that first.") } else { .None }
     }
     match kind {
-        "flag" => check_flag(mut f, s, id, id == 0 || sent.has("filters") || sent.has("rollout_percentage"))
+        "flag" => {
+            if says(sent, "rollout_percentage") && !sent.has("filters") { return .Some("Say the share in filters, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 10}]}.") }
+            if sent.has("filters") && !sent.raw("filters").starts_with("{") { return .Some("filters has to be a JSON object.") }
+            check_flag(mut f, s, id, id == 0 || sent.has("filters"))
+        }
         "cohort" => {
             if f.text("name").len() == 0 { return .Some("A cohort needs a name.") }
             for (t, other) in s.of_kind("cohort") { if t.id != id && other.text("name") == f.text("name") { return .Some("There is already a cohort with this name.") } }
@@ -354,7 +364,19 @@ priv fn change_it(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -
     let i = s.find_thing(kind, id) ?? return .Some("It isn't here any more.")
     let f = s.things[i].fields()
     let version = (f.num("version") ?? 1.0).to_u64()
+    let rules = Fields.read(f.raw("filters")) ?? Fields {}
     for (k, v) in sent.all { if !is_one_of(SET_BY_US, k) { f.set(k, v) } }
+    if kind == "flag" && sent.raw("filters").starts_with("{") {
+        // Of the conditions, too, what isn't sent stays as it is.
+        let had = variants_of(rules)
+        for (k, v) in (Fields.read(sent.raw("filters")) ?? Fields {}).all { rules.set(k, v) }
+        f.set("filters", rules.json())
+        let now_in = variants_of(rules)
+        for (_, e) in s.of_kind("experiment") {
+            if e.text("feature_flag_key") != s.things[i].fields().text("key") || !is_running(e) { continue }
+            for v in had { if !now_in.any({ x => x.0 == v.0 }) { return .Some("The experiment ${e.text("name")} is running with the variant ${v.0}. End it first.") } }
+        }
+    }
     if kind == "flag" || kind == "cohort" { f.set("version", "${version + 1}") }
     if check_thing(kind, mut f, s, s.things[i].id, sent) is .Some(why) { return .Some(why.clone()) }
     let before = s.things[i].clone()
@@ -372,7 +394,7 @@ priv fn change_it(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -
         }
         drop_flag_config(mut f)
         if draft && is_running(f) { if change_flag(mut s, f.text("feature_flag_key"), "active", "true", now) is .Some(why) { return .Some(why.clone()) } }
-        if wrong_baseline(f, s) is .Some(why) { return .Some(why.clone()) }
+        if (sent.has("excluded_variants") || sent.has("stats_config") || how.all.len() > 0 || (draft && is_running(f))) && wrong_baseline(f, s) is .Some(why) { return .Some(why.clone()) }
     }
     s.things[i].json = f.json()
     s.things[i].touch(now)

@@ -277,7 +277,7 @@ test "flags that need others, parts of an app, and mistakes that would give a fl
         let all = "{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}"
         for (filters, why) in [
             ("{\"groups\":[{\"properties\":[],\"rollout_percentage\":\"ten\"}]}", "rollout_percentage has to be a number"), ("{\"groups\":[{\"properties\":{\"type\":\"AND\",\"values\":[]},\"rollout_percentage\":100}]}", "properties has to be a list"), ("[]", "filters has to be a JSON object"), ("{\"groups\":{}}", "groups has to be a list")
-            ("{\"groups\":[{\"rolout_percentage\":5}]}", "I don't know rolout_percentage"), ("{\"groups\":[],\"multivariant\":{}}", "I don't know multivariant"), ("{\"groups\":[],\"multivariate\":{\"variants\":[{\"key\":\"a\"}]}}", "a rollout_percentage that is a number"), ("{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"op\":\"is_not\",\"value\":\"x\"}]}]}", "I don't know op"), ("{\"groups\":[],\"holdout\":{\"id\":1}}", "exclusion_percentage")
+            ("{\"groups\":[{\"rolout_percentage\":5}]}", "I don't know rolout_percentage"), ("{\"groups\":[],\"multivariant\":{}}", "I don't know multivariant"), ("{\"groups\":[{\"properties\":[]}],\"multivariate\":{\"variants\":[{\"key\":\"a\"}]}}", "a rollout_percentage that is a number"), ("{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"op\":\"is_not\",\"value\":\"x\"}]}]}", "I don't know op"), ("{\"groups\":[],\"holdout\":{\"id\":1}}", "exclusion_percentage")
         ] { assert says_no("feature_flags", s.key, "{\"key\":\"x\",\"filters\":$filters}", why) }
         for (more, why) in [("\"groups\":[{\"rollout_percentage\":5}]", "goes in filters"), ("\"filter\":$all", "goes in filters"), ("\"active\":\"maybe\",\"filters\":$all", "active has to be true or false"), ("\"evaluation_runtime\":\"browser\"", "evaluation_runtime is"), ("\"evaluation_contexts\":\"docs\"", "has to be a list")] { assert says_no("feature_flags", s.key, "{\"key\":\"x\",$more}", why) }
 
@@ -341,7 +341,8 @@ test "cohorts by what people did, and lists that stay as they are" {
         // A fixed list has who fits now, and stays like that.
         let filters = "{\"properties\":{\"type\":\"AND\",\"values\":[{$paid,\"value\":\"performed_event\",$week}]}}"
         assert made_by("cohorts", s.key, "{\"name\":\"list1\",\"is_static\":true,\"filters\":$filters}").contains("\"count\":4,") && made_by("cohorts", s.key, "{\"name\":\"list2\",\"is_static\":true,\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT person_id FROM events WHERE event = 'read'\"}}").contains("\"count\":2,") && made_by("cohorts", s.key, "{\"name\":\"list3\",\"is_static\":true,\"_create_static_person_ids\":[]}").contains("\"count\":0,")
-        assert says_no("cohorts", s.key, "{\"name\":\"list4\",\"is_static\":true}", "Say who is on the list") && says_no("cohorts", s.key, "{\"name\":\"list4\",\"is_static\":true,\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT nope\"}}", "nope")
+        // One without anybody in it can come from PostHog's API, which doesn't say who was.
+        assert made_by("cohorts", s.key, "{\"name\":\"list4\",\"is_static\":true,\"groups\":[],\"filters\":{\"properties\":{}},\"query\":null}").contains("\"count\":0,") && says_no("cohorts", s.key, "{\"name\":\"no\",\"is_static\":true,\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT nope\"}}", "nope")
         assert http.call(.Post, "/e/", "", sent(s.token, "paid", "somebody else", "")).status == 200
         std.sys.Clock.Test.advance(std.time.seconds(120))
         let id = plain((Fields.read(made_by("cohorts", s.key, "{\"name\":\"list5\",\"filters\":$filters}")) ?? Fields {}).raw("id"))
@@ -406,5 +407,58 @@ test "experiments: how long somebody has, and what comes from PostHog" {
         assert says_no("surveys", s.key, "{\"name\":\"x\",\"questions\":[{\"type\":\"open\",\"question\":\"a\"}],\"repeat_until_stopped\":true,\"iteration_frequency_days\":30}", "again after some days")
         // Typing mistakes in questions.
         for (q, why) in [("{\"kind\":\"TrendsQuery\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\",\"property\":[]}]}", ""), ("{\"kind\":\"TrendsQuery\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\",\"property\":[{\"key\":\"plan\",\"value\":\"pro\"}]}]}", "I don't know property"), ("{\"kind\":\"TrendsQuery\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\",\"properties\":[{\"key\":\"plan\",\"value\":\"pro\",\"op\":\"is_not\"}]}]}", "I don't know op"), ("{\"kind\":\"RetentionQuery\",\"retentionFilter\":{\"targetEntity\":{\"id\":\"paid\",\"property\":[1]}}}", "I don't know property")] { assert says_no("query", s.key, "{\"query\":$q}", why) }
+    }
+}
+
+test "what isn't sent stays, and nothing is for everybody by accident" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let me = "Authorization: Bearer ${s.key}\r\n"
+        let api = "/api/projects/1"
+        let pro = "{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\"}],\"rollout_percentage\":100}"
+        let two = "\"multivariate\":{\"variants\":[{\"key\":\"control\",\"rollout_percentage\":100},{\"key\":\"test\",\"rollout_percentage\":0}]}"
+        // Until somebody says for whom, a flag is for nobody.
+        assert made_by("feature_flags", s.key, "{\"key\":\"bare\"}").contains("\"filters\":{\"groups\":[]}") && given(flags_of(s.token, "\"distinct_id\":\"ada\"", ""), "bare") == "off"
+        for (body, why) in [("\"filters\":{}", "Say in groups"), ("\"filters\":{\"groups\":[]}", "Say in groups"), ("\"filters\":{$two}", "Say in groups"), ("\"rollout_percentage\":10", "Say the share in filters"), ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\"}]}]}", "plan needs a value"), ("\"filters\":{\"groups\":[{\"properties\":[{}]}]}", "needs a key")] { assert says_no("feature_flags", s.key, "{\"key\":\"x\",$body}", why) }
+        // Of the conditions, too, only what is sent changes.
+        assert made_by("feature_flags", s.key, "{\"key\":\"pro\",\"filters\":{\"groups\":[$pro],$two,\"payloads\":{\"control\":\"1\"}}}").contains("\"id\":2,")
+        for (body, status) in [
+            ("\"filters\":{}", 200u16), ("\"filters\":null", 400), ("\"filters\":[]", 400), ("\"filters\":{\"groups\":null}", 400), ("\"filters\":{\"payloads\":{\"control\":\"2\"}}", 200), ("\"rollout_percentage\":5", 400), ("\"rollout_percentage\":null,\"name\":\"For pro\"", 200), ("\"archived\":true", 400)
+        ] {
+            let r = http.call(.Patch, "$api/feature_flags/2/", me, "{$body}")
+            if r.status != status { let _ = dbg("$body: ${body_of(r)}") }
+            assert r.status == status && given(flags_of(s.token, "\"distinct_id\":\"ada\"", ""), "pro") == "off" && given(flags_of(s.token, "\"distinct_id\":\"ada\",\"person_properties\":{\"plan\":\"pro\"}", ""), "pro") == "control"
+        }
+        assert get_json("$api/feature_flags/2/", s.key).contains("\"payloads\":{\"control\":\"2\"}")
+        // An archived flag is off, and stays off.
+        for (body, status) in [("\"archived\":true,\"active\":false", 200u16), ("\"active\":true", 400), ("\"name\":\"Old\"", 200), ("\"active\":true,\"archived\":false", 200)] { assert http.call(.Patch, "$api/feature_flags/2/", me, "{$body}").status == status }
+
+        // While an experiment runs, its flag keeps the variants.
+        let same = (Fields.read(get_json("$api/feature_flags/2/", s.key)) ?? Fields {}).raw("filters")
+        for (filters, why) in [("{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}", "is here already"), ("{$two,\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}", "is here already"), (same.replace("\"pro\"", "\"free\""), "a part of everybody"), ("{\"multivariate\":{\"variants\":[{\"key\":\"control\",\"rollout_percentage\":50},{\"key\":\"test\",\"rollout_percentage\":50}]}}", "is here already")] { assert says_no("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"pro\",\"feature_flag\":{\"filters\":$filters}}", why) }
+        assert made_by("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"pro\",\"feature_flag\":{\"filters\":$same,\"ensure_experience_continuity\":false},\"stats_config\":{\"method\":\"bayesian\",\"baseline_variant_key\":\"control\"}}").contains("\"id\":3,")
+        let others = "{\"filters\":{\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":50},{\"key\":\"b\",\"rollout_percentage\":50}]}}}"
+        assert http.call(.Post, "$api/experiments/3/launch/", me, "").status == 200
+        let r = http.call(.Patch, "$api/feature_flags/2/", me, others)
+        assert r.status == 400 && body_of(r).contains("The experiment E is running with the variant control") && http.call(.Patch, "$api/feature_flags/2/", me, "{\"filters\":{\"multivariate\":null}}").status == 400
+        assert http.call(.Patch, "$api/feature_flags/2/", me, "{\"filters\":{\"multivariate\":{\"variants\":[{\"key\":\"control\",\"rollout_percentage\":40},{\"key\":\"test\",\"rollout_percentage\":30},{\"key\":\"more\",\"rollout_percentage\":30}]}}}").status == 200
+        // After that the flag can become another one. The experiment can still be named and put away, and not run without its baseline.
+        assert http.call(.Post, "$api/experiments/3/end/", me, "").status == 200 && http.call(.Patch, "$api/feature_flags/2/", me, others).status == 200
+        assert http.call(.Patch, "$api/experiments/3/", me, "{\"name\":\"Done\"}").status == 200 && http.call(.Post, "$api/experiments/3/ship_variant/", me, "{\"variant_key\":\"b\"}").status == 200
+        assert http.call(.Post, "$api/experiments/3/reset/", me, "").status == 200 && http.call(.Post, "$api/experiments/3/launch/", me, "").status == 400 && http.call(.Post, "$api/experiments/3/archive/", me, "").status == 200 && http.call(.Delete, "$api/experiments/3/", me).status == 204
+
+        // A key can look like the number of another flag.
+        assert made_by("feature_flags", s.key, "{\"key\":\"1\",\"filters\":{\"groups\":[{\"properties\":[]}],$two}}").contains("\"id\":4,") && get_json("$api/feature_flags/1/", s.key).contains("\"key\":\"bare\"")
+        assert made_by("experiments", s.key, "{\"name\":\"F\",\"feature_flag_key\":\"1\"}").contains("\"status\":\"draft\"") && http.call(.Post, "$api/experiments/5/launch/", me, "").status == 200 && get_json("$api/experiments/5/", s.key).contains("\"key\":\"control\"")
+
+        // What somebody takes out of the JSON on a page is gone, and doesn't come back as nothing.
+        assert http.call(.Post, "/flag", signed_in(s.key), "do=save&id=2&key=pro&filters=${encode("{\"groups\":[$pro,$pro]}")}").status == 303 && Desk.read().of_kind("flag")[1].1.raw("filters").contains("\"multivariate\":null")
+        let html = body_of(http.call(.Get, "/flag?id=2", signed_in(s.key)))
+        assert html.contains("<textarea name=\"filters\"") && !html.contains("multivariate") && given(flags_of(s.token, "\"distinct_id\":\"ada\",\"person_properties\":{\"plan\":\"pro\"}", ""), "pro") == "on"
+
+        // A condition of a cohort with a gap in it would be about everybody.
+        for (rule, why) in [("{}", "has a type"), ("{\"type\":\"OR\",\"values\":[]}", "has to have one in it"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\"}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_not\",\"value\":[]}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"value\":null}", "plan needs a value"), ("5", "a JSON object")] { assert says_no("cohorts", s.key, "{\"name\":\"gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},$rule]}}}", why) }
+        assert made_by("cohorts", s.key, "{\"name\":\"no gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"OR\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\",\"value\":\"\"}]}]}}}").contains("\"name\":\"no gap\"")
     }
 }

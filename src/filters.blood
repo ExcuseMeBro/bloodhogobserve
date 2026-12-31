@@ -79,6 +79,8 @@ priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
     let sign = if f.text("operator").len() > 0 { f.text("operator") } else { "exact" }
     if !is_one_of(SIGNS, sign) { return .Err(if sign.starts_with("semver_") { "Only flags can compare versions, and this isn't one." } else { "I don't know the operator $sign." }) }
     if sign == "is_set" || sign == "is_not_set" { return .Ok("$col IS ${if sign == "is_set" { "NOT " } else { "" }}NULL") }
+    // An empty list asks nothing, and without any value something is missing.
+    if f.raw("value").len() == 0 || f.raw("value") == "null" { return .Err("The condition about $key needs a value.") }
     let values = values_of(f)
     let list_sql = std.text.join([quote(v) for v in values], ", ")
     if sign.ends_with("between") {
@@ -117,10 +119,14 @@ priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
 /// A date, or how long ago: `-7d`, `7d`.
 pub fn ago_sql(text: str) -> Option<str> { if When.read(text) is .Some(w) { .Some(w.exact) } else { .None } }
 
-/// A moment in SQL. PostHog begins some questions with the start of its day, and ends them with the end of that day.
-priv struct When { exact: str, start: str, next: str }
+/// A moment in SQL. PostHog begins some questions with the start of its day, and ends them with the end of that day. A
+/// funnel begins at the moment itself, if that is a date.
+priv struct When { exact: str, start: str, next: str, funnel: str }
 
-priv fn When.of(exact: str, unit: str) -> When { When { exact: exact.clone(), start: match unit { "MINUTE" | "" => exact.clone(), "HOUR" => "toStartOfHour($exact)", _ => "toStartOfDay($exact)" }, next: "(toStartOfDay($exact) + INTERVAL 1 DAY)" } }
+priv fn When.of(exact: str, unit: str) -> When {
+    let start = if unit == "HOUR" { "toStartOfHour($exact)" } else { "toStartOfDay($exact)" }
+    When { exact: exact.clone(), start: start.clone(), next: "(toStartOfDay($exact) + INTERVAL 1 DAY)", funnel: if unit.len() == 0 { exact.clone() } else { start } }
+}
 
 priv fn When.ago(n: i64, unit: str) -> When { When.of("(now() - INTERVAL ${if unit == "QUARTER" { n * 3 } else { n }} ${if unit == "QUARTER" { "MONTH" } else { unit }})", unit) }
 
@@ -205,7 +211,7 @@ priv fn behavior_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<
     let then = plain(f.raw("seq_event"))
     if then.len() == 0 { return .Err("Say in seq_event what they did after that.") }
     let seconds: i64 = match f.text("seq_time_interval") { "minute" => 60, "hour" => 3600, "day" => 86_400, "week" => 604_800, "month" => 2_592_000, _ => 31_536_000 }
-    .Ok("person_id IN ($who ($of OR event = ${quote(then)}) AND $days GROUP BY person_id HAVING windowFunnel(${(f.num("seq_time_value") ?? 1.0).to_i64() * seconds})(timestamp, $of, event = ${quote(then)}) = 2)")
+    .Ok("person_id IN ($who ($of OR event = ${quote(then)}) AND timestamp >= ${since.funnel}$end GROUP BY person_id HAVING windowFunnel(${(f.num("seq_time_value") ?? 1.0).to_i64() * seconds})(timestamp, $of, event = ${quote(then)}) = 2)")
 }
 
 /// People who did something in most of the last days, weeks or months: so often in each, in at least `min_periods` of the last

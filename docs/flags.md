@@ -57,5 +57,6 @@ Each answer leads to the person who gave it and, if there is one, to the recordi
 - **A change takes a moment.** A website has it on the next page, and a server SDK when it fetches the rules again. What flags know about people is some seconds old, and with millions of events up to a minute and a half.
 - **Not there:** experiments with ratios, percentiles or retention as a goal, experiments with companies and other groups, experiments that change a page without code, holdouts, surveys that come back after some days, and a history of who changed what. Over the API, Bloodstat refuses these and says why.
 - **Turned off is off for everybody.** An app that asks for a flag that is off, or that isn't there, gets nothing.
-- **What is in use stays.** A cohort that a flag needs can't be deleted, and neither can the flag of an experiment.
+- **What is in use stays.** A cohort that a flag needs can't be deleted, and neither can the flag of an experiment. While an experiment runs, you can't take a variant away.
+- **Over the API** a flag without conditions is for nobody. When you change `filters`, what you leave out stays as it is.
 - **Patterns** in conditions can look ahead with `(?=…)` and ignore capitals with `(?i)`. They can't look back, and don't know classes such as `\p{L}`. Bloodstat refuses those when you save a flag.

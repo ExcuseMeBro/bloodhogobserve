@@ -242,6 +242,7 @@ pub fn flag_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response need
         }
         body = "<fieldset><legend>Who gets it</legend><div class=\"line\"><input name=\"share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${show_num(g.num("rollout_percentage") ?? 100.0)}\" aria-label=\"Percent\" size=\"5\"> % of <select name=\"cohort\" aria-label=\"Cohort\">${choices(cohorts, cohort)}</select> whose</div>${trait_rows(traits)}</fieldset><fieldset><legend>Variants</legend><p class=\"soft\">Leave this empty for a flag that is on or off.</p>$rows</fieldset>${if variants.len() == 0 { "<label class=\"field\">A value for the app, as JSON<input name=\"payload\" value=\"${esc(payload_text(payloads.raw("true")))}\" placeholder=\"{&quot;color&quot;: &quot;red&quot;}\"></label>" } else { "" }}<input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}"
     } else {
+        filters.all.retain({ x => x.1 != "null" })
         body = json_field(f, "Who gets it, as PostHog writes it", filters.json())
     }
     let form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Key, the name in your code<input name=\"key\" required pattern=\"[A-Za-z0-9_\\-]+\" value=\"${esc(f.text("key"))}\" placeholder=\"new-checkout\"${if id.len() == 0 { " autofocus" } else { "" }}></label><label class=\"field\">What it is for<input name=\"name\" value=\"${esc(f.text("name"))}\"></label>$body<div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this flag" } else { "Save" }}</button></div></form>"
@@ -325,7 +326,13 @@ pub fn change_flag_page(req: http.Request, ask: Ask) -> http.Response needs { St
             sent.set("filters", filters.json())
         } else {
             let json = form_value(req, "filters").trim()
-            if !json.starts_with("{") || !is_json(json) { why = "This isn't JSON." } else { sent.set("filters", json.clone()) }
+            if !json.starts_with("{") || !is_json(json) { why = "This isn't JSON." } else {
+                // What somebody took out of the JSON is gone.
+                let typed = Fields.read(json) ?? Fields {}
+                let s = Desk.read()
+                if s.find_thing("flag", id) is .Some(i) { for (k, _) in (Fields.read(s.things[i].fields().raw("filters")) ?? Fields {}).all { if !typed.has(k) { typed.set(k, "null") } } }
+                sent.set("filters", typed.json())
+            }
         }
     }
     if why.len() == 0 { match settle_thing(req, "flag", ask.now, sent, "/flag") { .Ok(r) => return r, .Err(x) => why = x } }

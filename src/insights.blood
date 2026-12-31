@@ -121,7 +121,9 @@ const COUNTS_PEOPLE: str = "I count people here, and not groups."
 priv struct Range { from: i64, to: i64, zone: Zone, now: i64 }
 
 /// The time as PostHog reads it. A question by day, week or month goes on until the end of its last day.
-priv fn range_of(q: Fields, now: i64, days: i64, every: str) -> Range needs { Store, std.sys.Clock } fails { AskError } {
+/// `wide`: a time in the middle of a day, or of an hour if it goes by the hour, stands for all of it. Trends begin like that,
+/// unless `explicitDate` says that they shouldn't.
+priv fn range_of(q: Fields, now: i64, days: i64, every: str, wide: bool) -> Range needs { Store, std.sys.Clock } fails { AskError } {
     let r = part_of_it(q, "dateRange")?
     turn_down(r, [("daysOfWeek", "I can't leave out days of the week."), ("excludeIncompletePeriods", "I can't leave out the period that is still going on. Set date_to instead.")])?
     let zone = Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS)
@@ -131,7 +133,8 @@ priv fn range_of(q: Fields, now: i64, days: i64, every: str) -> Range needs { St
     let t = r.text("date_from")
     if t == "all" { from = zone.local(std.num.max(Store.totals().first, 0)) } else if t.len() > 0 {
         let (x, unit) = time_named(t, here, zone) ?? fail wrong("I can't read '$t' as a time.")
-        from = if unit == "exact" || every == "minute" { x } else { at_of(start_of(x, unit)) }
+        from = if unit == "exact" || every == "minute" { x } else { at_of(start_of(x, if unit == "hour" { "hour" } else { "day" })) }
+        if wide && !r.yes("explicitDate") && (unit == "exact" || !(short || every == "day")) { from = at_of(start_of(from, if short { every } else { "day" })) }
     }
     let to = here
     let how = "day"
@@ -147,7 +150,7 @@ priv fn range_of(q: Fields, now: i64, days: i64, every: str) -> Range needs { St
 }
 
 /// A moment in local time, from `-7d`, `-24h`, `dStart`, `-1mStart`, `mEnd`, `yStart`, `2026-12-31` or a full time. It says also how
-/// exact that is: `exact`, or up to an `hour` or a `day`.
+/// exact that is: `exact`, or up to a `minute`, an `hour` or a `day`.
 priv fn time_named(text: str, now: i64, zone: Zone) -> Option<(i64, str)> {
     let t = text.trim()
     if read_date(std.bytes.of_str(t)) is .Some((ms, zoned)) { return .Some((if zoned { zone.local(ms) } else { ms }, "exact")) }
@@ -173,7 +176,7 @@ priv fn time_named(text: str, now: i64, zone: Zone) -> Option<(i64, str)> {
         'y' | 'Y' => ("year", move_months(now, 0 - n * 12))
         _ => return .None
     }
-    let how = if unit == "hour" || unit == "minute" { "hour" } else { "day" }
+    let how = if unit == "hour" || unit == "minute" { unit.clone() } else { "day" }
     let start = at_of(start_of(moved, unit))
     .Some((match edge { "start" => start, "end" => next_start(start, unit) - 1, _ => moved }, how))
 }
@@ -196,7 +199,7 @@ priv fn time_sql(r: Range) -> str { "timestamp >= '${iso(r.from)}' AND timestamp
 
 /// The time of a question as a condition, for a list of who is in its answer.
 pub fn asked_time(q: Fields, now: i64) -> str needs { Store, std.sys.Clock } {
-    let r: Result<Range, AskError> = try range_of(q, now, 7, "day")
+    let r: Result<Range, AskError> = try range_of(q, now, 7, "day", false)
     match r { .Ok(x) => time_sql(x), .Err(_) => "1 = 1" }
 }
 
@@ -398,10 +401,11 @@ priv fn trends(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std.
     let how = part_of_it(q, "trendsFilter")?
     let show = how.text("display")
     if !is_one_of(WHOLE, show) && !is_one_of(POINTS, show) { fail wrong("I can't make a $show.") }
-    let every = if q.text("interval").len() > 0 { q.text("interval") } else { "day" }
-    let (unit, f): (str, str) = match every { "minute" => ("minute", "toStartOfMinute"), "hour" => ("hour", "toStartOfHour"), "day" => ("day", "toStartOfDay"), "week" => ("week from sunday", "toStartOfWeek"), "month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the interval $every.") }
-    let r = range_of(q, now, 7, every)?
+    // One number for everything goes by the day.
     let whole = is_one_of(WHOLE, show)
+    let every = if q.text("interval").len() > 0 && !whole { q.text("interval") } else { "day" }
+    let (unit, f): (str, str) = match every { "minute" => ("minute", "toStartOfMinute"), "hour" => ("hour", "toStartOfHour"), "day" => ("day", "toStartOfDay"), "week" => ("week from sunday", "toStartOfWeek"), "month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the interval $every.") }
+    let r = range_of(q, now, 7, every, true)?
     let starts: Vec<i64> = []
     let at = at_of(start_of(r.zone.local(r.from), unit))
     while at <= r.zone.local(r.to) {
@@ -604,7 +608,7 @@ priv fn funnels(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std
     if !is_one_of(["", "ordered"], how.text("funnelOrderType")) { fail wrong("I count steps in their order, with anything in between, and not ${how.text("funnelOrderType")}.") }
     let touch = how.text("breakdownAttributionType")
     if !is_one_of(["", "first_touch", "last_touch"], touch) && is_split(q) { fail wrong("Somebody can count for the first value or the last one, and not for ${touch.replace("_", " ")}.") }
-    let r = range_of(q, now, 7, if q.text("interval").len() > 0 { q.text("interval") } else { "day" })?
+    let r = range_of(q, now, 7, if q.text("interval").len() > 0 { q.text("interval") } else { "day" }, false)?
     let n = how.num("funnelWindowInterval") ?? 14.0
     let window = n * (unit_seconds(how.text("funnelWindowIntervalUnit")) ?? fail wrong("I don't know the unit ${how.text("funnelWindowIntervalUnit")}."))
     let steps = series_of(q)?
@@ -700,7 +704,7 @@ priv fn retention(q: Fields, now: i64) -> Insight needs { Store, People, Desk, s
     let (unit, f): (str, str) = match every { "Hour" => ("hour", "toStartOfHour"), "Day" => ("day", "toStartOfDay"), "Week" => ("week from sunday", "toStartOfWeek"), "Month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the period $every.") }
     // How many periods to look ahead, and how many rows: as many, or all that the question names.
     let look = std.num.clamp(round_off(how.num("totalIntervals") ?? 7.0, FAR), 1, 100).to_u64()
-    let r = range_of(q, now, 0, every.ascii_lower_str())?
+    let r = range_of(q, now, 0, every.ascii_lower_str(), false)?
     let last = at_of(start_of(r.zone.local(r.to), unit))
     let starts: Vec<i64> = [last]
     if (Fields.read(q.raw("dateRange")) ?? Fields {}).text("date_from").len() > 0 {
@@ -815,7 +819,7 @@ pub fn insight_results(i: Insight, q: Fields, now: i64) -> str needs { Store, st
     match i {
         .Trends { starts, every, lines, .. } => {
             let zone = Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS)
-            let r: Result<Range, AskError> = try range_of(q, now, 7, every)
+            let r: Result<Range, AskError> = try range_of(q, now, 7, every, true)
             let (from, to): (i64, i64) = match r { .Ok(x) => (zone.local(x.from), zone.local(x.to)), .Err(_) => (0, now) }
             let days = std.text.join([js(point_names(t, every, from, to).0) for t in starts], ",")
             let labels = std.text.join([js(point_names(t, every, from, to).1) for t in starts], ",")

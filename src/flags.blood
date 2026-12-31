@@ -601,6 +601,7 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     if wrong_kind(f, [("active", "yes or no"), ("archived", "yes or no"), ("ensure_experience_continuity", "yes or no"), ("evaluation_contexts", "list"), ("evaluation_tags", "list"), ("filters", "object"), ("rollout_percentage", "number")]) is .Some(why) { return .Some(why.clone()) }
     if !is_one_of(["", "all", "client", "server"], f.text("evaluation_runtime")) { return .Some("evaluation_runtime is all, client or server.") }
     if !is_one_of(["", "distinct_id", "device_id"], f.text("bucketing_identifier")) { return .Some("bucketing_identifier is distinct_id or device_id.") }
+    if f.yes("archived") && f.raw("active") != "false" { return .Some("An archived flag has to be off.") }
     if !whole { return .None }
     for name in ["filter", "groups", "properties", "conditions", "variants", "multivariate", "payloads"] { if says(f, name) { return .Some("I don't know $name in a flag. Who gets it goes in filters.") } }
     let filters = Fields.read(f.raw("filters")) ?? Fields {}
@@ -609,11 +610,11 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     if wrong_kind(filters, [("groups", "list"), ("multivariate", "object"), ("payloads", "object"), ("aggregation_group_type_index", "number"), ("feature_enrollment", "yes or no"), ("early_exit", "yes or no"), ("holdout", "object")]) is .Some(why) { return .Some(why.clone()) }
     if filters.raw("holdout").starts_with("{") && (Fields.read(filters.raw("holdout")) ?? Fields {}).num("exclusion_percentage") is .None { return .Some("A holdout needs an id and an exclusion_percentage.") }
     if !filters.raw("groups").starts_with("[") {
-        // With a mistake in the name of this field, a flag would be for everybody.
-        if filters.all.len() > 0 { return .Some("Say in groups who gets it, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 100}]}.") }
-        // The oldest form of a flag has a percentage and no conditions.
-        filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":${if f.num("rollout_percentage") is .Some(n) { show_num(n) } else { "100" }}}]")
+        if f.has("filters") { return .Some("Say in groups who gets it, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 100}]}.") }
+        // Until somebody says for whom it is, a flag is for nobody.
+        filters.set("groups", "[]")
     }
+    if id == 0 && f.has("filters") && list_of(filters.raw("groups")).len() == 0 { return .Some("Say in groups who gets it, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 100}]}.") }
     let groups: Vec<str> = []
     for g in list_of(filters.raw("groups")) {
         let c = Fields.read(g) ?? return .Some("A condition has to be a JSON object.")
@@ -682,6 +683,7 @@ priv fn check_condition(raw: str, s: Settings, own: u64) -> Option<str> {
         kind => return .Some("I can't ask about $kind. A condition is about a person, a group, a cohort or another flag.")
     }
     if sign.len() > 0 && !is_one_of(SIGNS, sign) && !is_one_of(VERSION_SIGNS, sign) { return .Some("I don't know the operator $sign.") }
+    if (q.raw("value").len() == 0 || q.raw("value") == "null") && !is_one_of(["is_set", "is_not_set"], sign) { return .Some("The condition about $key needs a value.") }
     let want = values_of(q)
     for w in want {
         let n: Option<f64> = try std.num.parse_f64(w)
