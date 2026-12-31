@@ -23,7 +23,7 @@ const files = [
 for (const name of ['array', 'lazy-recorder', 'exception-autocapture', 'web-vitals', 'web-vitals-with-attribution', 'dead-clicks-autocapture', 'surveys'])
   files.push([`sdk/${name}.js`, 'text/javascript; charset=utf-8', fs.readFileSync(path.join(sdk, 'dist', name + '.js')).toString().replace(/\n\/\/# sourceMappingURL=.*\s*$/, '\n')]);
 
-const literal = b => { let s = ''; for (const c of b) s += c === 34 ? '\\"' : c === 92 ? '\\\\' : c >= 32 && c < 127 ? String.fromCharCode(c) : '\\x' + c.toString(16).padStart(2, '0'); return s; };
+const literal = b => { let s = ''; for (const c of b) s += c === 34 ? '\\"' : c === 92 ? '\\\\' : c >= 32 && c < 127 && c !== 36 ? String.fromCharCode(c) : '\\x' + c.toString(16).padStart(2, '0'); return s; };
 let out = `/// Made by tools/assets.mjs from web/ and posthog-js ${version}. Don't edit this file.\nnamespace bloodstat\n\npub const SDK_VERSION: str = "${version}"\n\n/// The name, drawn in Gabarito.\npub const NAME_PATH: str = "${fs.readFileSync(web('wordmark.txt'), 'utf8').trim()}"\n\n`, table = '', total = 0;
 const hash = crypto.createHash('sha256');
 // Zopfli takes a second for each file, and makes the same gzip a few percent smaller.
