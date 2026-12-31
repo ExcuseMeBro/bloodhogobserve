@@ -339,9 +339,16 @@ try:
     for more in (['--data', folder + '/other', '--postgres', url], ['demo', '--events', '1000', '--data', folder + '/demo']):
         with open(folder + '/second', 'w') as out:
             q = subprocess.Popen([binary, *more, '--port', str(port)], stdout=out, stderr=subprocess.STDOUT, env={**os.environ, 'BLOODSTAT_POSTGRES': url})
-            time.sleep(4)
+            for _ in range(600):
+                try:
+                    c = http.client.HTTPConnection('127.0.0.1', port)
+                    c.request('GET', '/health')
+                    c.getresponse().read()
+                    break
+                except OSError: time.sleep(.05)
+            time.sleep(2.5)
             q.terminate()
-            assert q.wait() == 0
+            assert q.wait() == 0, open(folder + '/second').read()
         assert ('the copy of another Bloodstat' in open(folder + '/second').read()) == (more[0] != 'demo')
     assert was == sql('SELECT count(*) FROM bloodstat_events') + sql("SELECT body->>'token' FROM bloodstat_settings")
     assert 'test-password' not in output, 'the Postgres password was printed'
