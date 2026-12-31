@@ -58,10 +58,11 @@ test "every page shows, and what visitors type stays text" {
         ] { assert http.call(.Post, "/e/", "", e).status == 200 }
         let snap = "[{\"event\":\"$$snapshot\",\"properties\":{\"token\":\"${s.token}\",\"distinct_id\":$json,\"$$session_id\":\"s1\",\"$$snapshot_data\":[{\"type\":4,\"data\":{\"href\":$json},\"timestamp\":1000}]}}]"
         assert http.call(.Post, "/s/", "", snap).status == 200
-        s.charts.push(Chart { title: evil.clone(), sql: "SELECT ${quote(evil)}" })
-        s.charts.push(Chart { title: "bad", sql: evil.clone(), kind: "line" })
-        s.old_tokens.push(evil.clone())
-        Desk.write(s)?
+        change_desk({ mut s =>
+            let _ = s.add_chart(Chart { title: evil.clone(), sql: "SELECT ${quote(evil)}" })
+            let _ = s.add_chart(Chart { title: "bad", sql: evil.clone(), kind: "line" })
+            s.old_tokens.push(evil.clone())
+        })?
         let me = signed_in(s.key)
         let issue = ask("SELECT properties.$$issue FROM events WHERE event = '$$exception'", 1)?.rows[0][0].show()
         let pages = PAGES_ALL.to_vec()
@@ -90,7 +91,7 @@ test "buttons" {
         assert http.call(.Post, "/batch/", "", "{\"api_key\":\"phc_old\",\"batch\":[{\"event\":\"a\",\"distinct_id\":\"b\"}]}").status == 401
         assert http.call(.Post, "/chart", me, "title=Orders&kind=number&sql=SELECT+count()+FROM+events").status == 303
         assert body_of(http.call(.Get, "/", me)).contains("Orders")
-        assert http.call(.Post, "/chart", me, "remove=0").status == 303 && Desk.read().charts.len() == 0
+        assert http.call(.Post, "/chart", me, "remove=1").status == 303 && Desk.read().charts.len() == 0
         assert http.call(.Post, "/error?id=x", me, "id=x&do=solve").status == 303 && Desk.read().solved.len() == 1
         assert http.call(.Post, "/error?id=x", me, "id=x&do=ignore").status == 303 && Desk.read().ignored == ["x"] && Desk.read().solved.len() == 0
     }
@@ -174,7 +175,8 @@ test "charts count everybody once and leave nothing out" {
         for (at, set) in [(3i64, "\"$$set\":{\"plan\":\"pro\"}"), (1, "\"$$set\":{\"plan\":\"free\",\"name\":\"Ada\"},\"$$set_once\":{\"from\":\"google\",\"gclid\":null}"), (2, "\"$$set_once\":{\"from\":\"twitter\",\"via\":\"ad\"}"), (4, "\"$$unset\":[\"via\"]")] {
             let _ = Store.add("{\"api_key\":\"phc_a\",\"event\":\"$$set\",\"distinct_id\":\"c\",\"timestamp\":${now + at * 1000},\"properties\":{$set}}", Arrival { now, tokens: ["phc_a"] }, false)?
         }
-        assert told_about("distinct_id = 'c'", now) == "{\"from\":\"google\",\"plan\":\"pro\",\"name\":\"Ada\"}"
+        let c = person_with("c") ?? 99
+        assert (told([c])?.get_cloned(c) ?? "") == "{\"from\":\"google\",\"plan\":\"pro\",\"name\":\"Ada\"}"
         let row = ask("SELECT any(person.properties.from), any(person.properties.plan), any(person.properties.via), any(person.properties.name) FROM events WHERE distinct_id = 'c'", now)?.rows[0].clone()
         assert [v.show() for v in row] == ["google", "pro", "", "Ada"]
     }
@@ -205,9 +207,9 @@ test "the API of PostHog" {
 
         // Events, a page at a time, and one by its id
         let first = get_json("$api/events/?limit=2&event=%24pageview", key)
-        assert first.starts_with("{\"next\":null,\"previous\":null,\"results\":[{\"id\":\"") && first.contains("\"distinct_id\":\"bo\"") && first.contains("\"timestamp\":\"2026-10-01T10:00:00.000Z\"")
+        assert first.starts_with("{\"next\":null,\"results\":[{\"id\":\"") && first.contains("\"distinct_id\":\"bo\"") && first.contains("\"timestamp\":\"2026-10-01T10:00:00.000Z\"")
         let page = get_json("$api/events/?limit=3&after=2026-10-01T10:00:00Z", key)
-        assert page.contains("\"next\":\"https://stats.example/api/projects/1/events/?after=2026-10-01T10:00:00Z&limit=3&offset=3\"") && page.contains("no mirror") && !page.contains("Firefox")
+        assert page.contains("\"next\":\"https://stats.example/api/projects/1/events/?after=2026-10-01T10:00:00Z&limit=3&cursor=1791025200000_") && page.contains("no mirror") && !page.contains("Firefox")
         let one = get_json("$api/events/01a1c93b-9888-731f-8b27-3bb52b454142/", key)
         assert one.contains("\"elements_chain\":\"a:href=\\\"x\\\"\"") && one.contains("\"person\":{\"is_identified\":true,\"distinct_ids\":[\"v1\"],\"properties\":{\"from\":\"google\",\"email\":\"ada@shop.example\",\"plan\":\"pro\"}}")
         assert http.call(.Get, "$api/events/01a1c93b-9888-731f-8b27-3bb52b454149/", me).status == 404
@@ -215,9 +217,31 @@ test "the API of PostHog" {
             ("[{\"key\":\"$$browser\",\"value\":[\"Chrome\",\"Safari\"],\"operator\":\"exact\",\"type\":\"event\"}]", 2u64)
             ("[{\"key\":\"$$browser\",\"value\":\"fire\",\"operator\":\"icontains\"}]", 1)
             ("[{\"key\":\"amount\",\"value\":10,\"operator\":\"gt\"}]", 1)
+            ("[{\"key\":\"$$browser\",\"value\":[\"nope\",\"saf\",\"fire\"],\"operator\":\"icontains\"}]", 2)
+            ("[{\"key\":\"$$browser\",\"value\":[\"saf\",\"fire\"],\"operator\":\"not_icontains\"}]", 5)
+            ("[{\"key\":\"$$browser\",\"value\":[\"^Z\",\"^S\"],\"operator\":\"regex\"}]", 1)
+            ("[{\"key\":\"$$browser\",\"value\":\"^S\",\"operator\":\"not_regex\"}]", 6)
+            ("[{\"key\":\"$$browser\",\"value\":[],\"operator\":\"exact\"}]", 7)
             ("{\"type\":\"AND\",\"values\":[{\"key\":\"plan\",\"value\":\"pro\",\"type\":\"person\"},{\"key\":\"amount\",\"operator\":\"is_set\"}]}", 2)
         ] { assert get_json("$api/events/?properties=${encode(filters)}", key).split("\"elements_chain\"").len() == n + 1 }
         for bad in ["after=soon", "properties=x", "properties=${encode("[{\"key\":\"a\",\"operator\":\"sounds_like\"}]")}", "where=${encode("[\"evnt = 1\"]")}"] { assert http.call(.Get, "$api/events/?$bad", me).status == 400 }
+
+        // Pages of events with the same time have each event once, also when new ones come in between.
+        let many: Vec<str> = []
+        for i in 0..25u64 { many.push("{\"event\":\"same\",\"distinct_id\":\"bo\",\"timestamp\":\"2026-10-05T10:00:00.000Z\"}") }
+        assert http.call(.Post, "/batch/", "", "{\"api_key\":\"${s.token}\",\"batch\":[${std.text.join(many, ",")}]}").status == 200
+        let ids: Vec<str> = []
+        let path = "$api/events/?event=same&limit=4"
+        while path.len() > 0 {
+            let page = get_json(path, key)
+            for part in page.split("{\"id\":\"") { if part.starts_with("01") { ids.push(part.split("\"")[0].clone()) } }
+            path = if page.starts_with("{\"next\":\"") { page.split("\"")[3].split("stats.example")[1].clone() } else { "" }
+            assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"same\",\"distinct_id\":\"bo\",\"timestamp\":\"2026-10-06T10:00:00.000Z\"}").status == 200
+        }
+        let seen: Set<str> = Set.new()
+        for id in ids { let _ = seen.insert(id.clone()) }
+        assert ids.len() == 25 && seen.len() == 25
+        for bad in ["x", "5", "5_", "-1_a", "99999999999999999999_a", "5_'"] { assert http.call(.Get, "$api/events/?cursor=$bad", me).status < 500 }
 
         // People
         let people = get_json("$api/persons/", key)
@@ -228,6 +252,22 @@ test "the API of PostHog" {
         assert get_json("$api/persons/$uuid/", key).contains("ada@shop.example")
         assert get_json("$api/persons/?search=SHOP", key).starts_with("{\"count\":1,") && get_json("$api/persons/?email=nobody", key).starts_with("{\"count\":0,")
         assert http.call(.Get, "$api/persons/99/", me).status == 404
+
+        // Null empties a property, an id that is somebody else's isn't shown, and a type of group keeps its number.
+        for e in [
+            r#""event":"$set","distinct_id":"ada","timestamp":"2026-10-07T10:00:00.000Z","properties":{"$set":{"plan":null,"never":null,"size":3}}"#
+            r#""event":"$identify","distinct_id":"cy","timestamp":"2026-10-07T10:00:00.000Z","properties":{"$anon_distinct_id":"v1"}"#
+            r#""event":"$groupidentify","distinct_id":"ada","timestamp":"2026-01-01T12:00:00.000Z","properties":{"$group_type":"area","$group_key":"north","$group_set":{"a":1}}"#
+            r#""event":"$groupidentify","distinct_id":"ada","timestamp":"2026-10-08T12:00:00.000Z","properties":{"$group_type":"company","$group_key":"acme","$group_set":{"city":null}}"#
+        ] {
+            assert get_json("$api/groups_types/", key).starts_with("[{\"group_type\":\"company\",\"group_type_index\":0")
+            assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",$e}").status == 200
+        }
+        assert get_json("$api/persons/?distinct_id=ada", key).contains("\"properties\":{\"from\":\"google\",\"email\":\"ada@shop.example\",\"plan\":null,\"size\":3}")
+        assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":\"SELECT DISTINCT person.properties.plan, person.properties.size FROM events WHERE distinct_id = 'ada'\"}")).contains("\"results\":[[null,3]]")
+        assert get_json("$api/persons/?distinct_id=cy", key).contains("\"distinct_ids\":[\"cy\"]")
+        assert get_json("$api/groups_types/", key).contains("{\"group_type\":\"area\",\"group_type_index\":1") && get_json("$api/groups/find?group_type_index=1&group_key=north", key).contains("\"a\":1")
+        assert get_json("$api/groups/find?group_type_index=0&group_key=acme", key).contains("\"group_properties\":{\"seats\":7,\"city\":null}")
 
         // Errors can be read and dealt with
         let issues = get_json("$api/error_tracking/issues/", key)
@@ -250,7 +290,6 @@ test "the API of PostHog" {
 
         // Groups, names, and the project itself
         assert get_json("$api/groups_types/", key).starts_with("[{\"group_type\":\"company\",\"group_type_index\":0")
-        assert get_json("$api/groups/find?group_type_index=0&group_key=acme", key).contains("\"group_properties\":{\"seats\":7,\"city\":\"Hoorn\"}")
         assert get_json("$api/event_definitions/?search=pa", key).starts_with("{\"count\":2,") && get_json("$api/property_definitions/?search=amount", key).contains("\"property_type\":\"Numeric\"")
         assert get_json("/api/projects/@current/", key).contains("\"api_token\":\"${s.token}\"") && get_json("/api/users/@me/", key).contains("\"team\":{\"id\":1")
         for path in ["/api/feature_flag/local_evaluation?token=x", "/flags/definitions?token=x&send_cohorts"] { assert get_json(path, key) == "{\"flags\":[],\"group_type_mapping\":{},\"cohorts\":{}}" }
@@ -260,6 +299,18 @@ test "the API of PostHog" {
         let q = "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event, count() FROM events WHERE event = {e} GROUP BY event\",\"values\":{\"e\":\"paid\"}}}"
         assert body_of(http.call(.Post, "/api/environments/7/query/", me, q)).starts_with("{\"columns\":[\"event\",\"count()\"],\"results\":[[\"paid\",1]],\"types\":[[\"event\",\"String\"],[\"count()\",\"Float64\"]]")
         assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"TrendsQuery\"}}")).contains("I only answer queries of the kind HogQLQuery")
+        // A value is only ever a value: what looks like another name in it, or in quotes, stays text.
+        for (sql, values, want) in [
+            ("SELECT {a}, {b}", "{\"a\":\"{b}\",\"b\":\" OR '1\"}", "[[\"{b}\",\" OR '1\"]]")
+            ("SELECT '{a}', { a } -- don't {a}", "{\"a\":5}", "[[\"{a}\",5]]")
+            ("SELECT count() FROM events WHERE event IN {e}", "{\"e\":[\"paid\",\"$$groupidentify\"]}", "[[5]]")
+            ("SELECT count() FROM events WHERE event IN {e}", "{\"e\":[]}", "[[0]]")
+            ("SELECT {a}", "{\"a\":null}", "[[null]]")
+        ] {
+            let r = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"query\":${std.json.encode(sql)},\"values\":$values}}"))
+            assert r.contains("\"results\":$want")
+        }
+        assert http.call(.Post, "$api/query/", me, "{\"query\":{\"query\":\"SELECT {a}\",\"values\":{\"a\":{\"b\":1}}}}").status == 400
     }
 }
 

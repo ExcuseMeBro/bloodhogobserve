@@ -117,6 +117,18 @@ test "events beside a list, without a person, and with odd numbers" {
     }
 }
 
+test "a visit is text, and an error always has an issue" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let r = t.read(r#"{"api_key":"phc_a","batch":[{"event":"a","distinct_id":"b","properties":{"$session_id":5}},{"event":"a","distinct_id":"b","properties":{"$session_id":"5"}},{"event":"a","distinct_id":"b","properties":{"$session_id":[1]}},{"event":"a","distinct_id":"b","properties":{"$session_id":true}},{"event":"a","distinct_id":"b","properties":{"$session_id":{}}},{"event":"a","distinct_id":"b","properties":{"$session_id":""}}]}"#, at(5000), false)?
+        assert r.events == 6 && t.cols[COL_SESSION].codes[0] == t.cols[COL_SESSION].codes[1] && t.cols[COL_SESSION].codes[2] == 0 && t.cols[COL_SESSION].codes[4] == 0
+        assert t.cols[COL_SESSION].numbers.len() == t.cols[COL_SESSION].dict.len()
+        let _ = t.read(r#"{"api_key":"phc_a","batch":[{"properties":{"$exception_type":"Oops","$exception_message":"no 7"},"event":"$exception","distinct_id":"b"},{"event":"$exception","distinct_id":"b"},{"event":"$exception","distinct_id":"b","properties":{"$exception_list":null}},{"event":"$exception","distinct_id":"b","properties":{"$exception_list":[]}},{"event":"$exception","distinct_id":"b","properties":{"$exception_list":7}}]}"#, at(5000), false)?
+        assert text_at(t, "$$issue_type", 6) == "Oops" && text_at(t, "$$issue_message", 6) == "no 7" && text_at(t, "$$issue", 6).len() == 16
+        for r in 7..11u64 { assert text_at(t, "$$issue_type", r) == "Error" && text_at(t, "$$issue", r) == text_at(t, "$$issue", 7) }
+    }
+}
+
 test "a file from the past keeps its times" {
     provide { People.Memory } {
         let t = Hot.new(5)

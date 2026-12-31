@@ -1,6 +1,6 @@
 # <img align="absmiddle" width="40" alt="" src="web/icon.svg"> Bloodstat
 
-> The PostHog alternative that is one 1.8 MB program. Written in [Blood](https://blood-lang.org), and 100% open source.
+> The PostHog alternative that is one 1.9 MB program. Written in [Blood](https://blood-lang.org), and 100% open source.
 
 - Switch from PostHog by changing 2 lines.
 - See page views, clicks and your own events as they come in.
@@ -29,7 +29,7 @@ Bloodstat answers the same questions about the same 10 million events over 80x f
 
 | | Bloodstat | PostHog on your own server |
 | --- | --- | --- |
-| Download | **1.2 MB** | 7.1 GB |
+| Download | **1.3 MB** | 7.1 GB |
 | Runs as | **1 process** | 50 containers |
 | Memory when nothing happens | **4 MB** | 10.8 GB |
 | Events a second, until you can count them | **570,000** | 1,100 |
@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/ogentoai/bloodstat/main/install.sh 
 
 This opens a made-up shop for vampire hunters, with 300,000 events to look around in. To count your own, run `./bloodstat`.
 
-It runs on Macs with Apple silicon and macOS 15, and on Linux with glibc 2.34, such as Ubuntu 22.04 and Debian 12, or newer. For a real website, follow the [server guide](docs/server.md). There is a [Dockerfile](Dockerfile) too.
+It runs on Macs with Apple silicon and macOS 15, and on Linux with glibc 2.34, such as Ubuntu 22.04 and Debian 12, or newer. On Linux it is up to 2.2 MB. For a real website, follow the [server guide](docs/server.md). There is a [Dockerfile](Dockerfile) too.
 
 > **Bloodstat is new.** Version 0.2.0 came out on 31 December 2026, and Blood itself is still in early development. Nobody from outside has checked its security yet. Let it count next to what you have for a while, and keep secrets out of your events.
 

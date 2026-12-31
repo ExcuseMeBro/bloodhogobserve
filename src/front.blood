@@ -170,7 +170,7 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
                 }
                 .Err(AddError.Upload(.WrongToken)) => http.Response.json(401, Refusal { detail: "This token is unknown here. The right one is on the page Set up." })
                 .Err(AddError.Upload(.TooMany)) => http.Response.json(413, Refusal { detail: "One request can have at most 65,000 events, with 5,000 different properties." })
-                .Err(AddError.Upload(.Malformed)) => http.Response.json(400, Refusal { detail: "This isn't JSON that an SDK sends." })
+                .Err(AddError.Upload(.Malformed | .NoId)) => http.Response.json(400, Refusal { detail: "This isn't JSON that an SDK sends." })
                 .Err(AddError.Disk(_)) => http.Response.json(503, Refusal { detail: "The disk didn't take it. Try again." }).with_added_header("Retry-After", "5")
             }
         }
@@ -183,7 +183,7 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
                 http.Response.json(200, Done { status: "Ok" })
             } catch {
                 BadUpload.WrongToken => http.Response.status(401)
-                BadUpload.Malformed | BadUpload.TooMany => http.Response.status(400)
+                BadUpload.Malformed | BadUpload.TooMany | BadUpload.NoId => http.Response.status(400)
                 std.sys.IoError { .. } => http.Response.status(503)
             }
         }

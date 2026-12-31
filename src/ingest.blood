@@ -14,6 +14,8 @@ pub struct Arrival {
     pub trusted: bool = false
     /// It is from a file. The times in it are right, and one that can't be read is a mistake.
     pub past: bool = false
+    /// Refuse it if an event in it has no id.
+    pub ids: bool = false
 }
 
 pub struct Added {
@@ -37,6 +39,8 @@ pub enum BadUpload {
     WrongToken,
     /// It has more events than one request may have.
     TooMany,
+    /// An event has no id, and this time that matters.
+    NoId,
 }
 
 /// The most JSON that one request can have, after unzipping.
@@ -84,6 +88,9 @@ priv struct Row {
     named: bool = false
     person: bool = false
     has_uuid: bool = false
+    /// It is an error, and it says which one.
+    failed: bool = false
+    trouble: bool = false
     anon: Vec<u8> = []
     alias: Vec<u8> = []
 }
@@ -206,6 +213,7 @@ priv fn read_object(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, a: Arriva
                 let s = p.read_str_bytes(mut e.scratch)?
                 let _ = t.put(COL_EVENT, TAG_STR, cut(s, 200))
                 row.named = true
+                row.failed = std.bytes.eq(s, "$$exception")
             }
             .Person => {
                 open_row(mut t, mut row)
@@ -246,7 +254,7 @@ priv fn read_object(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, a: Arriva
             _ => p.skip_value()?
         }
     }
-    if row.open { close_row(mut t, mut e, row, a) }
+    if row.open { close_row(mut t, mut e, row, a)? }
 }
 
 @derive(Copy)
@@ -283,7 +291,7 @@ priv fn drop_row(mut t: Hot, mut e: Envelope, row: Row) {
     while e.exact.len() > 0 && e.exact[e.exact.len() - 1].0 >= row.at { e.exact.truncate(e.exact.len() - 1) }
 }
 
-priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { People } {
+priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { People } fails { BadUpload } {
     let r = t.rows() - 1
     // An event needs a name and someone who did it. `$set` without a name comes from `/engage`.
     if !row.person {
@@ -292,7 +300,13 @@ priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { Peo
     }
     if !row.named { let _ = t.put(COL_EVENT, TAG_STR, "$$set") }
     if !row.timed { e.exact.push((r, a.now)) }
+    // Older SDKs only send a type and a message, and some apps send nothing at all.
+    if row.failed && !row.trouble {
+        let kind = t.text_at(r, "$$exception_type")
+        put_issue(mut t, if kind.len() > 0 { kind } else { "Error" }, t.text_at(r, "$$exception_message"), "", std.hash.WyHash.new(9))
+    }
     if !row.has_uuid {
+        if a.ids { fail BadUpload.NoId }
         // When it came, the table it is in, and a number. After a restart it gets the same id again.
         t.made += 1
         let h = std.hash.mix64(t.salt ^ t.made)
@@ -324,9 +338,15 @@ priv fn read_properties(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, mut r
         let col = t.column(prev, key)
         if t.cols.len() > MAX_COLUMNS || t.over { fail BadUpload.TooMany }
         prev = col
-        if col == COL_SESSION && kind is .Str {
-            let s = p.read_str_bytes(mut e.scratch)?
-            put_session(mut t, s)
+        if col == COL_SESSION {
+            // Every value in this column has a number, so a visit is always text here, whatever was sent.
+            if kind is .Str {
+                let s = p.read_str_bytes(mut e.scratch)?
+                put_session(mut t, s)
+            } else if kind is .Number {
+                let raw = p.read_raw()?
+                put_session(mut t, raw)
+            } else { p.skip_value()? }
             continue
         }
         match t.cols[col].role {
@@ -367,6 +387,7 @@ priv fn read_properties(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, mut r
                 let raw = p.read_raw()?
                 let _ = t.put(col, TAG_JSON, raw)
                 put_trouble(mut t, raw)
+                row.trouble = true
                 continue
             }
             .Merge => {}

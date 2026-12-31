@@ -2,7 +2,7 @@
 /// It is one small JSON file.
 namespace bloodstat
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 pub struct Chart {
     pub title: str
     pub sql: str
@@ -23,10 +23,10 @@ pub fn is_one_of(list: [str], x: str) -> bool {
 }
 
 /// An issue that somebody dealt with, and when.
-@derive(std.Json)
+@derive(std.Json, Eq)
 pub struct Solved { pub id: str, pub at: i64 }
 
-@derive(std.Json)
+@derive(std.Json, Eq)
 pub struct Settings {
     /// The token this server made for SDKs.
     pub token: str = ""
@@ -36,15 +36,37 @@ pub struct Settings {
     pub key: str = ""
     pub record: bool = true
     pub charts: Vec<Chart> = []
+    /// The highest number that a chart ever had, so that a new one doesn't get the number of one that is gone.
+    pub last_chart: u64 = 0
     pub solved: Vec<Solved> = []
     /// Issues that nobody wants to hear about.
     pub ignored: Vec<str> = []
+    /// The types of groups, such as `company`. Their places here are their numbers in the API.
+    pub groups: Vec<str> = []
 }
 
 pub shareable service Desk {
     fn read() -> Settings
-    /// Saves other settings.
-    fn write(s: Settings) fails { std.sys.IoError }
+    /// Saves other settings, unless somebody changed `was` in the meantime.
+    fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError }
+}
+
+/// Changes the settings. If somebody else was faster, `f` gets what they made of it, so nothing gets lost.
+pub fn change_desk<R>(f: (mut Settings) -> R) -> R needs { Desk } fails { std.sys.IoError } {
+    loop {
+        let was = Desk.read()
+        let s = was.clone()
+        let r = f(mut s)
+        if s == was || Desk.swap(was, s)? { return r }
+    }
+}
+
+/// Adds a chart, and gives it a number that no other one has or had.
+pub fn Settings.add_chart(mut s: Settings, move c: Chart) -> u64 {
+    s.last_chart += 1
+    c.id = s.last_chart
+    s.charts.push(move c)
+    s.last_chart
 }
 
 /// A random name with this many letters and digits.
@@ -71,14 +93,15 @@ priv fn open_desk(dir: str) -> Shared<Mutex<Settings>> needs { std.sys.Fs, std.s
     std.sync.Shared.new_mutex<Settings>(move s)
 }
 
-/// Gives every new chart a number that no other one has.
+/// Gives a number to the charts of older versions, which had none.
 priv fn number_charts(mut s: Settings) {
-    let last: u64 = 0
+    let last = s.last_chart
     for c in s.charts { last = std.num.max(last, c.id) }
     for c in mut s.charts { if c.id == 0 {
         last += 1
         c.id = last
     } }
+    s.last_chart = last
 }
 
 priv fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -89,11 +112,15 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
     let settings: Shared<Mutex<Settings>> = open_desk(dir)?
 
     fn read() -> Settings { std.sync.Shared.with_mutex(settings, { s => s.clone() }) }
-    fn write(s: Settings) fails { std.sys.IoError } {
+    fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError } {
         let done = std.sync.Shared.with_mutex(settings, { mut now =>
-            now = s.clone()
-            number_charts(mut now)
-            try save_settings(dir, now)
+            let r: Result<bool, std.sys.IoError> = try {
+                let mine = now == was
+                if mine { save_settings(dir, s)? }
+                mine
+            }
+            if r == .Ok(true) { now = s.clone() }
+            r
         })
         done?
     }
@@ -107,13 +134,21 @@ test "the desk remembers, and makes a token and a key the first time" {
             let s = Desk.read()
             assert s.token.starts_with("phc_") && s.token.len() == 44 && s.key.starts_with("key_") && s.key.len() == 36
             key = s.key.clone()
-            s.charts.push(Chart { title: "Orders", sql: "SELECT 1" })
-            s.solved.push(Solved { id: "ab", at: 5 })
-            Desk.write(s)?
+            let id = change_desk({ mut s =>
+                s.solved.push(Solved { id: "ab", at: 5 })
+                s.add_chart(Chart { title: "Orders", sql: "SELECT 1" })
+            })?
+            assert id == 1
+            // Somebody else was faster, so this doesn't count.
+            s.record = false
+            assert !Desk.swap(Settings {}, s)? && Desk.read().record
         }
         provide { Desk.Disk("/d") } {
             let s = Desk.read()
             assert s.key == key && s.charts[0].title == "Orders" && s.solved[0].at == 5
+            // The number of a chart that is gone stays free.
+            change_desk({ mut s => s.charts = [] })?
+            assert change_desk({ mut s => s.add_chart(Chart { title: "Visits", sql: "SELECT 2" }) })? == 2 && Desk.read().charts.len() == 1
         }
     }
 }

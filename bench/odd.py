@@ -1,5 +1,6 @@
 """Sends requests that no SDK would send, and checks that the server refuses them and goes on: python3 bench/odd.py ./bloodstat"""
 import atexit, gzip, json, os, re, shutil, subprocess, sys, tempfile, time, http.client
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 port, folder = int(os.environ.get('PORT', 7872)), tempfile.mkdtemp()
 server = subprocess.Popen([sys.argv[1], '--data', folder + '/data', '--port', str(port)], stdout=open(folder + '/out', 'w'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODSTAT_KEY': 'key_odd'})
@@ -58,6 +59,24 @@ for path in ['events/?limit=99999999999999999999&offset=-1', 'events/?limit=1000
     if t > 2: check('it took ' + str(round(t, 1)) + ' s', 'slow', 'fast')
 for path, method, body in [('insights/', 'POST', b''), ('insights/', 'POST', b'{"name":7,"query":[]}'), ('insights/', 'POST', b'{"name":"x","query":{"source":' + deep(100_000) + b'}}'), ('insights/1/', 'PATCH', b'nope'), ('insights/1/', 'DELETE', b''), ('error_tracking/issues/x/', 'PATCH', b'{"status":["resolved"]}'), ('error_tracking/issues/', 'PATCH', b'{}'), ('query/', 'POST', b'{"query":{"query":7,"values":[1]}}'), ('query/', 'POST', b'{"query":{"query":"SELECT {a}","values":{"a":{"b":' + deep(1000) + b'}}}}'), ('query/', 'GET', b''), ('events/', 'POST', b'{}'), ('persons/1/', 'DELETE', b'')]:
     check(f'API {method} {path} {body[:30]}', api(path, method, body)[0], (400, 404, 405))
+# Any kind of value under every name that means something to the server, and then every page that uses it.
+names = ['$session_id', '$window_id', 'distinct_id', '$anon_distinct_id', 'alias', 'token', '$exception_list', '$exception_type', '$exception_message', '$set', '$set_once', '$unset', '$group_set', '$group_type', '$group_key', '$groups', '$el_text', '$event_type', '$elements_chain', '$pathname', '$current_url', '$referring_domain', '$browser', '$timezone', '$lib', '$issue', '$issue_type', '$web_vitals_LCP_value', 'uuid', 'timestamp']
+values = ['5', '-1.5e300', 'true', 'null', '""', '"text"', '[]', '[1,"a",null,{}]', '{}', '{"a":{"b":[1]}}', '"2026-12-01"', '"01a1c93b-9888-731f-8b27-3bb52b454142"', '[{"type":5,"value":{},"stacktrace":7}]', '{"plan":null,"email":7,"name":[1]}']
+kinds = ['$pageview', '$identify', '$set', '$groupidentify', '$exception', '$autocapture', '$create_alias', '$merge_dangerously', '$snapshot']
+made = [f'{{"api_key":"{token}","event":"{kind}","distinct_id":"kinds","properties":{{"{name}":{value}}}}}' for kind in kinds for name in names for value in values] + [f'{{"api_key":"{token}","event":{v},"distinct_id":{w},"properties":{x},"$set":{v},"uuid":{w}}}' for v in values for w in values for x in ('{}', '7', 'null')]
+statuses = [ask('/e/', m.encode())[0] for m in made]; check(f'{len(made):,} events with odd values', set(statuses) <= {200, 400, 401}, True)
+odd_pages = ['/', '/?range=24h', '/events', '/people', '/person?id=kinds', '/errors', '/errors?show=solved', '/replays', '/setup'] + ['/api/projects/1/' + x for x in ('events/?limit=1000', 'persons/', 'persons/?distinct_id=kinds', 'groups_types/', 'groups/?group_type_index=0', 'error_tracking/issues/', 'event_definitions/', 'property_definitions/', 'session_recordings/')]
+for path in odd_pages: check('after odd values: ' + path, ask(path, method='GET', Cookie=cookie)[0], 200)
+for q in ['SELECT uniq($session_id), uniq(person_id), uniq(distinct_id) FROM events', 'SELECT * FROM sessions LIMIT 1000', 'SELECT * FROM persons LIMIT 1000', 'SELECT person.properties.email, person.properties.name, count() FROM events GROUP BY 1, 2']: check('after odd values: ' + q[:50], sql(q)[0], 200)
+# Two hundred events of the same moment, spread over files and memory, come back once each. So does every chart of twenty that are made at once.
+for k in range(4): ask('/batch/', json.dumps({'api_key': token, 'batch': [{'event': 'same', 'distinct_id': f'p{i}', 'timestamp': '2026-12-01T10:00:00.000Z'} for i in range(50)]}).encode())
+path, ids = '/api/projects/1/events/?event=same&limit=7', []
+while path: page = json.loads(ask(path, method='GET', Cookie=cookie)[1]); ids += [e['id'] for e in page['results']]; path = page['next'] and page['next'].split(str(port), 1)[1]
+check('pages of the same moment', [len(ids), len(set(ids))], [200, 200])
+with ThreadPoolExecutor(20) as pool: got = list(pool.map(lambda i: json.loads(api('insights/', 'POST', json.dumps({'name': f'c{i}', 'query': {'kind': 'HogQLQuery', 'query': 'SELECT 1'}}).encode())[1])['id'], range(20)))
+check('twenty charts at once', [len(set(got)), json.loads(api('insights/')[1])['count']], [20, 20])
+with ThreadPoolExecutor(20) as pool: list(pool.map(lambda i: api(f'insights/{i}/', 'DELETE'), got))
+check('and gone at once', json.loads(api('insights/')[1])['count'], 0)
 # A text may only be cut between letters, so letters of two to four bytes go on every place.
 letters = ['x' * i + ch + 'y' * (36 - i - len(ch.encode())) for ch in 'é€😀' for i in range(37 - len(ch.encode()))]
 check('ids with wide letters', ask('/batch/', json.dumps({'api_key': token, 'batch': [{'event': x, 'distinct_id': x, 'properties': {'$session_id': x, '$pathname': x, '$el_text': x, '$browser': x, '$referring_domain': 'www.' + x, '$elements_chain': f'a:attr__name="{x}";b'}} for x in letters]}).encode())[0], 200)

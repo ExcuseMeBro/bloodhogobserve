@@ -3,7 +3,7 @@
 //
 //   cd tools && npm install && node assets.mjs
 import fs from 'node:fs'; import path from 'node:path'; import zlib from 'node:zlib'; import crypto from 'node:crypto';
-import { fileURLToPath } from 'node:url'; import { build } from 'esbuild';
+import { fileURLToPath } from 'node:url'; import { promisify } from 'node:util'; import { build } from 'esbuild'; import zopfli from '@gfx/zopfli';
 
 const root = path.join(path.dirname(fileURLToPath(import.meta.url)), '..'), web = f => path.join(root, 'web', f);
 const sdk = path.join(root, 'tools/node_modules/posthog-js'), version = JSON.parse(fs.readFileSync(path.join(sdk, 'package.json'))).version;
@@ -23,13 +23,16 @@ for (const name of ['array', 'lazy-recorder', 'exception-autocapture', 'web-vita
 const literal = b => { let s = ''; for (const c of b) s += c === 34 ? '\\"' : c === 92 ? '\\\\' : c >= 32 && c < 127 ? String.fromCharCode(c) : '\\x' + c.toString(16).padStart(2, '0'); return s; };
 let out = `/// Made by tools/assets.mjs from web/ and posthog-js ${version}. Don't edit this file.\nnamespace bloodstat\n\npub const SDK_VERSION: str = "${version}"\n\n/// The name, drawn in Gabarito.\npub const NAME_PATH: str = "${fs.readFileSync(web('wordmark.txt'), 'utf8').trim()}"\n\n`, table = '', total = 0;
 const hash = crypto.createHash('sha256');
-files.forEach(([name, type, body, zip = true], i) => {
+// Zopfli takes a second for each file, and makes the same gzip a few percent smaller.
+const gzip = async b => { const out = Buffer.from(await promisify(zopfli.gzip)(b, { numiterations: 30 })); if (!zlib.gunzipSync(out).equals(b)) throw new Error('gzip'); return out; };
+for (const [i, [name, type, raw, zip = true]] of files.entries()) {
+  let body = raw;
   body = Buffer.from(body); hash.update(body);
-  const packed = zip ? zlib.gzipSync(body, { level: 9 }) : body; total += packed.length;
+  const packed = zip ? await gzip(body) : body; total += packed.length;
   console.log(`${String(body.length).padStart(7)} ${String(packed.length).padStart(7)}  ${name}`);
   out += `priv const FILE_${i}: [u8; ${packed.length}] = b"${literal(packed)}"\n`;
   table += `        "${name}" => .Some(Asset { kind: "${type}", zipped: ${zip}, bytes: FILE_${i}[..].to_vec() })\n`;
-});
+}
 out += `\npub struct Asset { pub kind: str, pub zipped: bool, pub bytes: Vec<u8> }\n\n/// Changes with every change to a file, so browsers can keep files for good.\npub const ASSETS: str = "${hash.digest('hex').slice(0, 10)}"\n\npub fn asset(name: str) -> Option<Asset> {\n    match name {\n${table}        _ => .None\n    }\n}\n`;
 fs.writeFileSync(path.join(root, 'src/assets.blood'), out);
 console.log(`${total} bytes packed`);

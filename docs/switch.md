@@ -60,6 +60,8 @@ On a server, and in an app for phones, change `host` in the same way.
 
 ## 4. Bring what you have
 
+Only bring what is older than step 1. From then on Bloodstat counted by itself, and the same page view has another id there than in PostHog, so it would count twice.
+
 `bloodstat import` reads PostHog's JSON from a file, with an event or a batch on each line. Stop the server first. On a server that you set up [like this](server.md), that is:
 
 ```bash
@@ -68,10 +70,10 @@ zcat events.jsonl.gz | sudo -u bloodstat bloodstat import - --data /var/lib/bloo
 sudo systemctl start bloodstat
 ```
 
-You can break an import off and start it again: events that are there already are left out.
+You can break an import off and start it again, and files can overlap: events that are there already are left out. If your events have no `uuid`, that only works with the same file.
 
 ## Things to know
 
 - **What Bloodstat doesn't have** stops working when you switch, such as feature flags and surveys. Apps that ask for flags get an empty list. [All differences](api.md#differences-from-posthog)
 - **Settings from PostHog's website** don't come along. What people type is hidden in recordings, unless you change that in the SDK.
-- **Places** come from the time zone of the browser, because Bloodstat doesn't look up or keep IP addresses.
+- **Places** come from the time zone of the browser, because Bloodstat doesn't look up IP addresses.

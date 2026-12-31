@@ -82,6 +82,14 @@ pub fn Hot.new(seed: u64) -> Hot {
 @inline
 pub fn Hot.rows(t: Hot) -> u64 { t.ts.len() }
 
+/// The text of a property of one event, or nothing.
+pub fn Hot.text_at(t: Hot, row: u64, key: str) -> str {
+    let .Some(c) = t.by_key.get_cloned(key) else { return "" }
+    let col = t.cols[c.to_u64()]
+    if row >= col.codes.len() || col.codes[row] == 0 { return "" }
+    entry_text(col.dict.entry(col.codes[row].to_u64()))
+}
+
 pub fn Hot.is_full(t: Hot) -> bool { t.ts.len() >= PART_ROWS || t.cols.len() >= PART_COLUMNS || t.size >= PART_BYTES }
 
 priv fn Hot.add_column(mut t: Hot, move key: str) -> u64 {

@@ -29,7 +29,7 @@ The SQL is the part of PostHog's HogQL that questions about events need:
 - **Tables:** `events`, `sessions` and `persons`. A question can also read from another one: `FROM (SELECT …)`.
 - **Properties:** `properties.$browser`, `properties.basket.size`, and `person.properties.plan`.
 - **Functions:** about a hundred, such as `countIf`, `uniq`, `argMax`, `quantile(0.9)(x)`, `toStartOfDay`, `dateDiff` and `now() - INTERVAL 7 DAY`.
-- **Values:** `{"query": "… WHERE event = {name}", "values": {"name": "order paid"}}` puts a value in safely.
+- **Values:** `{"query": "… WHERE event = {name}", "values": {"name": "order paid"}}` puts a value in safely. A list goes with `IN {names}`.
 
 ## Addresses
 
@@ -47,7 +47,7 @@ All of them start with `/api/projects/1/`.
 | `dashboards/`, `dashboards/1/` | Read, with the numbers of every chart | |
 | `event_definitions/`, `property_definitions/` | Read | `search` |
 
-Lists come in pages. `limit` is 100 if you leave it out, and 1,000 at most. `next` has the address of the next page.
+Lists come in pages. `limit` is 100 if you leave it out, and 1,000 at most. `next` has the address of the next page. Only `session_recordings/` works in another way, as in PostHog: if `has_next` is true, ask again with a higher `offset`.
 
 For the project itself there are `/api/projects/`, `/api/projects/1/` and `/api/users/@me/`, with their main fields.
 
@@ -61,5 +61,5 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 - **Charts are SQL.** `query/` and `insights/` take `HogQLQuery`, also inside a `DataVisualizationNode`. Other kinds, such as `TrendsQuery`, are refused with a reason.
 - **Less SQL:** there are no joins, no `WITH`, and no `IN (SELECT …)`.
 - **AI events** are kept with everything your app sends. The costs are only there if your app sends them, because Bloodstat has no price list.
-- **No IP addresses.** They aren't kept or looked up, so there is no `$ip` and no `$geoip_country_code`. `$timezone` says roughly where somebody is.
+- **No IP addresses.** Bloodstat doesn't note them or look them up. `$ip` and `$geoip_country_code` are only there if your app or an import sends them. `$timezone` says roughly where somebody is.
 - **What Bloodstat doesn't know is `null`,** such as `active_seconds` of a recording and `assignee` of an error.

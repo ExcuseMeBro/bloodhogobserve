@@ -26,5 +26,6 @@ The code is in [`src`](../src), about 10,000 lines with its tests.
 - [`ingest.blood`](../src/ingest.blood) reads what SDKs send.
 - [`store.blood`](../src/store.blood) keeps the events.
 - [`engine.blood`](../src/engine.blood) answers questions.
+- [`told.blood`](../src/told.blood) knows what your app told about people and groups.
 - [`api.blood`](../src/api.blood) speaks PostHog's API.
 - [`pages.blood`](../src/pages.blood) draws the dashboard.

@@ -17,6 +17,8 @@ want "$made events arrived" "$(ask 'SELECT count() FROM events')" "[[$made]]"
 want "the SDK gets its script" "$(curl -fsSI --compressed "$base/static/array.js" -X GET | tr -d '\r' | grep -i '^content-type')" javascript
 want "the dashboard asks for the key" "$(curl -sS -o /dev/null -w '%{http_code}' "$base/")" 303
 want "the dashboard opens" "$(curl -fsSL -c "$dir/jar" -b "$dir/jar" "$base/login?key=$key")" "page views"
+"$bin" import "$dir/events" "$dir/events" --data "$dir/twice" 2> /dev/null; "$bin" import - --data "$dir/twice" < "$dir/events" 2> /dev/null
+want "a file counts once, however often it is imported" "$("$bin" ask 'SELECT count() - uniq(uuid), count() > 10000 FROM events' --data "$dir/twice" --json)" "[[0,true]]"
 kill $pid; wait $pid || true
 want "it stops in order" "$(cat "$dir/out")" "Everything is saved"
 want "nothing is lost after a restart" "$("$bin" ask 'SELECT count() FROM events' --data "$dir/data" --json)" "[[$made]]"

@@ -9,6 +9,7 @@ pub fn problem(status: u16, kind: str, code: str, detail: str) -> http.Response 
 
 priv fn wrong_input(detail: str) -> http.Response { problem(400, "validation_error", "invalid_input", detail) }
 priv fn not_here() -> http.Response { problem(404, "invalid_request", "not_found", "Not found.") }
+priv fn unreadable() -> http.Response { problem(503, "server_error", "error", "A file with events couldn't be read.") }
 priv fn wrong_method() -> http.Response { problem(405, "invalid_request", "method_not_allowed", "This address doesn't take that method.") }
 priv fn as_json(status: u16, move body: str) -> http.Response { http.Response.text(status, body).with_content_type("application/json") }
 
@@ -76,19 +77,19 @@ priv fn pages_of(ask: Ask) -> Pages {
     Pages { limit: std.num.clamp(limit, 1, 1000), offset: std.num.min(offset, 10_000_000) }
 }
 
-/// The address of another page of the same list.
-priv fn page_link(ask: Ask, limit: u64, offset: u64) -> str {
+/// The address of another page of the same list. `at` says where it starts.
+priv fn page_link(ask: Ask, limit: u64, at: str) -> str {
     let parts: Vec<str> = []
-    for p in ask.query.split("&") { if p.len() > 0 && !p.starts_with("offset=") && !p.starts_with("limit=") && !p.starts_with("personal_api_key=") { parts.push(p.clone()) } }
+    for p in ask.query.split("&") { if p.len() > 0 && !p.starts_with("offset=") && !p.starts_with("limit=") && !p.starts_with("cursor=") { parts.push(p.clone()) } }
     parts.push("limit=$limit")
-    parts.push("offset=$offset")
+    parts.push(at.clone())
     "${ask.home}${ask.path}?${std.text.join(parts, "&")}"
 }
 
 /// A page of a list. With one row more than fits, there is a next page.
 priv fn listed(ask: Ask, p: Pages, rows: Vec<str>, count: Option<u64>) -> http.Response {
-    let next = if rows.len() > p.limit { js(page_link(ask, p.limit, p.offset + p.limit)) } else { "null" }
-    let before = if p.offset > 0 { js(page_link(ask, p.limit, p.offset - std.num.min(p.limit, p.offset))) } else { "null" }
+    let next = if rows.len() > p.limit { js(page_link(ask, p.limit, "offset=${p.offset + p.limit}")) } else { "null" }
+    let before = if p.offset > 0 { js(page_link(ask, p.limit, "offset=${p.offset - std.num.min(p.limit, p.offset)}")) } else { "null" }
     let shown = [rows[i].clone() for i in 0..std.num.min(rows.len(), p.limit)]
     as_json(200, "{${if count is .Some(n) { "\"count\":$n," } else { "" }}\"next\":$next,\"previous\":$before,\"results\":[${std.text.join(shown, ",")}]}")
 }
@@ -133,6 +134,8 @@ priv fn conditions_of(ask: Ask, kind: str) -> Result<Vec<str>, str> {
     .Ok(out)
 }
 
+const SIGNS: [str; 12] = ["exact", "is_not", "icontains", "not_icontains", "regex", "not_regex", "gt", "gte", "lt", "lte", "is_set", "is_not_set"]
+
 /// Filters such as `[{"key": "$browser", "value": ["Chrome"], "operator": "exact"}]`, also in an AND group.
 priv fn add_filters(c: std.json.Cursor, kind: str, mut out: Vec<str>) -> Result<(), str> fails { std.json.Bad } {
     let list = c
@@ -157,24 +160,33 @@ priv fn add_filters(c: std.json.Cursor, kind: str, mut out: Vec<str>) -> Result<
             } else if !(v.kind()? is .Null) { values.push(json_value(v)?.show()) }
         }
         let list_sql = std.text.join([quote(v) for v in values], ", ")
-        let one = if values.len() > 0 { values[0].clone() } else { "" }
-        let part = quote("%${one.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")
         let sign = f.str_or("operator", "exact")?
-        out.push(match sign {
-            "exact" => if values.len() == 0 { "$col IS NOT NULL" } else { "$col IN ($list_sql)" }
-            "is_not" => if values.len() == 0 { "$col IS NULL" } else { "$col NOT IN ($list_sql)" }
-            "icontains" => "$col ILIKE $part"
-            "not_icontains" => "$col NOT ILIKE $part"
-            "regex" => "match($col, ${quote(one)})"
-            "not_regex" => "NOT match($col, ${quote(one)})"
-            "gt" | "gte" | "lt" | "lte" => {
-                let n = std.num.parse_f64(one) ?? return .Err("$sign needs a number, and got '$one'.")
-                "toFloat($col) ${match sign { "gt" => ">", "gte" => ">=", "lt" => "<", _ => "<=" }} ${show_num(n)}"
-            }
-            "is_set" => "$col IS NOT NULL"
-            "is_not_set" => "$col IS NULL"
-            _ => return .Err("I don't know the operator $sign.")
-        })
+        if !is_one_of(SIGNS, sign) { return .Err("I don't know the operator $sign.") }
+        if sign == "is_set" || sign == "is_not_set" {
+            out.push("$col IS ${if sign == "is_set" { "NOT " } else { "" }}NULL")
+            continue
+        }
+        // Of several values one has to fit, or none if the sign says not. Without a value there is nothing to ask.
+        let parts: Vec<str> = []
+        for v in values {
+            let part = quote("%${v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")
+            parts.push(match sign {
+                "exact" => "$col IN ($list_sql)"
+                "is_not" => "$col NOT IN ($list_sql)"
+                "icontains" => "$col ILIKE $part"
+                "not_icontains" => "$col NOT ILIKE $part"
+                "regex" => "match($col, ${quote(v)})"
+                // An event without the property doesn't fit the pattern either.
+                "not_regex" => "($col IS NULL OR NOT match($col, ${quote(v)}))"
+                "gt" | "gte" | "lt" | "lte" => {
+                    let n = std.num.parse_f64(v) ?? return .Err("$sign needs a number, and got '$v'.")
+                    "toFloat($col) ${match sign { "gt" => ">", "gte" => ">=", "lt" => "<", _ => "<=" }} ${show_num(n)}"
+                }
+                _ => "1 = 2"
+            })
+            if sign == "exact" || sign == "is_not" { break }
+        }
+        if parts.len() > 0 { out.push("(${std.text.join(parts, if sign.contains("not") { " AND " } else { " OR " })})") }
     }
     .Ok(())
 }
@@ -195,14 +207,14 @@ priv fn event_json(a: Answer, i: u64, people: Map<u64, str>, with_person: bool) 
 }
 
 /// What the app told about the people in some rows.
-priv fn people_in(a: Answer, column: u64, now: i64) -> Map<u64, str> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if a.rows.len() == 0 { return Map.new() }
-    let ids: Vec<str> = []
+priv fn people_in(a: Answer, column: u64) -> Option<Map<u64, str>> needs { Store, People, std.sys.Fs } {
+    let numbers: Vec<u64> = []
     for i in 0..a.rows.len() {
-        let n = show_num(count_in(a, i, column))
-        if !ids.contains(n) { ids.push(n) }
+        let n = count_in(a, i, column).to_u64()
+        if !numbers.contains(n) { numbers.push(n) }
     }
-    told_all("person_id IN (${std.text.join(ids, ", ")})", now)
+    if numbers.len() == 0 { return .Some(Map.new()) }
+    try told(numbers)
 }
 
 priv fn events_list(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -211,11 +223,22 @@ priv fn events_list(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs
     if ask.get("event").len() > 0 { c.push("event = ${quote(ask.get("event"))}") }
     if ask.get("distinct_id").len() > 0 { c.push("distinct_id = ${quote(ask.get("distinct_id"))}") }
     if ask.get("person_id").len() > 0 { c.push(if person_number(ask.get("person_id")) is .Some(n) { "person_id = $n" } else { "1 = 2" }) }
-    let r = try bloodstat.ask("SELECT $EVENT_COLUMNS FROM events ${where_all(c)} ORDER BY timestamp DESC LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
-    let a = match r { .Ok(a) => a, .Err(AskError.Sql(e)) => return wrong_input(e.why), .Err(_) => return problem(503, "server_error", "error", "A part file couldn't be read.") }
+    // New events come in all the time, so a next page goes on after the last event of this one, and doesn't count along.
+    if ask.get("cursor").len() > 0 {
+        let at = ask.get("cursor").split("_")
+        let ms: Option<i64> = try std.num.parse_i64(at[0])
+        let .Some(time) = ms else { return wrong_input("This cursor isn't one of mine. Follow the address in next.") }
+        if at.len() != 2 || time < 0 || time > 253_402_300_799_999 { return wrong_input("This cursor isn't one of mine. Follow the address in next.") }
+        c.push("timestamp <= '${iso(time)}'")
+        c.push("(timestamp < '${iso(time)}' OR uuid < ${quote(at[1])})")
+    }
+    let r = try bloodstat.ask("SELECT $EVENT_COLUMNS FROM events ${where_all(c)} ORDER BY timestamp DESC, uuid DESC LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
+    let a = match r { .Ok(a) => a, .Err(AskError.Sql(e)) => return wrong_input(e.why), .Err(_) => return unreadable() }
     let with_person = is_one_of(["true", "1"], ask.get("include_person").ascii_lower_str())
-    let people = if with_person { people_in(a, 5, ask.now) } else { Map.new() }
-    listed(ask, p, [event_json(a, i, people, with_person) for i in 0..a.rows.len()], .None)
+    let people = if with_person { people_in(a, 5) ?? return unreadable() } else { Map.new() }
+    let shown = std.num.min(a.rows.len(), p.limit)
+    let next = if a.rows.len() > shown { js(page_link(ask, p.limit, "cursor=${count_in(a, shown - 1, 3).to_i64()}_${cell(a, shown - 1, 0).show()}")) } else { "null" }
+    as_json(200, "{\"next\":$next,\"results\":[${std.text.join([event_json(a, i, people, with_person) for i in 0..shown], ",")}]}")
 }
 
 /// Ids of events mostly begin with their time, which is a good place to look first.
@@ -228,7 +251,7 @@ priv fn one_event(ask: Ask, id: str) -> http.Response needs { Store, People, std
     }
     for part in [near, ""] {
         let a = table("SELECT $EVENT_COLUMNS FROM events WHERE ${part}uuid = ${quote(id.ascii_lower_str())} LIMIT 1", ask.now)
-        if a.rows.len() > 0 { return as_json(200, event_json(a, 0, people_in(a, 5, ask.now), true)) }
+        if a.rows.len() > 0 { return as_json(200, event_json(a, 0, people_in(a, 5) ?? return unreadable(), true)) }
     }
     not_here()
 }
@@ -280,30 +303,49 @@ priv fn persons_answer(ask: Ask, id: str) -> http.Response needs { Store, People
     let found = table("SELECT person_id, max(timestamp) AS last FROM events ${where_all(c)} GROUP BY person_id ORDER BY last DESC, 1 LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
     if found.rows.len() == 0 { return if id.len() > 0 { not_here() } else { listed(ask, p, [], .Some(0)) } }
     let numbers = [count_in(found, i, 0).to_u64() for i in 0..found.rows.len()]
-    let all = people_json(numbers, ask.now)
+    let all = people_json(numbers, ask.now) ?? return unreadable()
     let rows = [all.get_cloned(n) ?? "null" for n in numbers]
     if id.len() > 0 { return as_json(200, rows[0].clone()) }
     listed(ask, p, rows, .Some(count_in(table("SELECT uniq(person_id) FROM events ${where_all(c)}", ask.now), 0, 0).to_u64()))
 }
 
+/// Who has which id, after everybody who signed in was put together.
+priv struct Owners { merged: Map<u32, u32>, seed: u64 }
+
+priv fn Owners.read() -> Owners needs { Store, People } {
+    let merged: Map<u32, u32> = Map.new()
+    for (id, person) in People.merged() { merged.insert(id, person) }
+    Owners { merged, seed: Store.seed() }
+}
+
+priv fn Owners.of(o: Owners, id: str) -> Option<u64> needs { People } {
+    let .Some(n) = People.find(std.hash.wyhash(id, o.seed)) else { return .None }
+    .Some((o.merged.get(n) ?? n).to_u64())
+}
+
 /// Everything about some people, by their number.
-priv fn people_json(numbers: Vec<u64>, now: i64) -> Map<u64, str> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn people_json(numbers: Vec<u64>, now: i64) -> Option<Map<u64, str>> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let out: Map<u64, str> = Map.new()
-    if numbers.len() == 0 { return out }
+    if numbers.len() == 0 { return .Some(out) }
     let ids = std.text.join(["$n" for n in numbers], ", ")
-    let known = told_all("person_id IN ($ids)", now)
+    let read: Option<Map<u64, str>> = try told(numbers)
+    let known = read ?? return .None
+    let owners = Owners.read()
     let a = table("SELECT person_id, min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)), groupUniqArray(distinct_id), groupUniqArray(properties.$$anon_distinct_id), groupUniqArray(if(event IN ('$$create_alias', '$$merge_dangerously'), properties.alias, NULL)) FROM events WHERE person_id IN ($ids) GROUP BY person_id LIMIT 1001", now)
     for i in 0..a.rows.len() {
         let n = count_in(a, i, 0).to_u64()
         let props = known.get_cloned(n) ?? "{}"
         // An id can be theirs without an event of its own.
         let ids: Vec<str> = []
-        for col in 3..6u64 { for id in names_of(cell(a, i, col).show()) { if id.len() > 0 && !ids.contains(id) { ids.push(id.clone()) } } }
+        for col in 3..6u64 { for id in names_of(cell(a, i, col).show()) {
+            // An app can say that an id is theirs while it is somebody else's. Then it isn't.
+            if id.len() > 0 && !ids.contains(id) && owners.of(id) == .Some(n) { ids.push(id.clone()) }
+        } }
         // Somebody is called by their email, their name, or an id.
         let name = if text_field(props, "email").len() > 0 { text_field(props, "email") } else if text_field(props, "name").len() > 0 { text_field(props, "name") } else if ids.len() > 0 { ids[0].clone() } else { "" }
         out.insert(n, "{\"id\":$n,\"uuid\":\"${person_uuid(n)}\",\"name\":${js(name)},\"distinct_ids\":${std.json.encode(ids)},\"properties\":$props,\"created_at\":${js_time(cell(a, i, 1))},\"last_seen_at\":${js_time(cell(a, i, 2))}}")
     }
-    out
+    .Some(out)
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -340,22 +382,21 @@ priv fn moment(text: str, now: i64) -> Option<i64> {
 priv fn nobody_json(id: str) -> str { "{\"id\":null,\"uuid\":null,\"name\":${js(id)},\"distinct_ids\":[${js(id)}],\"properties\":{},\"created_at\":null}" }
 
 /// The recordings with the people in them.
-priv fn recordings_json(all: Vec<Replay>, now: i64) -> Vec<str> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let merged: Map<u32, u32> = Map.new()
-    for (a, b) in People.merged() { merged.insert(a, b) }
+priv fn recordings_json(all: Vec<Replay>, now: i64) -> Option<Vec<str>> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let owners = Owners.read()
     let nobody = std.u64.MAX
     let who: Vec<u64> = []
-    for r in all { who.push(if People.find(std.hash.wyhash(r.distinct_id, Store.seed())) is .Some(n) { (merged.get(n) ?? n).to_u64() } else { nobody }) }
+    for r in all { who.push(owners.of(r.distinct_id) ?? nobody) }
     let numbers: Vec<u64> = []
     for n in who { if n != nobody && !numbers.contains(n) { numbers.push(n) } }
-    let people = people_json(numbers, now)
-    [recording_json(all[i], people.get_cloned(who[i]) ?? nobody_json(all[i].distinct_id), now) for i in 0..all.len()]
+    let people = people_json(numbers, now) ?? return .None
+    .Some([recording_json(all[i], people.get_cloned(who[i]) ?? nobody_json(all[i].distinct_id), now) for i in 0..all.len()])
 }
 
 priv fn recordings_answer(ask: Ask, id: str, parts: bool) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if id.len() > 0 {
         let .Some(r) = Replays.find(id) else { return not_here() }
-        return if parts { snapshots_answer(ask, r) } else { as_json(200, recordings_json([r], ask.now)[0].clone()) }
+        return if parts { snapshots_answer(ask, r) } else { as_json(200, (recordings_json([r], ask.now) ?? return unreadable())[0].clone()) }
     }
     let people = if ask.get("distinct_ids").len() > 0 { names_of(ask.get("distinct_ids")) } else { [] }
     let sessions = if ask.get("session_ids").len() > 0 { names_of(ask.get("session_ids")) } else { [] }
@@ -368,7 +409,7 @@ priv fn recordings_answer(ask: Ask, id: str, parts: bool) -> http.Response needs
     let p = pages_of(ask)
     let from = std.num.min(p.offset, all.len())
     let to = std.num.min(from + p.limit, all.len())
-    as_json(200, "{\"results\":[${std.text.join(recordings_json([all[i].clone() for i in from..to], ask.now), ",")}],\"has_next\":${to < all.len()},\"version\":4}")
+    as_json(200, "{\"results\":[${std.text.join(recordings_json([all[i].clone() for i in from..to], ask.now) ?? return unreadable(), ",")}],\"has_next\":${to < all.len()},\"version\":4}")
 }
 
 /// What happened in a recording. As in PostHog, first which pieces there are, and then a piece with an event on every
@@ -403,15 +444,15 @@ priv fn snapshots_answer(ask: Ask, r: Replay) -> http.Response needs { Replays }
 
 /// Deals with an error: `solve`, `ignore`, or anything else to open it again.
 pub fn settle(id: str, what: str, now: i64) needs { Desk } fails { std.sys.IoError } {
-    let s = Desk.read()
-    s.solved.retain({ x => x.id != id })
-    s.ignored.retain({ x => x != id })
-    match what {
-        "solve" => s.solved.push(Solved { id: id.clone(), at: now })
-        "ignore" => s.ignored.push(id.clone())
-        _ => {}
-    }
-    Desk.write(s)?
+    change_desk({ mut s =>
+        s.solved.retain({ x => x.id != id })
+        s.ignored.retain({ x => x != id })
+        match what {
+            "solve" => s.solved.push(Solved { id: id.clone(), at: now })
+            "ignore" => s.ignored.push(id.clone())
+            _ => {}
+        }
+    })?
 }
 
 /// The id of an error as a UUID. Our own is shorter, and is in `properties.$issue`.
@@ -437,7 +478,7 @@ priv fn issues_answer(req: http.Request, ask: Ask, id: str) -> http.Response nee
     } else if req.method() != .Get { return wrong_method() }
     let p = pages_of(ask)
     let only = if id.len() > 0 { " AND properties.$$issue = ${quote(id)}" } else { "" }
-    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) AS last, count(), uniq(person_id), any(properties.$$issue_place) FROM events WHERE event = '$$exception'$only GROUP BY issue ORDER BY last DESC, 1 LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
+    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) AS last, count(), uniq(person_id), any(properties.$$issue_place) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL$only GROUP BY issue ORDER BY last DESC, 1 LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
     let desk = Desk.read()
     let rows: Vec<str> = []
     for i in 0..a.rows.len() {
@@ -531,11 +572,9 @@ priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response n
         if !read_insight(req.body_bytes(), mut c) || c.sql.len() == 0 { return wrong_input("An insight needs a query of the kind HogQLQuery.") }
         let tried = try bloodstat.ask(c.sql, ask.now)
         if tried is .Err(AskError.Sql(e)) { return wrong_input(e.why) }
-        s.charts.push(c)
-        let done: Option<()> = try Desk.write(s)
-        if done is .None { return problem(503, "server_error", "error", "The disk didn't take it. Try again.") }
-        let all = Desk.read().charts
-        return as_json(201, insight_json(all[all.len() - 1], ask.now, true))
+        let id: Option<u64> = try change_desk({ mut s => s.add_chart(c.clone()) })
+        c.id = id ?? return problem(503, "server_error", "error", "The disk didn't take it. Try again.")
+        return as_json(201, insight_json(c, ask.now, true))
     }
     let number: Option<u64> = try std.num.parse_u64(if id.starts_with("blood") { id[5..].clone() } else { id.clone() })
     let .Some(n) = number else { return not_here() }
@@ -543,20 +582,29 @@ priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response n
     match req.method() {
         .Get => as_json(200, insight_json(s.charts[i], ask.now, true))
         .Patch | .Delete => {
-            let gone: Option<bool> = try std.json.Cursor.new(req.body_bytes()).bool_or("deleted", false)
+            let asked: Option<bool> = try std.json.Cursor.new(req.body_bytes()).bool_or("deleted", false)
+            let gone = req.method() == .Delete || asked == .Some(true)
             let c = s.charts[i].clone()
-            if req.method() == .Delete || gone == .Some(true) {
-                let _ = s.charts.try_remove(i)
-            } else {
+            if !gone {
                 if !read_insight(req.body_bytes(), mut c) { return wrong_input("This isn't JSON.") }
                 let tried = try bloodstat.ask(c.sql, ask.now)
                 if tried is .Err(AskError.Sql(e)) { return wrong_input(e.why) }
                 c.changed = ask.now
-                s.charts[i] = c.clone()
             }
-            let done: Option<()> = try Desk.write(s)
-            if done is .None { return problem(503, "server_error", "error", "The disk didn't take it. Try again.") }
-            if req.method() == .Delete { http.Response.no_content() } else { as_json(200, insight_json(c, ask.now, false).replace("\"deleted\":false", "\"deleted\":${gone == .Some(true)}")) }
+            // Others can change things at the same time, so what this request says goes into what is there by then.
+            let done: Option<Option<Chart>> = try change_desk({ mut s =>
+                let .Some(at) = s.charts.find_index({ x => x.id == n }) else { return .None }
+                if gone {
+                    let _ = s.charts.try_remove(at)
+                    return .Some(c.clone())
+                }
+                let _ = read_insight(req.body_bytes(), mut s.charts[at])
+                s.charts[at].changed = ask.now
+                .Some(s.charts[at].clone())
+            })
+            let found = done ?? return problem(503, "server_error", "error", "The disk didn't take it. Try again.")
+            let .Some(now) = found else { return not_here() }
+            if req.method() == .Delete { http.Response.no_content() } else { as_json(200, insight_json(now, ask.now, false).replace("\"deleted\":false", "\"deleted\":$gone")) }
         }
         _ => wrong_method()
     }
@@ -572,36 +620,39 @@ priv fn dashboards_answer(ask: Ask, id: str) -> http.Response needs { Store, Peo
 // ---------------------------------------------------------------------------------------------------------
 // Groups, such as companies
 
-/// The kinds of groups, in the order in which they were first seen.
-priv fn group_types(now: i64) -> Vec<str> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let a = table("SELECT properties.$$group_type AS type, min(timestamp) AS first FROM events WHERE event = '$$groupidentify' AND properties.$$group_type IS NOT NULL GROUP BY type ORDER BY first, type LIMIT 5", now)
-    [cell(a, i, 0).show() for i in 0..a.rows.len()]
+/// The types of groups. Each keeps the place that it got the first time, because that is its number for other programs.
+priv fn group_types(now: i64) -> Vec<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT properties.$$group_type AS type, min(timestamp) AS first FROM events WHERE event = '$$groupidentify' AND properties.$$group_type IS NOT NULL GROUP BY type ORDER BY first, type LIMIT 100", now)
+    let all = Desk.read().groups
+    let had = all.len()
+    for i in 0..a.rows.len() { if !all.contains(cell(a, i, 0).show()) { all.push(cell(a, i, 0).show()) } }
+    if all.len() == had { return all }
+    let kept: Option<Vec<str>> = try change_desk({ mut s =>
+        for g in all { if !s.groups.contains(g) { s.groups.push(g.clone()) } }
+        s.groups.clone()
+    })
+    kept ?? all
 }
 
 priv fn group_type_json(name: str, i: u64) -> str { "{\"group_type\":${js(name)},\"group_type_index\":$i,\"name_singular\":null,\"name_plural\":null}" }
 
-priv fn groups_answer(ask: Ask, id: str) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn group_json(g: Group, i: u64) -> str { "{\"group_type_index\":$i,\"group_key\":${js(g.key)},\"created_at\":\"${iso(g.made)}\",\"group_properties\":${g.json()}}" }
+
+priv fn groups_answer(ask: Ask, id: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let types = group_types(ask.now)
     let i: u64 = std.num.parse_u64(ask.get("group_type_index")) ?? return wrong_input("group_type_index has to be a number. groups_types/ has them.")
     if i >= types.len() { return if id == "find" { not_here() } else { listed(ask, pages_of(ask), [], .Some(0)) } }
-    let one = if id == "find" { " AND properties.$$group_key = ${quote(ask.get("group_key"))}" } else { "" }
-    let a = table("SELECT properties.$$group_key, toUnixTimestamp64Milli(timestamp), properties.$$group_set FROM events WHERE event = '$$groupidentify' AND properties.$$group_type = ${quote(types[i])}$one ORDER BY timestamp LIMIT 200000", ask.now)
-    let groups: Vec<(str, Value, Vec<(str, str)>)> = []
-    let places: Map<str, u64> = Map.new()
-    let find = ask.get("search").ascii_lower_str()
-    for r in 0..a.rows.len() {
-        let key = cell(a, r, 0).show()
-        if key.len() == 0 || !key.ascii_lower_str().contains(find) { continue }
-        let at = places.get(key) ?? groups.len()
-        if at == groups.len() {
-            places.insert(key.clone(), at)
-            groups.push((key, cell(a, r, 1), []))
-        }
-        merge_json(mut groups[at].2, cell(a, r, 2).show(), false)
+    let read: Option<Vec<Group>> = try told_groups(types[i])
+    let all = read ?? return unreadable()
+    if id == "find" {
+        for g in all { if g.key == ask.get("group_key") { return as_json(200, group_json(g, i)) } }
+        return not_here()
     }
-    let rows = ["{\"group_type_index\":$i,\"group_key\":${js(g.0)},\"created_at\":${js_time(g.1)},\"group_properties\":${json_of(g.2)}}" for g in groups]
-    if id == "find" { return if rows.len() > 0 { as_json(200, rows[0].clone()) } else { not_here() } }
-    listed_part(ask, rows)
+    let find = ask.get("search").ascii_lower_str()
+    if find.len() > 0 { all.retain({ g => g.key.ascii_lower_str().contains(find) }) }
+    let p = pages_of(ask)
+    let from = std.num.min(p.offset, all.len())
+    listed(ask, p, [group_json(all[k], i) for k in from..std.num.min(from + p.limit + 1, all.len())], .Some(all.len()))
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -647,6 +698,50 @@ pub fn push_rows_json(mut out: str, a: Answer) {
     out.push("]")
 }
 
+/// A value from JSON the way it is written in SQL. A list is written like the list after `IN`.
+priv fn sql_value(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Array {
+        let list = c
+        let all: Vec<str> = []
+        while list.next_elem()? is .Some(e) { all.push(sql_value(e)?) }
+        return "(${if all.len() == 0 { "NULL" } else { std.text.join(all, ", ") }})"
+    }
+    let v = json_value(c)?
+    if v is .Num(_) | .Bool(_) { v.show() } else if v.is_null() { "NULL" } else { quote(v.show()) }
+}
+
+/// Puts every value in the place of its name between braces. It reads the SQL only once, so a value can't bring in the
+/// name of another one, and a name between quotes is just text.
+priv fn put_values(sql: str, values: Map<str, str>) -> str {
+    let out = ""
+    let b = std.bytes.of_str(sql)
+    // What is before this place is in `out` already.
+    let from: u64 = 0
+    let i: u64 = 0
+    let quoted: u8 = 0
+    while i < b.len() {
+        let c = b[i]
+        if quoted != 0 {
+            if c == '\\' { i += 1 } else if c == quoted { quoted = 0 }
+        } else if c == '\'' || c == '"' || c == '`' {
+            quoted = c
+        } else if c == '-' && i + 1 < b.len() && b[i + 1] == '-' {
+            i = std.bytes.find_byte(b, i, b.len(), '\n')
+        } else if c == '{' {
+            let end = std.bytes.find_byte(b, i, b.len(), '}')
+            if end < b.len() && values.get_cloned(sql[i + 1..end].trim()) is .Some(v) {
+                out.push(sql[from..i])
+                out.push(v)
+                from = end + 1
+                i = end
+            }
+        }
+        i += 1
+    }
+    out.push(sql[from..])
+    out
+}
+
 /// The SQL in `{"query": {"kind": "HogQLQuery", "query": "…", "values": {…}}}` or `{"query": "…"}`. A value takes the place
 /// of its name between braces: `WHERE event = {name}`.
 priv fn query_in(body: [u8]) -> Result<str, str> {
@@ -656,12 +751,15 @@ priv fn query_in(body: [u8]) -> Result<str, str> {
         let kind = q.str_or("kind", "HogQLQuery")?
         if kind == "DataVisualizationNode" { q = q.field("source")? } else if kind != "HogQLQuery" { return .Err("I only answer queries of the kind HogQLQuery, and got $kind.") }
         let sql = q.str_or("query", "")?
-        if q.opt_field("values")? is .Some(values) && values.kind()? is .Object {
-            let list = values
+        if q.opt_field("values")? is .Some(given) && given.kind()? is .Object {
+            let list = given
+            let values: Map<str, str> = Map.new()
             while list.next_field()? is .Some(f) {
-                let v = json_value(f.value)?
-                sql = sql.replace("{${std.json.key_str(f.key_raw)?}}", if v is .Num(_) | .Bool(_) { v.show() } else if v.is_null() { "NULL" } else { quote(v.show()) })
+                let name = std.json.key_str(f.key_raw)?
+                if f.value.kind()? is .Object { return .Err("The value of $name has to be a text, a number, true or false, or a list of those.") }
+                values.insert(name, sql_value(f.value)?)
             }
+            sql = put_values(sql, values)
         }
         .Ok(sql)
     }

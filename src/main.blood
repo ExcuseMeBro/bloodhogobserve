@@ -10,7 +10,7 @@ const HELP: str = "Bloodstat counts what people do in your app. It takes events 
   bloodstat ask \"SELECT …\"    answer a question in the terminal
   bloodstat import FILE       add events from a file: PostHog's JSON, one event or batch on a line.
                               A dash instead of a name reads them from another program.
-                              Events that are there already are left out
+                              Events that are there already are left out, by their uuid
 
   --data DIR      another folder                      (or BLOODSTAT_DATA)
   --port N        another port than 7777              (or PORT)
@@ -129,6 +129,12 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 
 /// Keeps others from writing in a folder. This ends when the program does, however it ends.
 priv fn lock_folder(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError, Busy } {
+    if !std.sys.Fs.exists(dir)? {
+        let above = std.path.parent(dir) ?? ""
+        if above.len() > 0 { std.sys.Fs.make_dir_all(above)? }
+        // Your key is in it, so other users of this computer can't look inside.
+        std.sys.Fs.create_dir_mode(dir, 0o700) ?? ()
+    }
     std.sys.Fs.make_dir_all(dir)?
     let fd = std.sys.Fs.open("$dir/lock", .ReadWriteCreate)?
     let mine: Option<()> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
@@ -145,11 +151,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     defer std.sys.Fs.close(move guard) ?? ()
     provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()) } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
-            let s = Desk.read()
-            if s.key != key {
-                s.key = key
-                Desk.write(s)?
-            }
+            change_desk({ mut s => s.key = key.clone() })?
         }
         if is_demo && Store.totals().events == 0 {
             std.sys.Stdio.eprintln("Making up ${with_commas(o.events)} events for a shop called Van Helsing Supplies …")
@@ -268,17 +270,23 @@ priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails {
 }
 
 /// What came of a file: events that are new, events that were here already, and lines that made no sense.
-priv struct Imported { events: u64, twice: u64, bad: u64 }
+priv struct Imported {
+    events: u64 = 0
+    twice: u64 = 0
+    bad: u64 = 0
+    /// How far it got in the file.
+    at: u64 = 0
+}
 
 priv fn import_file(path: str) -> Imported needs { Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
-    let done = Imported { events: 0, twice: 0, bad: 0 }
+    let done = Imported {}
     let data = std.bytes.Bytes.with_capacity(READ_AT_ONCE)
     let more = true
     if path == "-" {
         while more {
             let seen = data.len()
             while more && data.len() < seen + READ_AT_ONCE { more = std.sys.Stdio.read_in(mut data)? > 0 }
-            import_lines(mut data, seen, !more, mut done)
+            import_lines(mut data, seen, !more, mut done)?
         }
         return done
     }
@@ -288,14 +296,65 @@ priv fn import_file(path: str) -> Imported needs { Store, std.sys.Fs, std.sys.Cl
         // Read a good amount first, so that every core has some lines to add.
         let seen = data.len()
         while more && data.len() < seen + READ_AT_ONCE { more = std.sys.Fs.read_some(fd, mut data)? > 0 }
-        import_lines(mut data, seen, !more, mut done)
+        import_lines(mut data, seen, !more, mut done)?
     }
     done
 }
 
+/// The same line, in which every event has an id, or `None` if they all had one. The id comes from the event and its place
+/// in the file, so a second import gives it the same one.
+priv fn with_ids(line: [u8], at: u64) -> Option<str> {
+    let made: Option<Option<str>> = try {
+        let c = std.json.Cursor.new(line)
+        if c.kind()? is .Array {
+            ids_in_list(c, at)?
+        } else if c.opt_field("batch")? is .Some(list) && list.kind()? is .Array {
+            if ids_in_list(list, at)? is .Some(batch) {
+                let out = "{"
+                let fields = c
+                while fields.next_field()? is .Some(f) {
+                    if out.len() > 1 { out.push(",") }
+                    let key = std.json.key_str(f.key_raw)?
+                    out.push("${std.json.encode(key)}:${if key == "batch" { batch } else { std.text.from_utf8_lossy(f.value.raw()?) }}")
+                }
+                out.push("}")
+                .Some(out)
+            } else { .None }
+        } else { id_in(c, at, 0)? }
+    }
+    made ?? .None
+}
+
+priv fn ids_in_list(list: std.json.Cursor, at: u64) -> Option<str> fails { std.json.Bad } {
+    let c = list
+    let out = "["
+    let any = false
+    let i: u64 = 0
+    while c.next_elem()? is .Some(e) {
+        if i > 0 { out.push(",") }
+        if id_in(e, at, i)? is .Some(text) {
+            out.push(text)
+            any = true
+        } else { out.push(std.text.from_utf8_lossy(e.raw()?)) }
+        i += 1
+    }
+    out.push("]")
+    if any { .Some(out) } else { .None }
+}
+
+/// One event with an id, or `None` if it has one, or if it isn't an event.
+priv fn id_in(e: std.json.Cursor, at: u64, i: u64) -> Option<str> fails { std.json.Bad } {
+    if !(e.kind()? is .Object) { return .None }
+    if e.opt_field("uuid")? is .Some(id) && id.kind()? is .Str { return .None }
+    let raw = std.text.from_utf8_lossy(e.raw()?).trim().clone()
+    let rest = raw[1..].trim().clone()
+    if rest.starts_with("}") { return .None }
+    .Some("{\"uuid\":\"${uuid_of("$at $i $raw")}\",$rest")
+}
+
 /// Adds the events on every whole line, and takes those lines away. There is no line end before `seen`.
-priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done: Imported) needs { Store, std.sys.Clock, std.tasks.Tasks } {
-    let a = Arrival { now: now_ms(), trusted: true, past: true }
+priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done: Imported) needs { Store, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let a = Arrival { now: now_ms(), trusted: true, past: true, ids: true }
     let lines: Vec<(u64, u64)> = []
     let from: u64 = 0
     loop {
@@ -306,16 +365,27 @@ priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done:
         from = std.num.min(end + 1, data.len())
     }
     let counts: [std.sync.Atomic<u64>; 3] = [std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0), std.sync.Atomic.new<u64>(0)]
+    let full: Mutex<Option<std.sys.IoError>> = std.sync.Mutex.new(.None)
+    defer { let _ = std.sync.Mutex.into_inner(move full) }
     std.tasks.for_n_unordered(lines.len(), std.num.max(std.tasks.Tasks.width(), 1), { i =>
-        let r: Option<Added> = try Store.add(std.bytes.trim_ascii(data.view_range(lines[i].0, lines[i].1)), a, false)
-        if r is .Some(added) {
-            let _ = counts[0].fetch_add(added.events, .Relaxed)
-            let _ = counts[1].fetch_add(added.twice, .Relaxed)
-        } else { let _ = counts[2].fetch_add(1, .Relaxed) }
+        let line = std.bytes.trim_ascii(data.view_range(lines[i].0, lines[i].1))
+        let r: Result<Added, AddError> = try Store.add(line, a, false)
+        if r is .Err(AddError.Upload(.NoId)) && with_ids(line, done.at + lines[i].0) is .Some(text) { r = try Store.add(text, a, false) }
+        match r {
+            .Ok(added) => {
+                let _ = counts[0].fetch_add(added.events, .Relaxed)
+                let _ = counts[1].fetch_add(added.twice, .Relaxed)
+            }
+            // A full disk says nothing about the line.
+            .Err(AddError.Disk(e)) => full.with({ mut f => f = .Some(e.clone()) })
+            .Err(_) => { let _ = counts[2].fetch_add(1, .Relaxed) }
+        }
     })
+    if full.with({ f => f.clone() }) is .Some(e) { fail e }
     done.events += counts[0].load(.Relaxed)
     done.twice += counts[1].load(.Relaxed)
     done.bad += counts[2].load(.Relaxed)
+    done.at += from
     data.consume(from)
 }
 
@@ -335,5 +405,9 @@ test "a file from PostHog can be imported" {
         assert n.events == 3 && n.twice == 0 && n.bad == 1 && Store.totals().events == 3
         std.sys.Stdio.Capture.feed_text("{\"event\":\"d\",\"distinct_id\":\"x\"}\n{\"event\":\"e\",\"distinct_id\":\"x\"}")
         assert import_file("-")?.events == 2 && Store.totals().events == 5
+        // Events without an id get the same one the next time, also in a list.
+        Store.remember()?
+        let again = import_file("/f")?
+        assert again.events == 0 && again.twice == 3 && Store.totals().events == 5
     }
 }

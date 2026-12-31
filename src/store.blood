@@ -76,18 +76,45 @@ priv struct Tables {
 priv struct Recent {
     new: Set<u64> = Set.new()
     old: Set<u64> = Set.new()
-    /// Everything from before an import, in order.
-    before: Vec<u64> = []
+    /// An import has to know every event, and not only the newest: these are the others, in order.
+    whole: bool = false
+    all: Vec<u64> = []
 }
 
 const RECENT: u64 = 200_000
 
 /// Whether this event came by before. It is remembered from now on.
 priv fn Recent.again(mut r: Recent, event: u64) -> bool {
-    if r.new.contains(event) || r.old.contains(event) || (try r.before.binary_search(event)) is .Ok(_) { return true }
-    if r.new.len() >= RECENT { r.old = std.mem.replace(mut r.new, Set.new()) }
+    if r.new.contains(event) || r.old.contains(event) || (try r.all.binary_search(event)) is .Ok(_) { return true }
+    if r.whole {
+        // The longer the list, the less often it is made again.
+        if r.new.len() >= std.num.max(RECENT, r.all.len() / 4) {
+            let more: Vec<u64> = [x for x in r.new.items_view()]
+            r.new = Set.new()
+            r.learn(more)
+        }
+    } else if r.new.len() >= RECENT { r.old = std.mem.replace(mut r.new, Set.new()) }
     let _ = r.new.insert(event)
     false
+}
+
+/// Puts more events in the list, which stays in order.
+priv fn Recent.learn(mut r: Recent, move more: Vec<u64>) {
+    more.sort()
+    let i = r.all.len()
+    let j = more.len()
+    for _ in 0..j { r.all.push(0) }
+    let to = i + j
+    while j > 0 {
+        to -= 1
+        if i > 0 && r.all[i - 1] > more[j - 1] {
+            i -= 1
+            r.all[to] = r.all[i]
+        } else {
+            j -= 1
+            r.all[to] = more[j]
+        }
+    }
 }
 
 priv fn Recent.forget(mut r: Recent, event: u64) {
@@ -118,8 +145,10 @@ priv fn Tables.remember(t: Tables) needs { std.sys.Fs } fails { std.sys.IoError 
         let p = plan.load(extras)?
         for r in 0..p.rows { all.push(number_of_row(p, r, t.seed)) }
     }
-    all.sort()
-    t.recent.with({ mut r => r.before = all.clone() })
+    t.recent.with({ mut r =>
+        r.whole = true
+        r.learn(all.clone())
+    })
 }
 
 /// Runs `f` with one table, which nobody else can use until it is done.
@@ -156,6 +185,8 @@ priv fn parse_name(name: str, ending: str) -> Option<(u64, u64)> {
 
 const LOG_HEAD: u64 = 28
 
+const FROM_FILE: u32 = 0x8000_0000
+
 /// One request in the log: how long it is, a checksum, when it came, when the SDK sent it, which of its events were
 /// here already, and the body as it came.
 priv fn log_record(body: [u8], a: Arrival, twice: [u64]) -> Vec<u8> {
@@ -164,7 +195,8 @@ priv fn log_record(body: [u8], a: Arrival, twice: [u64]) -> Vec<u8> {
     out.push_u32_le(0)
     out.push_u64_le(a.now.to_u64())
     out.push_u64_le((a.sent ?? std.i64.MIN).to_u64())
-    out.push_u32_le(twice.len().to_u32())
+    // The highest bit says that it is from a file. Then its times stay as they are.
+    out.push_u32_le(twice.len().to_u32() | (if a.past { FROM_FILE } else { 0 }))
     for r in twice { out.push_u32_le(r.to_u32()) }
     out.push_bytes(body)
     let sum = std.hash.crc32c(out.view_range(8, out.len()))
@@ -285,8 +317,9 @@ priv fn Shard.replay(mut s: Shard, path: str, mut all: Replayed, write: bool) ne
         if end > log.len() || std.hash.crc32c(log.view_range(at + 8, end)) != std.bytes.load_u32_le(log, at + 4) { break }
         let now = std.bytes.load_u64_le(log, at + 8).to_i64()
         let sent = std.bytes.load_u64_le(log, at + 16).to_i64()
-        let n = std.bytes.load_u32_le(log, at + 24).to_u64()
-        let a = Arrival { now, sent: if sent == std.i64.MIN { .None } else { .Some(sent) }, trusted: true }
+        let mark = std.bytes.load_u32_le(log, at + 24)
+        let n = (mark & (FROM_FILE - 1)).to_u64()
+        let a = Arrival { now, sent: if sent == std.i64.MIN { .None } else { .Some(sent) }, trusted: true, past: mark & FROM_FILE != 0 }
         if body_json(log.view_range(at + LOG_HEAD + n * 4, end), mut s.json) {
             let rows = s.hot.rows()
             let r: Option<Added> = try s.hot.read(s.json, a, false)

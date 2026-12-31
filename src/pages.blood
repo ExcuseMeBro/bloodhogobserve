@@ -329,9 +329,8 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
     let desk = Desk.read()
     if desk.charts.len() > 0 {
         out.push("<div class=\"lists\" style=\"grid-template-columns:repeat(auto-fit,minmax(380px,1fr))\">")
-        for i in 0..desk.charts.len() {
-            let c = desk.charts[i]
-            out.push("<section><header><h2>${esc(c.title)}</h2><form method=\"post\" action=\"/chart\"><input type=\"hidden\" name=\"remove\" value=\"$i\"><a href=\"/sql?q=${encode(c.sql)}&as=${c.kind}\">SQL</a> <button class=\"quiet\" style=\"padding:2px 8px;font-size:13px\">Remove</button></form></header>")
+        for c in desk.charts {
+            out.push("<section><header><h2>${esc(c.title)}</h2><form method=\"post\" action=\"/chart\"><input type=\"hidden\" name=\"remove\" value=\"${c.id}\"><a href=\"/sql?q=${encode(c.sql)}&as=${c.kind}\">SQL</a> <button class=\"quiet\" style=\"padding:2px 8px;font-size:13px\">Remove</button></form></header>")
             let r = try bloodstat.ask(c.sql, ask.now)
             match r {
                 .Ok(a) => out.push(draw(a, c.kind))
@@ -519,72 +518,14 @@ priv fn people_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs
     page("People", "/people", "<div class=\"top\"><h1>People</h1><form class=\"line\"><input name=\"find\" type=\"search\" value=\"${esc(find)}\" placeholder=\"Name, email or id\" aria-label=\"Find a person\"><button class=\"quiet\">Find</button></form></div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>Person</th><th>Last seen</th><th>First seen</th><th class=\"n\">Visits</th><th class=\"n\">Events</th><th>Time zone</th></tr></thead><tbody>$rows</tbody></table></div>")
 }
 
-/// Adds the fields of some JSON to a list. `once`: only those that aren't there yet.
-pub fn merge_json(mut all: Vec<(str, str)>, json: str, once: bool) {
-    let done: Option<()> = try {
-        let c = std.json.Cursor.new(json)
-        while c.next_field()? is .Some(f) {
-            let key = std.json.key_str(f.key_raw)?
-            let raw = std.text.from_utf8_lossy(f.value.raw()?)
-            // The web SDK names everything that a visitor doesn't have.
-            if raw == "null" { continue }
-            match all.find_index({ x => x.0 == key }) {
-                .Some(at) => if !once { all[at].1 = raw }
-                .None => all.push((key, raw))
-            }
-        }
-    }
-    let _ = done
-}
-
-pub fn json_of(all: [(str, str)]) -> str {
-    let out = "{"
-    for (k, v) in all { out.push("${if out.len() > 1 { "," } else { "" }}${std.json.encode(k)}:$v") }
-    out.push("}")
-    out
-}
-
-/// Everything the app told about people, as JSON for each: the first of what was only to be set once, and the last of the rest.
-pub fn told_all(who: str, now: i64) -> Map<u64, str> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let put = table("SELECT person_id, properties.$$set_once, properties.$$set, properties.$$unset FROM events WHERE $who AND (properties.$$set_once IS NOT NULL OR properties.$$set IS NOT NULL OR properties.$$unset IS NOT NULL) ORDER BY timestamp LIMIT 200000", now)
-    let people: Map<u64, Vec<(str, str)>> = Map.new()
-    for once in [true, false] {
-        for i in 0..put.rows.len() {
-            let person = count_in(put, i, 0).to_u64()
-            let all = people.get_cloned(person) ?? []
-            let json = cell(put, i, if once { 1 } else { 2 })
-            if !json.is_null() { merge_json(mut all, json.show(), once) }
-            if !once && !cell(put, i, 3).is_null() {
-                let done: Option<()> = try {
-                    let c = std.json.Cursor.new(cell(put, i, 3).show())
-                    while c.next_elem()? is .Some(e) {
-                        let name = e.as_str()?
-                        all.retain({ x => x.0 != name })
-                    }
-                }
-                let _ = done
-            }
-            people.insert(person, all)
-        }
-    }
-    let out: Map<u64, str> = Map.new()
-    for (person, all) in move people.into_entries() { out.insert(person, json_of(all)) }
-    out
-}
-
-/// The same for one person.
-pub fn told_about(who: str, now: i64) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    for (_, json) in told_all(who, now).entries() { return json.clone() }
-    "{}"
-}
-
 priv fn person_page(ask: Ask) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let id = ask.get("id")
     let .Some(person) = person_with(id) else { return with_status(page("Person", "/people", "<h1>Nobody has this id</h1>"), 404) }
     let who = "person_id = $person"
     let sum = table("SELECT min(timestamp), max(timestamp), count(), uniq($$session_id), any(person.properties.name), groupUniqArray(distinct_id), any(properties.$$referring_domain), any(properties.$$browser), any(properties.$$os), any(properties.$$timezone) FROM events WHERE $who", ask.now)
     let a = table("SELECT timestamp, event, properties.$$pathname, properties.$$el_text, properties.$$issue_message, $$session_id, uuid, toUnixTimestamp(timestamp), properties.$$event_type, properties.$$elements_chain FROM events WHERE $who AND event NOT IN ('$$pageleave', '$$web_vitals') ORDER BY timestamp DESC LIMIT 200", ask.now)
-    let told = told_about(who, ask.now)
+    let facts_of: Option<Map<u64, str>> = try told([person])
+    let known = (facts_of ?? Map.new()).get_cloned(person) ?? "{}"
     let today = local_now(ask.now)
     let name = if cell(sum, 0, 4).is_null() { short_id(id) } else { cell(sum, 0, 4).show() }
     let rows = ""
@@ -601,7 +542,7 @@ priv fn person_page(ask: Ask) -> http.Response needs { Store, People, Replays, s
         rows.push("<tr data-to=\"/event?id=$uuid&at=${show_num(count_in(a, i, 7))}\"><td class=\"t\">${if cell(a, i, 0) is .Time(t) { show_time(t)[11..19].clone() } else { "" }}</td><td>${esc(said(cell(a, i, 1), cell(a, i, 8)))} <span class=\"soft\">${esc(more)}</span></td><td>${esc(cell(a, i, 2).show())}</td></tr>")
     }
     let facts = "<dl><dt>First seen</dt><dd>${when(cell(sum, 0, 0), today)}</dd><dt>Last seen</dt><dd>${when(cell(sum, 0, 1), today)}</dd><dt>Visits</dt><dd>${pretty(count_in(sum, 0, 3))}</dd><dt>Events</dt><dd>${pretty(count_in(sum, 0, 2))}</dd><dt>Came from</dt><dd>${esc(value_name("$$referring_domain", cell(sum, 0, 6).show()))}</dd><dt>Uses</dt><dd>${esc(cell(sum, 0, 7).show())} on ${esc(cell(sum, 0, 8).show())}</dd><dt>Time zone</dt><dd>${esc(value_name("$$timezone", cell(sum, 0, 9).show()))}</dd><dt>Ids</dt><dd>${esc(cell(sum, 0, 5).show().replace("[", "").replace("]", "").replace("\"", "").replace(",", ", "))}</dd></dl>"
-    page(name, "/people", "<div class=\"top\"><h1>${esc(name)}</h1></div><div class=\"pair\"><div class=\"scroll\"><table class=\"table\"><tbody>$rows</tbody></table></div><div class=\"stack\">$facts${if told.len() > 2 { "<h2>What the app knows</h2>${properties_list(told, 300)}" } else { "" }}</div></div>")
+    page(name, "/people", "<div class=\"top\"><h1>${esc(name)}</h1></div><div class=\"pair\"><div class=\"scroll\"><table class=\"table\"><tbody>$rows</tbody></table></div><div class=\"stack\">$facts${if known.len() > 2 { "<h2>What the app knows</h2>${properties_list(known, 300)}" } else { "" }}</div></div>")
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -657,7 +598,7 @@ priv fn replay_file(ask: Ask) -> http.Response needs { Replays } {
 priv fn errors_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let desk = Desk.read()
     let show = ask.get("show")
-    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), any(properties.$$issue_place), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)) FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
+    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), any(properties.$$issue_place), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
     let days = table("SELECT properties.$$issue AS issue, dateDiff('day', timestamp, now()) AS d, count() FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue, d LIMIT 20000", ask.now)
     let now = local_now(ask.now)
     let rows = ""
@@ -854,14 +795,11 @@ priv fn draw(a: Answer, kind: str) -> str {
 }
 
 priv fn change_charts(req: http.Request) -> http.Response needs { Desk, std.sys.Clock } {
-    let s = Desk.read()
     let remove = form_value(req, "remove")
-    if remove.len() > 0 {
-        let _ = s.charts.try_remove(std.num.parse_u64(remove) ?? std.u64.MAX)
-    } else {
-        s.charts.push(Chart { title: clip(form_value(req, "title"), 100), sql: form_value(req, "sql"), kind: form_value(req, "kind"), made: now_ms(), changed: now_ms() })
-    }
-    let done: Option<()> = try Desk.write(s)
+    let c = Chart { title: clip(form_value(req, "title"), 100), sql: form_value(req, "sql"), kind: form_value(req, "kind"), made: now_ms(), changed: now_ms() }
+    let done: Option<()> = try change_desk({ mut s =>
+        if remove.len() > 0 { s.charts.retain({ c => "${c.id}" != remove }) } else { let _ = s.add_chart(c.clone()) }
+    })
     if done is .None { http.Response.status(503) } else { see_other("/") }
 }
 
@@ -893,13 +831,13 @@ priv fn setup_page(ask: Ask) -> http.Response needs { Store, Desk } {
 }
 
 priv fn change_setup(req: http.Request) -> http.Response needs { Desk } {
-    let s = Desk.read()
-    let token = form_value(req, "token").trim()
+    let token = form_value(req, "token").trim().clone()
     let forget = form_value(req, "forget")
     let record = form_value(req, "record")
-    if token.len() > 0 && token.len() <= 200 && !s.old_tokens.contains(token) { s.old_tokens.push(token) }
-    if forget.len() > 0 { s.old_tokens.retain({ t => t != forget }) }
-    if record.len() > 0 { s.record = record == "on" }
-    let done: Option<()> = try Desk.write(s)
+    let done: Option<()> = try change_desk({ mut s =>
+        if token.len() > 0 && token.len() <= 200 && !s.old_tokens.contains(token) { s.old_tokens.push(token.clone()) }
+        if forget.len() > 0 { s.old_tokens.retain({ t => t != forget }) }
+        if record.len() > 0 { s.record = record == "on" }
+    })
     if done is .None { http.Response.status(503) } else { see_other("/setup") }
 }

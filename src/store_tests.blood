@@ -289,3 +289,16 @@ test "a file can be imported again, also when its events are long in a file of o
         }
     }
 }
+
+test "an event from a file has the same time after a restart, whenever it was sent" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let old = "{\"uuid\":\"01a2c93b-9888-731f-8b27-3bb52b454142\",\"event\":\"a\",\"distinct_id\":\"b\",\"timestamp\":\"2026-03-01T00:00:00.000Z\",\"sent_at\":\"2026-03-01T01:00:00.000Z\"}"
+        let now: i64 = 1_798_711_200_000
+        provide { People.Disk("/d"), Store.Disk("/d") } {
+            assert Store.add(old, Arrival { now, trusted: true, past: true }, false)?.events == 1 && Store.totals().first == 1_772_323_200_000
+            // A phone whose clock is an hour behind is put right, before and after a restart.
+            assert Store.add(old.replace("2142", "2143").replace("454142", "454143"), Arrival { now, trusted: true }, false)?.events == 1 && Store.totals().last == now - 3_600_000
+        }
+        provide { People.Disk("/d"), Store.Disk("/d") } { assert Store.totals().events == 2 && Store.totals().first == 1_772_323_200_000 && Store.totals().last == now - 3_600_000 }
+    }
+}

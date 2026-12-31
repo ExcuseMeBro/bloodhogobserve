@@ -20,11 +20,16 @@ pub fn put_trouble(mut t: Hot, list: [u8]) {
     } catch {
         std.json.Bad { .. } => {}
     }
+    put_issue(mut t, if kind.len() == 0 && message.len() == 0 { "Error" } else { kind }, message, place, move sum)
+}
+
+/// Gives the newest event the number of its issue, and what that issue is about.
+pub fn put_issue(mut t: Hot, kind: str, message: str, place: str, move sum: std.hash.WyHash) {
     sum.update(kind)
     if place.len() == 0 { sum.update(steady(message)) }
     let id = std.bytes.Bytes.new()
     id.push_hex(sum.finish(), 16, .Lower)
-    for (key, value) in [("$$issue", id.to_str() ?? ""), ("$$issue_type", kind), ("$$issue_message", message), ("$$issue_place", place)] {
+    for (key, value) in [("$$issue", id.to_str() ?? ""), ("$$issue_type", kind.clone()), ("$$issue_message", message.clone()), ("$$issue_place", place.clone())] {
         if value.len() > 0 {
             let col = t.column(COL_EVENT, key)
             let _ = t.put(col, TAG_STR, value)

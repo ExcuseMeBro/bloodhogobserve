@@ -428,19 +428,23 @@ priv fn person_values(key: str, canon: [u32]) -> Map<u32, Value> needs { Store, 
         for c in 1..4u64 {
             let n = part.cols[c].values()
             if n == 0 { continue }
-            let values: Vec<Value> = [Value.Null]
-            // What is unset is a list of names. True stands for a name that is in it.
-            for code in 1..n + 1 { values.push(if c == 3 { if json_has(part.cols[c].entry(code)[1..], key) { .Bool(true) } else { .Null } } else { json_key(part.cols[c].entry(code)[1..], key) }) }
+            // What each value says about this property. Taking it away and setting it to null both leave nothing.
+            let values: Vec<Option<Value>> = [.None]
+            for code in 1..n + 1 {
+                let json = part.cols[c].entry(code)[1..]
+                let v: Option<Value> = if c == 3 { if json_has(json, key) { .Some(.Null) } else { .None } } else { json_key(json, key) }
+                values.push(if c == 2 && v is .Some(x) && x.is_null() { .None } else { v })
+            }
             for r in 0..part.rows {
-                let v = values[part.cols[c].codes[r].to_u64()]
-                if v.is_null() || part.cols[0].codes[r] == 0 { continue }
+                let .Some(v) = values[part.cols[c].codes[r].to_u64()] else { continue }
+                if part.cols[0].codes[r] == 0 { continue }
                 let id = part.cols[0].numbers[part.cols[0].codes[r].to_u64() - 1]
                 let who = if id.to_u64() < canon.len() { canon[id.to_u64()] } else { id }
                 let at = part.time(r)
                 if c == 2 {
                     if if first.get_view(who) is .Some(b) { at < b.0 } else { true } { first.insert(who, (at, v.clone())) }
                 } else if if last.get_view(who) is .Some(b) { at >= b.0 } else { true } {
-                    last.insert(who, (at, if c == 3 { .Null } else { v.clone() }))
+                    last.insert(who, (at, v.clone()))
                 }
             }
         }
@@ -462,11 +466,10 @@ priv fn json_has(json: [u8], key: str) -> bool {
     found ?? false
 }
 
-priv fn json_key(json: [u8], key: str) -> Value {
-    let v: Option<Value> = try {
-        if std.json.Cursor.new(json).opt_field(key)? is .Some(c) { json_value(c)? } else { .Null }
-    }
-    v ?? .Null
+/// The value of a field, or `None` if the field isn't there.
+priv fn json_key(json: [u8], key: str) -> Option<Value> {
+    let found: Option<Value> = try { json_value(std.json.Cursor.new(json).field(key)?)? }
+    found
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -1421,9 +1424,12 @@ priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Ans
     let look = Store.look(p.keys, p.from, p.to, Extras { times: true, uuids: p.extras.uuids })
     let answer = Answer { names: [it.name.clone() for it in p.items] }
     let need = p.offset + p.want
-    let newest_first = p.order.len() == 0 || (p.order.len() == 1 && p.order[0].0 is .Field(.Time) && p.order[0].1)
+    // `ORDER BY timestamp DESC, uuid DESC` puts events with the same time in the order of their ids. That is always the
+    // same order, so a list can go on where it stopped.
+    let by_id = p.order.len() == 2 && p.order[0].0 is .Field(.Time) && p.order[0].1 && p.order[1].0 is .Field(.Uuid) && p.order[1].1
+    let newest_first = by_id || p.order.len() == 0 || (p.order.len() == 1 && p.order[0].0 is .Field(.Time) && p.order[0].1)
     let rows: Vec<(Vec<Value>, Vec<Value>)> = []
-    let down: Vec<bool> = if newest_first { [true] } else { [o.1 for o in p.order] }
+    let down: Vec<bool> = if newest_first && !by_id { [true] } else { [o.1 for o in p.order] }
     let hot: Vec<Part> = look.hot
     hot.sort_by { a, b => b.max_ts.cmp(a.max_ts) }
     let plans = look.plans
@@ -1436,7 +1442,7 @@ priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Ans
         if newest_first && rows.len() > need && rows[need].1[0] is .Time(oldest) && !is_hot && p.world.zone.local(max_ts) < oldest { break }
         let loaded: Vec<Part> = []
         if !is_hot { loaded.push(plans[at - hot.len()].load(Extras { times: true, uuids: p.extras.uuids }) catch { e => fail AskError.Disk(e) }) }
-        if is_hot { p.pick_rows(hot[at], newest_first, need, own, mut rows) } else { p.pick_rows(loaded[0], newest_first, need, own, mut rows) }
+        if is_hot { p.pick_rows(hot[at], newest_first, by_id, need, own, mut rows) } else { p.pick_rows(loaded[0], newest_first, by_id, need, own, mut rows) }
         answer.scanned += if is_hot { hot[at].rows } else { loaded[0].rows }
         if rows.len() > need {
             rows.sort_by { a, b => order_rows(a.1, b.1, down) }
@@ -1449,13 +1455,13 @@ priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Ans
 }
 
 /// Adds the rows of one part, with the values they are sorted by.
-priv fn Plan.pick_rows(p: Plan, part: Part, newest_first: bool, need: u64, own: u64, mut rows: Vec<(Vec<Value>, Vec<Value>)>) {
+priv fn Plan.pick_rows(p: Plan, part: Part, newest_first: bool, by_id: bool, need: u64, own: u64, mut rows: Vec<(Vec<Value>, Vec<Value>)>) {
     let sel = p.choose(part)
     // Rows are sorted by time, so the newest are at the end.
-    if newest_first && sel.len() > need + 1 { sel = sel[sel.len() - need - 1..].to_vec() }
+    if newest_first && sel.len() > need + 1 { sel = if by_id { newest_rows(part, sel, need + 1) } else { sel[sel.len() - need - 1..].to_vec() } }
     if sel.len() == 0 { return }
     let lanes: Vec<Lane> = [if it.expr is .Prop(_) { Lane {} } else { p.lane(part, it.expr, sel) } for it in p.items]
-    let by: Vec<Lane> = if newest_first { [p.lane(part, .Field(.Time), sel)] } else { [p.lane(part, o.0, sel) for o in p.order] }
+    let by: Vec<Lane> = if newest_first && !by_id { [p.lane(part, .Field(.Time), sel)] } else { [p.lane(part, o.0, sel) for o in p.order] }
     for r in sel {
         let row: Vec<Value> = []
         for i in 0..lanes.len() {
@@ -1467,6 +1473,22 @@ priv fn Plan.pick_rows(p: Plan, part: Part, newest_first: bool, need: u64, own: 
         }
         rows.push((move row, [l.value(part, if l.slots.len() == 0 { 0 } else { l.slots[r.to_u64()].to_u64() }) for l in by]))
     }
+}
+
+/// The `n` newest rows. Of those with the time where the cut is, the ones with the highest ids.
+priv fn newest_rows(part: Part, sel: [u16], n: u64) -> Vec<u16> {
+    let cut = sel.len() - n
+    let time = part.time(sel[cut].to_u64())
+    if cut == 0 || part.time(sel[cut - 1].to_u64()) != time { return sel[cut..].to_vec() }
+    let from = cut
+    while from > 0 && part.time(sel[from - 1].to_u64()) == time { from -= 1 }
+    let to = cut
+    while to < sel.len() && part.time(sel[to].to_u64()) == time { to += 1 }
+    let same = sel[from..to].to_vec()
+    same.sort_by { a, b => std.bytes.cmp(part.uuids.view_range(b.to_u64() * 16, b.to_u64() * 16 + 16), part.uuids.view_range(a.to_u64() * 16, a.to_u64() * 16 + 16)) }
+    same.truncate(to - cut)
+    for r in sel[to..] { same.push(r) }
+    same
 }
 
 /// All properties of one event as JSON.

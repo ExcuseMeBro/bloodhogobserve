@@ -66,6 +66,7 @@ Both are on the page **Set up**. To choose the key yourself, set `BLOODSTAT_KEY`
 
 ## Backups and updates
 
+- **Who can look inside:** only the user that runs it. Your key is in the data folder, so keep it that way.
 - **Backup:** everything is in the data folder. Stop Bloodstat for a moment, and copy the folder.
 - **Update:** run the install command again, put the new program in place of the old one, and restart it. The data stays as it is.
 

@@ -12,6 +12,8 @@ On 31 December 2026, on one machine: a virtual machine with 4 cores of an Apple 
 | Ten questions about 10 million events | 19.96 s | 0.24 s |
 | 10 million events on disk | 2.4 GB | 0.95 GB |
 
+Version 0.2.0 is as fast. On a Mac with an M1 Max, both take 34 ms for the ten questions about a million events, and get those events in at 900,000 a second. The program grew from 1.7 to 1.9 MB.
+
 ## The ten questions
 
 The same 10,015,100 made-up events were in both: a web shop during 60 days, with every property that posthog-js sends. Both got the same SQL through the same address, `POST /api/projects/1/query/`. This is the middle one of 15 answers, or of 3 to 5 for slow ones. [`same.mjs`](same.mjs) checks that all answers are the same. The only difference is the percentile, which PostHog estimates from a sample.
