@@ -166,6 +166,9 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let is_demo = o.verb == "demo"
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
+    // Before anything runs side by side: a thread that is older than this would let a signal end the program on Linux.
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer signals.close() ?? ()
     provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone(), o.postgres.len() > 0), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Maps.Disk(o.data.clone()), Crowd.Here } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
@@ -192,8 +195,6 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
   Data    ${o.data}, ${with_commas(t.events)} events
 
 ")?
-        let signals = std.sys.Signals.open([.Int, .Term])?
-        defer signals.close() ?? ()
         let stop = std.sync.Atomic.new<bool>(false)
         let limits = http.Config { max_body: 32 * 1024 * 1024, max_head: 64 * 1024, max_headers: 100 }
         let how = http.ServeOptions { config: limits, tick_ms: .Some(500), drain_ms: 2000, max_conns: 10_000 }
