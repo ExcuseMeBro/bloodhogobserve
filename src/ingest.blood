@@ -28,6 +28,8 @@ pub struct Added {
     pub twice: u64 = 0
     /// Where people clicked, moved and scrolled.
     pub heat: Vec<Warm> = []
+    /// The types of groups that it told something about.
+    pub groups: Vec<str> = []
 }
 
 /// The visitor with this hash turned out to be this person. `force`: also if that visitor was somebody already.
@@ -83,6 +85,7 @@ priv struct Envelope {
     heat: Vec<Warm> = []
     /// How many places this request may still have.
     heat_left: u64 = 50_000
+    groups: Vec<str> = []
 }
 
 /// The event that is being read.
@@ -105,6 +108,8 @@ priv struct Row {
     heat: Vec<u8> = []
     /// It says how far somebody scrolled on the page before.
     scrolled: bool = false
+    /// It says something about a group.
+    group: bool = false
 }
 
 /// Adds the events of one request. If anything is wrong with it, none of them is added.
@@ -141,7 +146,7 @@ pub fn Hot.read(mut t: Hot, json: [u8], a: Arrival, want_ids: bool) -> Added nee
         w.at = possible(if w.exact { w.at } else { w.at - ahead }, a.now)
         w.row -= start
     }
-    Added { events: t.rows() - start, ids: e.ids, joins: e.joins, heat: e.heat }
+    Added { events: t.rows() - start, ids: e.ids, joins: e.joins, heat: e.heat, groups: e.groups }
 }
 
 /// A time that can't be right, because it is before 1970 or after tomorrow, becomes the time of arrival.
@@ -232,6 +237,7 @@ priv fn read_object(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, a: Arriva
                 row.failed = std.bytes.eq(s, "$$exception")
                 row.thought = std.bytes.eq(s, "$$ai_generation") || std.bytes.eq(s, "$$ai_embedding")
                 row.only_heat = std.bytes.eq(s, "$$$$heatmap")
+                row.group = std.bytes.eq(s, "$$groupidentify")
             }
             .Person => {
                 open_row(mut t, mut row)
@@ -339,6 +345,10 @@ priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { Peo
     if row.only_heat {
         drop_row(mut t, mut e, row)
         return
+    }
+    if row.group && e.groups.len() < 20 {
+        let kind = t.text_at(r, "$$group_type")
+        if kind.len() > 0 && kind.len() <= 200 && !e.groups.contains(kind) { e.groups.push(kind) }
     }
     if row.anon.len() == 0 && row.alias.len() == 0 { return }
     let event = entry_text(t.cols[COL_EVENT].dict.entry(t.cols[COL_EVENT].codes[r].to_u64()))

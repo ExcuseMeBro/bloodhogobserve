@@ -3,10 +3,19 @@ namespace bloodstat
 
 const QUESTIONS: [str; 5] = ["open", "link", "rating", "single_choice", "multiple_choice"]
 
-pub fn check_survey(mut f: Fields) -> Option<str> {
+pub fn check_survey(mut f: Fields, s: Settings, id: u64, sent: Fields) -> Option<str> {
     if f.text("name").len() == 0 { return .Some("A survey needs a name.") }
     if f.text("type").len() == 0 { f.set("type", "\"popover\"") }
     if !is_one_of(["popover", "widget", "api", "external_survey"], f.text("type")) { return .Some("A survey is a popover, a widget, or for the API.") }
+    // What can't be done is refused, and not left out without a word.
+    if f.text("schedule").len() > 0 && !is_one_of(["once", "always"], f.text("schedule")) { return .Some("A survey is asked once, or always. I can't ask it again after some days.") }
+    if (f.num("iteration_count") ?? 0.0) > 0.0 { return .Some("I can't ask a survey again after some days. Leave out iteration_count.") }
+    if f.num("response_sampling_limit") is .Some(_) { return .Some("I can't spread the answers over days. Use responses_limit to stop after a number of them.") }
+    if list_of((Fields.read((Fields.read(f.raw("conditions")) ?? Fields {}).raw("actions")) ?? Fields {}).raw("values")).len() > 0 { return .Some("There are no actions here. Name the events in conditions.") }
+    for name in ["linked_flag_id", "targeting_flag_id"] {
+        if (id == 0 || sent.has(name)) && f.num(name) is .Some(_) && s.find_thing("flag", f.raw(name)) is .None { return .Some("There is no flag ${f.raw(name)}.") }
+    }
+    if id > 0 && !sent.has("questions") { return .None }
     let questions = list_of(f.raw("questions"))
     if questions.len() == 0 { return .Some("A survey needs a question.") }
     let out: Vec<str> = []
@@ -27,22 +36,96 @@ pub fn check_survey(mut f: Fields) -> Option<str> {
     .None
 }
 
-/// The surveys that are running, for posthog-js.
+/// The surveys that are running, in the order in which they started.
+priv fn running(s: Settings) -> Vec<(Thing, Fields)> {
+    let out: Vec<(Thing, Fields)> = []
+    for (t, f) in s.of_kind("survey") { if is_running(f) && !f.yes("archived") { out.push((t.clone(), f.clone())) } }
+    out.sort_by { a, b => (parse_time(a.1.text("start_date")) ?? 0).cmp(parse_time(b.1.text("start_date")) ?? 0) }
+    out
+}
+
+/// The surveys that are running, for posthog-js. It gets no description, because that may be only for you.
 pub fn running_surveys(s: Settings) -> Vec<str> {
     let out: Vec<str> = []
-    for (t, f) in s.of_kind("survey") {
-        if !is_running(f) || f.yes("archived") { continue }
+    for (t, f) in running(s) {
+        if f.text("type") == "external_survey" { continue }
         let one = Fields {}
-        one.set("id", js(survey_uuid(t.id)))
-        for key in ["name", "description", "type", "schedule", "questions", "conditions", "appearance", "start_date", "end_date", "current_iteration", "current_iteration_start_date", "enable_partial_responses", "translations"] { one.set(key, if f.has(key) { f.raw(key) } else { "null" }) }
-        // A survey can be only for people with a flag.
-        for (flag, fields) in s.of_kind("flag") {
-            if "${flag.id}" == f.raw("linked_flag_id") { one.set("linked_flag_key", fields.raw("key")) }
-            if "${flag.id}" == f.raw("targeting_flag_id") { one.set("targeting_flag_key", fields.raw("key")) }
+        one.set("id", js(t.uuid()))
+        for key in ["name", "type", "schedule", "questions", "conditions", "appearance", "start_date", "end_date", "current_iteration", "current_iteration_start_date", "enable_partial_responses", "translations"] { one.set(key, if f.has(key) { f.raw(key) } else { "null" }) }
+        // A survey can be only for people with a flag. If that is gone, it is for nobody.
+        let lost = false
+        for (name, to) in [("linked_flag_id", "linked_flag_key"), ("targeting_flag_id", "targeting_flag_key")] {
+            if f.num(name) is .None { continue }
+            if s.find_thing("flag", f.raw(name)) is .Some(i) && !s.things[i].fields().yes("deleted") { one.set(to, s.things[i].fields().raw("key")) } else { lost = true }
         }
+        if lost { continue }
+        one.set("internal_targeting_flag_key", unanswered_flag(t, f).raw("key"))
         out.push(one.json())
     }
     out
+}
+
+const AIMED: str = "survey-targeting-"
+
+/// A flag that is on for people who didn't answer a survey or close it. posthog-js asks for it, so that nobody gets the
+/// same survey again on another device.
+priv fn unanswered_flag(t: Thing, f: Fields) -> Fields {
+    let id = t.uuid()
+    let base = "${unset("$$survey_dismissed/$id")},${unset("$$survey_responded/$id")}"
+    let wait = round_off((Fields.read(f.raw("conditions")) ?? Fields {}).num("seenSurveyWaitPeriodInDays") ?? 0.0, 9999.0)
+    // Somebody who saw another survey can have some days of rest.
+    let groups: Vec<str> = if wait > 0 { ["$base,${unset("$$survey_last_seen_date")}", "$base,{\"key\":\"$$survey_last_seen_date\",\"type\":\"person\",\"operator\":\"is_date_before\",\"value\":\"${wait}d\"}"] } else { [base] }
+    let out = Fields {}
+    out.set("key", js("$AIMED${t.id}-custom"))
+    out.set("name", js("Targeting flag for survey ${f.text("name")}"))
+    out.set("active", if is_running(f) { "true" } else { "false" })
+    out.set("filters", "{\"groups\":[${std.text.join(["{\"variant\":\"\",\"rollout_percentage\":100,\"properties\":[$x]}" for x in groups], ",")}]}")
+    out
+}
+
+priv fn unset(key: str) -> str { "{\"key\":${js(key)},\"type\":\"person\",\"operator\":\"is_not_set\",\"value\":\"is_not_set\"}" }
+
+/// The flags of all surveys that are running.
+pub fn survey_flags(s: Settings) -> Vec<(Thing, Fields)> { [(x.0.clone(), unanswered_flag(x.0, x.1)) for x in running(s)] }
+
+/// Reads what PostHog's API says about a survey. Its flags have other numbers there.
+pub fn adopt_survey(mut f: Fields, s: Settings, sent: Fields) -> Option<str> {
+    let id = sent.text("id").ascii_lower_str()
+    if pack_uuid(id) is .Some(_) && s.find_thing("survey", id) is .None { f.set("id", js(id)) }
+    let theirs = Fields.read(sent.raw("targeting_flag")) ?? Fields {}
+    if theirs.raw("filters").starts_with("{") {
+        if !f.raw("targeting_flag_filters").starts_with("{") { f.set("targeting_flag_filters", theirs.raw("filters")) }
+        f.set("targeting_flag_id", "null")
+    }
+    let key = (Fields.read(sent.raw("linked_flag")) ?? Fields {}).text("key")
+    if key.len() == 0 { return .None }
+    for (t, flag) in s.of_kind("flag") {
+        if flag.text("key") != key { continue }
+        f.set("linked_flag_id", "${t.id}")
+        return .None
+    }
+    .Some("There is no flag $key. Make that first.")
+}
+
+/// Ends the surveys that have as many answers as somebody wanted.
+pub fn close_full_surveys(now: i64) needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let full: Vec<u64> = []
+    for (t, f) in Desk.read().of_kind("survey") {
+        let most = f.num("responses_limit") ?? 0.0
+        if !is_running(f) || most < 1.0 { continue }
+        let a = table("SELECT uniqExact($SENDING) FROM events WHERE $ANSWERED AND properties.$$survey_id = ${quote(t.uuid())}", now)
+        if a.rows.len() > 0 && (a.rows[0][0].num() ?? 0.0) >= most { full.push(t.id) }
+    }
+    if full.len() == 0 { return }
+    let _: Option<()> = try change_desk({ mut s =>
+        for id in full {
+            let change = Fields {}
+            change.set("end_date", js_moment(now))
+            // Without the limit, somebody can go on with it.
+            change.set("responses_limit", "null")
+            let _ = change_thing(mut s, "survey", "$id", change, now)
+        }
+    })
 }
 
 /// A survey that is only for some people has a flag of its own, which says who they are.
@@ -61,13 +144,13 @@ pub fn aim_survey(mut s: Settings, i: u64, now: i64) -> Option<str> {
     let at = s.find_thing("flag", f.raw("targeting_flag_id"))
     let flag = if at is .Some(k) { s.things[k].fields() } else { Fields {} }
     if at is .None {
-        flag.set("key", js("survey-targeting-${s.things[i].id}"))
+        flag.set("key", js("$AIMED${s.things[i].id}"))
         flag.set("name", js("Targeting flag for survey ${f.text("name")}"))
         flag.set("active", "true")
     }
     flag.set("filters", f.raw("targeting_flag_filters"))
     let own: u64 = if at is .Some(k) { s.things[k].id } else { 0 }
-    if check_flag(mut flag, s, own) is .Some(why) { return .Some(why.clone()) }
+    if check_flag(mut flag, s, own, true) is .Some(why) { return .Some(why.clone()) }
     if at is .Some(k) { s.things[k].json = flag.json() } else {
         f.set("targeting_flag_id", "${s.add_thing("flag", flag, now)}")
         s.things[i].json = f.json()
@@ -117,7 +200,7 @@ priv fn answer_sql(i: u64, id: str) -> str {
 }
 
 pub fn survey_outcome(t: Thing, f: Fields, from: i64, to: i64, details: bool, now: i64) -> SurveyOutcome needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
-    let mine = "properties.$$survey_id = ${quote(survey_uuid(t.id))} AND timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to)}"
+    let mine = "properties.$$survey_id = ${quote(t.uuid())} AND timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to)}"
     let out = SurveyOutcome {}
     let a = ask("SELECT if($ANSWERED, 'survey sent', event) AS what, count(), uniqExact($SENDING), uniq(person_id), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) FROM events WHERE (event IN ('survey shown', 'survey dismissed') OR $ANSWERED) AND $mine GROUP BY what", now)?
     for row in a.rows {
@@ -180,20 +263,13 @@ pub fn survey_answers(t: Thing, f: Fields, from: i64, to: i64, limit: u64, offse
     let cols: Vec<str> = []
     for i in 0..list.len() { cols.push(", argMax(${answer_sql(i, (Fields.read(list[i]) ?? Fields {}).text("id"))}, timestamp)") }
     let last = std.text.join(["argMax($x, timestamp)" for x in ["toString(uuid)", "distinct_id", "$$session_id", "person_id", "properties.$$current_url", "properties.$$device_type", "properties.$$browser", "properties.$$os"]], ", ")
-    let a = ask("SELECT $SENDING AS sending, max(toUnixTimestamp64Milli(timestamp)) AS t, $last${std.text.join(cols, "")} FROM events WHERE $ANSWERED AND properties.$$survey_id = ${quote(survey_uuid(t.id))} AND timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to)} GROUP BY sending ORDER BY t DESC, sending LIMIT $limit OFFSET $offset", now)?
+    let a = ask("SELECT $SENDING AS sending, max(toUnixTimestamp64Milli(timestamp)) AS t, $last${std.text.join(cols, "")} FROM events WHERE $ANSWERED AND properties.$$survey_id = ${quote(t.uuid())} AND timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to)} GROUP BY sending ORDER BY t DESC, sending LIMIT $limit OFFSET $offset", now)?
     let out: Vec<Given> = []
     for r in a.rows {
         let text = [if x.is_null() { "" } else { x.show() } for x in r]
         out.push(Given { uuid: text[2].clone(), who: text[3].clone(), visit: text[4].clone(), at: (r[1].num() ?? 0.0).to_i64(), person: (r[5].num() ?? 0.0).to_u64(), place: text[6].clone(), device: text[7].clone(), browser: text[8].clone(), os: text[9].clone(), answers: [text[k].clone() for k in 10..text.len()] })
     }
     out
-}
-
-/// A time in an address: `-7d`, a day, or a moment.
-priv fn moment_named(text: str, zone: Zone, now: i64, end: bool) -> Option<i64> {
-    if text.len() == 0 { return .None }
-    let x = day_named(text, zone.local(now), end) ?? return .None
-    .Some(if text.contains("T") && !text.starts_with("-") { x } else { zone.utc(x) })
 }
 
 /// The time that a request about a survey is about: since it began, or what the address says.
@@ -218,7 +294,7 @@ pub fn survey_stats_json(t: Thing, f: Fields, r: SurveyOutcome) -> str {
         let q = r.questions[i]
         questions.push("{\"question_id\":${js(q.id)},\"question_index\":$i,\"question_text\":${js(q.text)},\"question_type\":${js(q.kind)},\"response_count\":${q.answers},\"distribution\":{${std.text.join(["${js(g.0)}:${g.1}" for g in q.given if g.1 > 0], ",")}},\"average\":${if q.average is .Some(x) { show_num(x) } else { "null" }}}")
     }
-    "{\"survey_id\":${js(survey_uuid(t.id))},\"start_date\":${if f.has("start_date") { f.raw("start_date") } else { "null" }},\"end_date\":${if f.has("end_date") { f.raw("end_date") } else { "null" }},\"stats\":{\"survey shown\":${tally_json(r.shown, .Some(only))},\"survey dismissed\":${tally_json(r.dismissed, .None)},\"survey sent\":${tally_json(r.sent, .None)}},\"rates\":{\"response_rate\":${part_of(r.sent.events, r.shown.events)},\"dismissal_rate\":${part_of(r.dismissed.events, r.shown.events)},\"unique_users_response_rate\":${part_of(r.sent.people, r.shown.people)},\"unique_users_dismissal_rate\":${part_of(r.dismissed.people, r.shown.people)}},\"per_question_stats\":[${std.text.join(questions, ",")}]}"
+    "{\"survey_id\":${js(t.uuid())},\"start_date\":${if f.has("start_date") { f.raw("start_date") } else { "null" }},\"end_date\":${if f.has("end_date") { f.raw("end_date") } else { "null" }},\"stats\":{\"survey shown\":${tally_json(r.shown, .Some(only))},\"survey dismissed\":${tally_json(r.dismissed, .None)},\"survey sent\":${tally_json(r.sent, .None)}},\"rates\":{\"response_rate\":${part_of(r.sent.events, r.shown.events)},\"dismissal_rate\":${part_of(r.dismissed.events, r.shown.events)},\"unique_users_response_rate\":${part_of(r.sent.people, r.shown.people)},\"unique_users_dismissal_rate\":${part_of(r.dismissed.people, r.shown.people)}},\"per_question_stats\":[${std.text.join(questions, ",")}]}"
 }
 
 priv fn js_or_null(s: str) -> str { if s.len() == 0 { "null" } else { js(s) } }

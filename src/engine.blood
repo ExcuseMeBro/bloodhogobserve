@@ -1056,12 +1056,14 @@ priv fn Plan.add_up(p: Plan, part: Part, sel: [u16], groups: [u32], f: Agg, args
             let hashes: Vec<Vec<u64>> = [l.hashes(part, p.seed) for l in lanes]
             for k in 0..sel.len() {
                 let h: u64 = 0
+                let none = false
                 for j in 0..lanes.len() {
                     let slot = if lanes[j].slots.len() == 0 { 0 } else { lanes[j].slots[sel[k].to_u64()].to_u64() }
                     let x = hashes[j][slot]
+                    none = none || x == 0
                     h = if lanes.len() == 1 { x } else { std.hash.mix64(h.wrapping_add(x).wrapping_add(j + 1)) }
                 }
-                if h != 0 { let _ = t.hashes[groups[k].to_u64()].insert(h) }
+                if !none && h != 0 { let _ = t.hashes[groups[k].to_u64()].insert(h) }
             }
         }
         .Sums => {
@@ -1800,11 +1802,15 @@ priv fn total_of(e: Expr, t: Answer, rows: [u64], w: World) -> Value {
             .Count => if !v.is_null() { n += 1 }
             .Uniq => {
                 let key = v.show()
+                // Several values count together, and not if one of them is missing.
+                let none = v.is_null()
                 for j in 1..args.len() {
+                    let more = eval(args[j], w, { x => named(t, r, x) })
+                    none = none || more.is_null()
                     key.push("\u{1}")
-                    key.push(eval(args[j], w, { x => named(t, r, x) }).show())
+                    key.push(more.show())
                 }
-                if !v.is_null() { let _ = seen.insert(key) }
+                if !none { let _ = seen.insert(key) }
             }
             .Sum | .Avg | .Quantile => if v.num() is .Some(x) {
                 n += 1

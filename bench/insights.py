@@ -5,16 +5,16 @@ now = dt.datetime.now(dt.timezone.utc); today = now.replace(hour=0, minute=0, se
 ev = []
 for i in range(30000):
     t = now - dt.timedelta(seconds=random.expovariate(1 / (9 * 86400)))
-    ev.append({'uuid': '01a1c93b-9888-731f-8b27-%012x' % i, 'event': random.choices(['view', 'add', 'pay', 'other'], [60, 20, 10, 10])[0], 'distinct_id': 'p%d' % int(random.triangular(0, 3000, 100)), 'timestamp': t.strftime('%Y-%m-%dT%H:%M:%S.') + '%03dZ' % (t.microsecond // 1000), 'properties': {'browser': random.choice(['Chrome', 'Safari', 'Firefox', None]), 'amount': random.randrange(1, 100)}})
+    ev.append({'uuid': '01a1c93b-9888-731f-8b27-%012x' % i, 'event': random.choices(['view', 'add', 'pay', 'other'], [60, 20, 10, 10])[0], 'distinct_id': 'p%d' % int(random.triangular(0, 3000, 100)), 'timestamp': t.strftime('%Y-%m-%dT%H:%M:%S.') + '%03dZ' % (t.microsecond // 1000), 'properties': {'browser': random.choice(['Chrome', 'Safari', 'Firefox', None]), 'amount': random.randrange(1, 100), **({'page': '/%s' % 'abcdefghijkl'[min(int(random.expovariate(.35)), 11)]} if random.random() < .9 else {})}})
 # Some things happen in the same millisecond, in any order.
 for a in random.sample(ev, 3000): ev.append({**a, 'uuid': '01a1c93b-9888-731f-8b28-%012x' % len(ev), 'event': random.choice(['view', 'add', 'pay'])})
 random.shuffle(ev)
 open(D + '/e', 'w').write('\n'.join(map(json.dumps, ev))); subprocess.run([BIN, 'import', D + '/e', '--data', D + '/d'], env=env, capture_output=True)
 p = subprocess.Popen([BIN, '--data', D + '/d', '--port', str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(.8)
-def ask(q):
+def ask(q, more=False):
     c = http.client.HTTPConnection('127.0.0.1', PORT); t = time.time(); c.request('POST', '/api/projects/1/query/', json.dumps({'query': q}), {'Authorization': 'Bearer k'}); r = json.loads(c.getresponse().read())
     if 'results' not in r: print('ERROR', r)
-    return r.get('results')
+    return (r.get('results'), r.get('hasMore')) if more else r.get('results')
 T = lambda e: dt.datetime.strptime(e['timestamp'], '%Y-%m-%dT%H:%M:%S.%fZ').replace(tzinfo=dt.timezone.utc)
 for e in ev: e['t'] = T(e)
 failed = 0
@@ -32,7 +32,47 @@ check('median', r[3]['data'], [statistics.median(x) if (x := [e['properties']['a
 r = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('view')], 'breakdownFilter': {'breakdown': 'browser', 'breakdown_type': 'event'}, 'interval': 'week'})
 want = {b: sum(e['event'] == 'view' and e['properties']['browser'] == b for e in inside) for b in ['Chrome', 'Safari', 'Firefox', None]}
 check('split', {(None if x['breakdown_value'].startswith('$$_') else x['breakdown_value']): x['count'] for x in r}, want)
-r = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('pay'), node('view')], 'trendsFilter': {'formula': 'A / B * 100'}}); check('formula', [round(x, 6) for x in r[0]['data']], [round(sum(e['event'] == 'pay' for e in by[d]) / max(1, sum(e['event'] == 'view' for e in by[d])) * 100, 6) for d in days])
+many = lambda d, name: sum(e['event'] == name for e in by[d]); share = lambda a, b: a / b * 100 if b else 0
+r = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('pay'), node('view')], 'trendsFilter': {'formula': 'A / B * 100'}}); check('formula', [round(x, 6) for x in r[0]['data']], [round(share(many(d, 'pay'), many(d, 'view')), 6) for d in days])
+check('a formula of everything', round(r[0]['count'], 6), round(share(sum(many(d, 'pay') for d in days), sum(many(d, 'view') for d in days)), 6))
+# What has no line of its own goes together in one, and every kind of sum has its own way to do that.
+OTHER, NONE = '$$_posthog_breakdown_other_$$', '$$_posthog_breakdown_null_$$'
+def split_lines(rows, value, count, fold, most, adds=False):
+    cell = collections.defaultdict(list); part = lambda e: '' if value(e) is None else str(value(e))
+    for e in rows: cell[part(e), e['t'].strftime('%Y-%m-%d')].append(e)
+    if adds:
+        first = {}
+        for e in sorted(rows, key=lambda e: e['t']): first.setdefault((part(e), e['distinct_id']), e['t'].strftime('%Y-%m-%d'))
+        line = {p: list(itertools.accumulate(sum(1 for (q, _), d in first.items() if q == p and d == x) for x in days)) for p in {part(e) for e in rows}}
+    else: line = {p: [count(cell[p, d]) if (p, d) in cell else 0 for d in days] for p in {part(e) for e in rows}}
+    size = lambda p: line[p][-1] if adds else sum(line[p])
+    order = sorted(line, key=lambda p: (p == '', -round(size(p), 6), p)); out = [(p or NONE, line[p]) for p in order[:most]]
+    if len(order) > most: out.append((OTHER, [fold([line[p][i] for p in order[most:] if adds or (p, d) in cell] or [0]) for i, d in enumerate(days)]))
+    return out
+views = [e for e in inside if e['event'] == 'view']; amount = lambda es: [e['properties']['amount'] for e in es]
+for name, math, count, fold in [('events', {}, len, sum), ('people', {'math': 'dau'}, lambda es: len({e['distinct_id'] for e in es}), sum), ('sums', {'math': 'sum', 'math_property': 'amount'}, lambda es: sum(amount(es)), sum), ('largest', {'math': 'max', 'math_property': 'amount'}, lambda es: max(amount(es)), max), ('smallest', {'math': 'min', 'math_property': 'amount'}, lambda es: min(amount(es)), min), ('averages', {'math': 'avg', 'math_property': 'amount'}, lambda es: statistics.mean(amount(es)), sum), ('running total of people', {'math': 'dau'}, None, sum)]:
+    for prop, value in [('page', lambda e: e['properties'].get('page')), ('browser', lambda e: e['properties']['browser'])]:
+        adds = count is None; r, more = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('view', **math)], 'breakdownFilter': {'breakdown': prop, 'breakdown_limit': 6}, **({'trendsFilter': {'display': 'ActionsLineGraphCumulative'}} if adds else {})}, True)
+        want = split_lines(views, value, count, fold, 6, adds); rounded = lambda x: [(p, [round(v, 6) for v in vs]) for p, vs in x]
+        check(f'{name} by {prop}', (rounded((x['breakdown_value'], x['data']) for x in r), more), (rounded(want), want[-1][0] == OTHER))
+        if adds: check(f'  the count of {name}', [x['count'] for x in r], [vs[-1] for _, vs in want])
+# One number for everything, and people who are there on two days are one.
+r, more = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('view', math='dau')], 'breakdownFilter': {'breakdown': 'page', 'breakdown_limit': 6}, 'trendsFilter': {'display': 'ActionsBarValue'}}, True)
+who = collections.defaultdict(set)
+for e in views: who[e['properties'].get('page') or ''].add(e['distinct_id'])
+order = sorted(who, key=lambda p: (p == '', -len(who[p]), p)); check('whole numbers', ([(x['breakdown_value'], x['aggregated_value']) for x in r], more), ([(p, len(who[p])) for p in order[:6]] + [(OTHER, sum(len(who[p]) for p in order[6:]))], True))
+# A formula for every value: the values with the most events of both series have a line.
+r = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('pay'), node('view', math='dau')], 'breakdownFilter': {'breakdown': 'page', 'breakdown_limit': 4}, 'trendsFilter': {'formulaNodes': [{'formula': '(A + 1) / B', 'custom_name': 'Paid'}, {'formula': 'B'}]}})
+both = [e for e in inside if e['event'] in ('pay', 'view')]; count = collections.Counter(e['properties'].get('page') or '' for e in both); tops = sorted(count, key=lambda p: (p == '', -count[p], p))[:4]
+def of(p, d): rows = [e for e in by[d] if ((e['properties'].get('page') or '') == p if p != OTHER else (e['properties'].get('page') or '') not in tops)]; pay = sum(e['event'] == 'pay' for e in rows); return pay, len({(e['properties'].get('page'), e['distinct_id']) for e in rows if e['event'] == 'view'})
+want = {p: [round((a + 1) / b, 6) if b else 0 for a, b in (of(p, d) for d in days)] for p in tops + [OTHER]}; size = {p: sum(v) for p, v in want.items()}
+check('formula by page', [(x['breakdown_value'], [round(v, 6) for v in x['data']], x['label'], x['order']) for x in r if x['order'] == 0], [(p, want[p], 'Paid', 0) for p in sorted(want, key=lambda p: (p == OTHER, -size[p]))]); check('  the second one', {x['breakdown_value']: x['data'] for x in r if x['order'] == 1}, {p: [of(p, d)[1] for d in days] for p in tops + [OTHER]})
+# Periods: a day goes on until its end, an hour is a whole one, and a full time means the day unless it is explicit.
+at = lambda a, b: sum(a <= e['t'] < b for e in ev if e['event'] == 'view'); day = dt.timedelta(days=1); hour = now.replace(minute=0, second=0, microsecond=0)
+for name, r, i, want in [('yesterday', {'date_from': '-1d', 'date_to': '-1d'}, 'day', at(today - day, today)), ('days by date', {'date_from': (today - 3 * day).strftime('%Y-%m-%d'), 'date_to': (today - 2 * day).strftime('%Y-%m-%d')}, 'day', at(today - 3 * day, today - day)), ('24 hours', {'date_from': '-24h'}, 'hour', at(hour - day, now)),
+    ('until a time', {'date_from': '-3d', 'date_to': (today - 2 * day).strftime('%Y-%m-%dT06:00:00Z')}, 'day', at(today - 3 * day, today - day)), ('exactly', {'date_from': (today - 3 * day).strftime('%Y-%m-%dT03:00:00Z'), 'date_to': (today - 2 * day).strftime('%Y-%m-%dT06:00:00Z'), 'explicitDate': True}, 'day', at(today - 3 * day + dt.timedelta(hours=3), today - 2 * day + dt.timedelta(hours=6))), ('by the hour until a day', {'date_from': '-3d', 'date_to': (today - 2 * day).strftime('%Y-%m-%d')}, 'hour', at(today - 3 * day, today - 2 * day)), ('this year', {'date_from': 'yStart'}, 'month', at(today.replace(month=1, day=1), now))]:
+    check(name, ask({'kind': 'TrendsQuery', 'dateRange': r, 'interval': i, 'series': [node('view')]})[0]['count'], want)
+r = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('view')], 'trendsFilter': {'smoothingIntervals': 3}}); raw = [many(d, 'view') for d in days]; check('smooth', r[0]['data'], [sum(raw[max(0, i - 2):i + 1]) // len(raw[max(0, i - 2):i + 1]) for i in range(15)])
 # funnels
 def furthest(events, steps, window):
     # What PostHog's funnel-udf/src/steps.rs does with steps in their order.
@@ -48,7 +88,7 @@ def furthest(events, steps, window):
             if i >= len(best): best = ways[i]
         if ways[-1]: break
     return [x[0] for x in best]
-def funnel(steps, window, events, part=None):
+def funnel(steps, window, events, part=None, last=False):
     people = collections.defaultdict(list)
     for e in sorted(events, key=lambda e: e['t']): people[e['distinct_id']].append(e)
     out = collections.defaultdict(lambda: [[] for _ in steps])
@@ -56,23 +96,46 @@ def funnel(steps, window, events, part=None):
         w = furthest(es, steps, window)
         if not w: continue
         k = None
-        if part: k = next((e['properties'][part] for e in es if steps[0](e) and e['properties'][part] is not None), None)
+        if part: k = next((e['properties'].get(part) for e in (reversed(es) if last else es) if any(s(e) for s in steps) and e['properties'].get(part) is not None), '')
         for i, t in enumerate(w): out[k][i].append((t - w[i - 1]).total_seconds() if i else 0)
     return out
 steps = [lambda e: e['event'] == 'view', lambda e: e['event'] == 'add', lambda e: e['event'] == 'pay' and e['properties']['amount'] > 20]
 q = {'kind': 'FunnelsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('view'), node('add'), node('pay', properties=[{'key': 'amount', 'value': 20, 'operator': 'gt', 'type': 'event'}])], 'funnelsFilter': {'funnelWindowInterval': 3, 'funnelWindowIntervalUnit': 'day'}}
 r = ask(q); want = funnel(steps, 3 * 86400, inside)[None]
-check('funnel', [x['count'] for x in r], [len(x) for x in want]); check('funnel times', [(round(x['average_conversion_time'], 2), round(x['median_conversion_time'], 2)) for x in r[1:]], [(round(statistics.mean(x), 2), round(statistics.median(x), 2)) for x in want[1:]])
-r = ask({**q, 'breakdownFilter': {'breakdown': 'browser'}}); want = funnel(steps, 3 * 86400, inside, 'browser')
-check('funnel split', {(None if x[0]['breakdown_value'].startswith('$$_') else x[0]['breakdown_value']): [s['count'] for s in x] for x in r}, {k: [len(x) for x in v] for k, v in want.items()})
+check('funnel', [x['count'] for x in r], [len(x) for x in want]); check('funnel times', [(round(x['average_conversion_time'], 2), round(x['median_conversion_time'], 2)) for x in r[1:]], [(round(statistics.mean(y), 2), round(statistics.median(y), 2)) for x in want[1:] for y in [[v for v in x if v]]])
+for touch in ('first_touch', 'last_touch'):
+    r = ask({**q, 'breakdownFilter': {'breakdown': 'browser'}, 'funnelsFilter': {**q['funnelsFilter'], 'breakdownAttributionType': touch}}); want = funnel(steps, 3 * 86400, inside, 'browser', touch == 'last_touch')
+    check(f'funnel split, {touch}', [(x[0]['breakdown_value'][0], [s['count'] for s in x]) for x in r], sorted(((k, [len(x) for x in v]) for k, v in want.items()), key=lambda x: ([-n for n in reversed(x[1])], x[0])))
+r = ask({**q, 'breakdownFilter': {'breakdown': 'page', 'breakdown_limit': 3}}); all_ = sorted(((k, [len(x) for x in v]) for k, v in funnel(steps, 3 * 86400, inside, 'page').items()), key=lambda x: ([-n for n in reversed(x[1])], x[0])); rest = ('Other', [sum(x) for x in zip(*(c for _, c in all_[3:]))])
+check('funnel split with a rest', [(x[0]['breakdown_value'][0], [s['count'] for s in x]) for x in r], sorted(all_[:3] + [rest], key=lambda x: ([-n for n in reversed(x[1])], x[0])))
 # retention
-for kind in ('retention_first_time', 'retention_recurring'):
-    r = ask({'kind': 'RetentionQuery', 'retentionFilter': {'period': 'Day', 'totalIntervals': 8, 'targetEntity': {'id': 'view', 'type': 'events'}, 'returningEntity': {'id': 'pay', 'type': 'events'}, 'retentionType': kind}})
-    ds = [(today - dt.timedelta(days=7 - i)).date() for i in range(8)]; seen = collections.defaultdict(set); back = collections.defaultdict(set)
+big = lambda e: e['properties']['amount'] > 50
+for kind, since, look, adds in [('retention_first_time', None, 8, False), ('retention_recurring', None, 8, False), (None, '-12d', 5, False), ('retention_recurring', '-20d', 6, True), ('retention_first_ever_occurrence', '-20d', 6, False), ('retention_first_time', '-9d', 12, False)]:
+    ever = kind == 'retention_first_ever_occurrence'; target = {'id': 'view', 'type': 'events', **({'properties': [{'key': 'amount', 'value': 50, 'operator': 'gt', 'type': 'event'}]} if ever else {})}
+    r = ask({'kind': 'RetentionQuery', **({'dateRange': {'date_from': since}} if since else {}), 'retentionFilter': {'period': 'Day', 'totalIntervals': look, 'targetEntity': target, 'returningEntity': {'id': 'pay', 'type': 'events'}, **({'retentionType': kind} if kind else {}), **({'cumulative': True} if adds else {})}})
+    n = int(since[1:-1]) + 1 if since else look; ds = [(today - dt.timedelta(days=n - 1 - i)).date() for i in range(n)]; seen = collections.defaultdict(set); back = collections.defaultdict(set)
     for e in ev:
         if e['event'] == 'view': seen[e['distinct_id']].add(e['t'].date())
         if e['event'] == 'pay': back[e['distinct_id']].add(e['t'].date())
-    if kind.endswith('first_time'): seen = {k: {min(v)} for k, v in seen.items()}
-    want = [[sum(d in v for v in seen.values())] + [sum(d in v and ds[i + k] in back[p] for p, v in seen.items()) for k in range(1, 8 - i)] for i, d in enumerate(ds)]
-    check(kind, [[v['count'] for v in x['values']] for x in r], want)
+    if kind == 'retention_first_time': seen = {k: {min(v)} for k, v in seen.items()}
+    if ever:
+        first = {}
+        for e in sorted(ev, key=lambda e: e['t']):
+            if e['event'] == 'view': first.setdefault(e['distinct_id'], []).append(e)
+        # Of two in the same millisecond, either may be the first.
+        seen = {p: {es[0]['t'].date()} for p, es in first.items() if big(es[0])}; unsure = {p for p, es in first.items() if len(es) > 1 and es[1]['t'] == es[0]['t'] and big(es[0]) != big(es[1])}
+        if unsure: print('     (the first moment of', len(unsure), 'people has two)')
+    def came(p, i, k): return any(i + j < n and ds[i + j] in back[p] for j in (range(k, look) if adds else [k]))
+    want = [[sum(d in v for v in seen.values())] + [sum(d in v and came(p, i, k) for p, v in seen.items()) for k in range(1, look)] for i, d in enumerate(ds)]; got = [[v['count'] for v in x['values']] for x in r]
+    if ever and unsure: check(f'{kind} {since or ""}', all(abs(a - b) <= len(unsure) for x, y in zip(got, want) for a, b in zip(x, y)), True)
+    else: check(f'{kind} {since or ""}{" cumulative" if adds else ""}', got, want)
+    check('  its days', [x['date'][:10] for x in r], [str(d) for d in ds])
+# What can't be done is refused, and not left out.
+def refused(q):
+    c = http.client.HTTPConnection('127.0.0.1', PORT); c.request('POST', '/api/projects/1/query/', json.dumps({'query': q}), {'Authorization': 'Bearer k'}); r = c.getresponse(); return r.status == 400 and bool(json.loads(r.read())['detail'])
+T_, F_, R_ = {'kind': 'TrendsQuery', 'series': [node('view')]}, {'kind': 'FunnelsQuery', 'series': [node('view'), node('pay')]}, {'kind': 'RetentionQuery', 'retentionFilter': {}}
+no = [{**T_, 'compareFilter': {'compare': True}}, {**T_, 'dateRange': {'daysOfWeek': [1, 2]}}, {**T_, 'dateRange': {'excludeIncompletePeriods': True}}, {**T_, 'aggregation_group_type_index': 0}, {**T_, 'trendsFilter': {'display': 'BoxPlot'}}, {**T_, 'trendsFilter': {'formulas': ['A +']}}, {**T_, 'trendsFilter': {'formula': 'C'}}, {**T_, 'trendsFliter': {}}, {**T_, 'conversionGoal': {'actionId': 1}}, {**T_, 'interval': 'fortnight'}, {**T_, 'series': [node('view', math='weekly_active')]}, {**T_, 'series': [node('view', math='avg', math_property='$session_duration')]}, {**T_, 'breakdownFilter': {'breakdown': 'amount', 'breakdown_histogram_bin_count': 5}}, {**T_, 'breakdownFilter': {'breakdown': 'x', 'breakdown_type': 'session'}},
+    *({**F_, 'funnelsFilter': x} for x in [{'exclusions': [{'event': 'add', 'funnelFromStep': 0, 'funnelToStep': 1}]}, {'funnelVizType': 'time_to_convert'}, {'funnelVizType': 'trends'}, {'funnelOrderType': 'strict'}, {'funnelAggregateByHogQL': 'properties.$session_id'}, {'funnelWindow': 5}]), {**F_, 'breakdownFilter': {'breakdown': 'browser'}, 'funnelsFilter': {'breakdownAttributionType': 'step', 'breakdownAttributionValue': 1}}, {**F_, 'series': [node('view'), node('pay', optionalInFunnel=True)]}, {**F_, 'series': [node('view', math='first_time_for_user'), node('pay')]},
+    *({**R_, 'retentionFilter': x} for x in [{'minimumOccurrences': 2}, {'timeWindowMode': '24_hour_windows'}, {'retentionCustomBrackets': [1, 3]}, {'aggregationType': 'sum', 'aggregationProperty': 'amount'}, {'targetEntity': {'id': 5, 'type': 'actions'}}, {'period': 'Fortnight'}, {'retentionType': 'retention_sometimes'}]), {**R_, 'breakdownFilter': {'breakdown': 'browser'}}]
+check('refused', [q for q in no if not refused(q)], [])
 p.terminate(); p.wait(); shutil.rmtree(D); sys.exit(bool(failed))

@@ -4,33 +4,166 @@ namespace bloodstat
 /// The variants that an experiment starts with.
 const HALF_AND_HALF: str = r#"[{"key":"control","name":"","rollout_percentage":50},{"key":"test","name":"","rollout_percentage":50}]"#
 
-pub fn check_experiment(mut f: Fields, s: Settings, id: u64) -> Option<str> {
+pub fn check_experiment(f: Fields, s: Settings, id: u64, sent: Fields) -> Option<str> {
     if f.text("name").len() == 0 { return .Some("An experiment needs a name.") }
-    if f.text("feature_flag_key").len() == 0 { return .Some("An experiment needs a feature_flag_key.") }
-    for (t, other) in s.of_kind("experiment") { if t.id != id && other.text("feature_flag_key") == f.text("feature_flag_key") { return .Some("The experiment ${other.text("name")} uses this flag already.") } }
-    for m in list_of(f.raw("metrics")) { if goal_of(m, s) is .Err(why) { return .Some(why.clone()) } }
-    .None
+    let key = f.text("feature_flag_key")
+    if key.len() == 0 { return .Some("An experiment needs a feature_flag_key.") }
+    for (t, other) in s.of_kind("experiment") { if t.id != id && other.text("feature_flag_key") == key { return .Some("The experiment ${other.text("name")} uses this flag already.") } }
+    for name in ["metrics", "metrics_secondary"] {
+        if id > 0 && !sent.has(name) { continue }
+        for m in list_of(f.raw(name)) { if goal_of(m, s) is .Err(why) { return .Some(why.clone()) } }
+    }
+    // What can't be done is refused, and not left out without a word.
+    if f.num("holdout_id") is .Some(_) || f.raw("holdout").starts_with("{") { return .Some("I can't keep people out of all experiments with a holdout.") }
+    if list_of(f.raw("saved_metrics_ids")).len() > 0 || list_of(f.raw("saved_metrics")).len() > 0 { return .Some("There are no shared metrics here. Put them in metrics.") }
+    if f.text("type") == "web" { return .Some("I can't change a website by itself. Do it in your code, with the flag.") }
+    let method = (Fields.read(f.raw("stats_config")) ?? Fields {}).text("method")
+    if method.len() > 0 && method != "bayesian" { return .Some("I compare the Bayesian way, and not the $method one.") }
+    match exposure_of(f, s, ["x"]) { .Err(why) => .Some(why.clone()), .Ok(_) => .None }
+}
+
+/// How somebody is seen to have got a variant, as SQL: whether an event says so, and which variant it was.
+priv fn exposure_of(f: Fields, s: Settings, variants: Vec<str>) -> Result<(str, str), str> {
+    let e = Fields.read(f.raw("exposure_criteria")) ?? Fields {}
+    for (k, v) in e.all {
+        if v == "null" || is_one_of(["filterTestAccounts", "exposure_config", "multiple_variant_handling"], k) { continue }
+        return .Err(if k == "activation_config" { "I can't wait for a second event before somebody counts. Leave out activation_config." } else { "I don't know $k in exposure_criteria." })
+    }
+    if !is_one_of(["", "exclude", "first_seen"], e.text("multiple_variant_handling")) { return .Err("Who saw several variants can be left out with exclude, or count for the first one with first_seen.") }
+    let how = Fields.read(e.raw("exposure_config")) ?? Fields {}
+    if is_one_of(["ActionsNode", "ExperimentWarehouseNativeExposureConfig"], how.text("kind")) { return .Err("Somebody can only count from an event. Name it in exposure_config.") }
+    let key = f.text("feature_flag_key")
+    let event = if how.text("event").len() > 0 { how.text("event") } else { "$$feature_flag_called" }
+    let own = event == "$$feature_flag_called" || event == "$$experiment_exposure"
+    let got = if own { "properties.$$feature_flag_response" } else { "properties[${quote("$$feature/$key")}]" }
+    // PostHog copies the first of these events to the second. Here there is only the first.
+    let seen = "event = ${quote(if own { "$$feature_flag_called" } else { event })}${if own { " AND properties.$$feature_flag = ${quote(key)}" } else { "" }} AND $got IN (${std.text.join([quote(v) for v in variants], ", ")})"
+    if how.raw("properties").len() > 2 && how.raw("properties") != "null" {
+        match filter_sql(how.raw("properties"), "event", s, 0, 0) { .Ok(sql) => seen.push(" AND $sql"), .Err(why) => return .Err(why.clone()) }
+    }
+    .Ok(("($seen)", got))
+}
+
+/// What programs can say about the flag of an experiment, when they do it among the parameters.
+const IN_PARAMETERS: [str; 5] = ["feature_flag_variants", "rollout_percentage", "aggregation_group_type_index", "feature_flag_payloads", "ensure_experience_continuity"]
+
+/// The same about a flag that is here.
+pub fn told_in_parameters(flag: Fields) -> Fields {
+    let filters = Fields.read(flag.raw("filters")) ?? Fields {}
+    let out = Fields {}
+    out.set("feature_flag_variants", (Fields.read(filters.raw("multivariate")) ?? Fields {}).raw("variants"))
+    out.set("rollout_percentage", show_num((Fields.read(list_of(filters.raw("groups")).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage") ?? 100.0))
+    out.set("aggregation_group_type_index", if filters.num("aggregation_group_type_index") is .Some(_) { filters.raw("aggregation_group_type_index") } else { "null" })
+    out.set("feature_flag_payloads", if filters.raw("payloads").starts_with("{") { filters.raw("payloads") } else { "{}" })
+    out.set("ensure_experience_continuity", if flag.yes("ensure_experience_continuity") { "true" } else { "false" })
+    out
+}
+
+/// How the flag of an experiment should be: `filters`, and whether people keep their variant when they sign in. PostHog
+/// takes it as an object of its own, or from older programs among the parameters. What `now` has already is no change.
+pub fn flag_config(sent: Fields, now: Fields) -> Fields {
+    let out = Fields {}
+    let own = Fields.read(sent.raw("feature_flag")) ?? Fields {}
+    // With an id it is what somebody got from here, and not what they want.
+    if own.num("id") is .None { for k in ["filters", "ensure_experience_continuity"] { if own.has(k) && own.raw(k) != "null" { out.set(k, own.raw(k)) } } }
+    if out.all.len() > 0 { return out }
+    let p = Fields.read(sent.raw("parameters")) ?? Fields {}
+    let filters = Fields {}
+    for k in IN_PARAMETERS {
+        let v = p.raw(k)
+        if v.len() == 0 || v == "null" || (now.has(k) && spread_json(v, 0) == spread_json(now.raw(k), 0)) { continue }
+        match k {
+            "feature_flag_variants" => if list_of(v).len() > 0 { filters.set("multivariate", "{\"variants\":$v}") }
+            "rollout_percentage" => filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":$v}]")
+            "feature_flag_payloads" => filters.set("payloads", v)
+            "ensure_experience_continuity" => out.set(k, v)
+            _ => filters.set(k, v)
+        }
+    }
+    if filters.all.len() > 0 { out.set("filters", filters.json()) }
+    out
+}
+
+/// The flag has these from now on, so that there is one place for them.
+pub fn drop_flag_config(mut f: Fields) {
+    let p = Fields.read(f.raw("parameters")) ?? return
+    p.all.retain({ x => !is_one_of(IN_PARAMETERS, x.0) })
+    f.set("parameters", p.json())
 }
 
 /// Makes the flag of a new experiment, unless there is one with that key.
-pub fn make_flag_for(mut s: Settings, mut f: Fields, now: i64) -> Option<str> {
+pub fn make_flag_for(mut s: Settings, mut f: Fields, sent: Fields, now: i64) -> Option<str> {
     let key = f.text("feature_flag_key")
     for (_, flag) in s.of_kind("flag") {
         if flag.text("key") != key { continue }
-        return if variants_of(Fields.read(flag.raw("filters")) ?? Fields {}).len() < 2 { .Some("The flag $key needs two variants or more for an experiment.") } else { .None }
+        let filters = Fields.read(flag.raw("filters")) ?? Fields {}
+        let variants = variants_of(filters)
+        if variants.len() < 2 { return .Some("The flag $key needs two variants or more for an experiment.") }
+        if for_groups(filters) { return .Some(ONLY_PEOPLE) }
+        if flag_config(sent, told_in_parameters(flag)).all.len() > 0 { return .Some("The flag $key is here already, with the variants ${std.text.join(["${v.0} (${show_num(v.1)}%)" for v in variants], ", ")}. The experiment takes it as it is, so say the same or nothing about it.") }
+        drop_flag_config(mut f)
+        return wrong_baseline(f, s)
     }
-    let p = Fields.read(f.raw("parameters")) ?? Fields {}
-    if !p.raw("feature_flag_variants").starts_with("[") { p.set("feature_flag_variants", HALF_AND_HALF) }
-    f.set("parameters", p.json())
+    let how = flag_config(sent, Fields {})
+    // A copy of an experiment from another place has a whole flag in it.
+    let copy = Fields.read(sent.raw("feature_flag")) ?? Fields {}
+    let filters = Fields {}
+    if copy.num("id") is .Some(_) && copy.raw("filters").starts_with("{") { filters = Fields.read(copy.raw("filters")) ?? Fields {} } else {
+        let wanted = Fields.read(how.raw("filters")) ?? Fields {}
+        for (k, v) in wanted.all { if k != "groups" { filters.set(k, v) } }
+        let share = (Fields.read(list_of(wanted.raw("groups")).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage") ?? 100.0
+        filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":${show_num(share)}}]")
+    }
+    if variants_of(filters).len() == 0 { filters.set("multivariate", "{\"variants\":$HALF_AND_HALF}") }
+    if variants_of(filters).len() < 2 { return .Some("An experiment needs two variants or more.") }
+    if for_groups(filters) { return .Some(ONLY_PEOPLE) }
     let flag = Fields {}
     flag.set("key", js(key))
     flag.set("name", js("Feature Flag for Experiment ${f.text("name")}"))
-    flag.set("filters", "{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}],\"multivariate\":{\"variants\":${p.raw("feature_flag_variants")}}}")
+    flag.set("filters", filters.json())
     flag.set("active", if is_running(f) { "true" } else { "false" })
     flag.set("creation_context", "\"experiments\"")
-    if check_flag(mut flag, s, 0) is .Some(why) { return .Some(why.clone()) }
+    if how.has("ensure_experience_continuity") || copy.has("ensure_experience_continuity") { flag.set("ensure_experience_continuity", if how.has("ensure_experience_continuity") { how.raw("ensure_experience_continuity") } else { copy.raw("ensure_experience_continuity") }) }
+    if check_flag(mut flag, s, 0, true) is .Some(why) { return .Some(why.clone()) }
     let _ = s.add_thing("flag", flag, now)
-    .None
+    drop_flag_config(mut f)
+    wrong_baseline(f, s)
+}
+
+const ONLY_PEOPLE: str = "This flag is for groups. An experiment can only compare people."
+
+priv fn for_groups(filters: Fields) -> bool { filters.num("aggregation_group_type_index") is .Some(_) || list_of(filters.raw("groups")).any({ g => (Fields.read(g) ?? Fields {}).num("aggregation_group_type_index") is .Some(_) }) }
+
+/// Changes the flag of an experiment. What isn't said stays as it is.
+pub fn shape_flag(mut s: Settings, key: str, how: Fields, now: i64) -> Option<str> {
+    for (_, flag) in s.of_kind("flag") {
+        if flag.text("key") != key { continue }
+        let filters = Fields.read(flag.raw("filters")) ?? Fields {}
+        for (k, v) in (Fields.read(how.raw("filters")) ?? Fields {}).all {
+            if k == "groups" {
+                // Of the conditions only the share of the first one changes.
+                let groups = list_of(filters.raw("groups"))
+                let share = (Fields.read(list_of(v).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage")
+                if groups.len() > 0 && share is .Some(n) {
+                    let g = Fields.read(groups[0]) ?? Fields {}
+                    g.set("rollout_percentage", show_num(n))
+                    groups[0] = g.json()
+                    filters.set("groups", "[${std.text.join(groups, ",")}]")
+                }
+            } else if k != "multivariate" || list_of((Fields.read(v) ?? Fields {}).raw("variants")).len() > 0 { filters.set(k, v) }
+        }
+        if variants_of(filters).len() < 2 { return .Some("An experiment needs two variants or more.") }
+        if for_groups(filters) { return .Some(ONLY_PEOPLE) }
+        if how.has("filters") && change_flag(mut s, key, "filters", filters.json(), now) is .Some(why) { return .Some(why.clone()) }
+        return if how.has("ensure_experience_continuity") { change_flag(mut s, key, "ensure_experience_continuity", how.raw("ensure_experience_continuity"), now) } else { .None }
+    }
+    .Some("The flag $key isn't here any more.")
+}
+
+pub fn wrong_baseline(f: Fields, s: Settings) -> Option<str> {
+    let want = (Fields.read(f.raw("stats_config")) ?? Fields {}).text("baseline_variant_key")
+    let arms = arms_of(f, s)
+    if want.len() > 0 && !arms.contains(want) { .Some("The variant to compare with is $want, and there is no such variant.") } else { .None }
 }
 
 pub fn is_running(f: Fields) -> bool { f.text("start_date").len() > 0 && f.text("end_date").len() == 0 }
@@ -56,6 +189,10 @@ pub fn Goal.is_share(g: Goal) -> bool { g.sum.len() == 0 || g.enough is .Some(_)
 pub fn goal_of(raw: str, s: Settings) -> Result<Goal, str> {
     let m = Fields.read(raw) ?? return .Err("A metric has to be a JSON object.")
     let g = Goal { name: m.text("name") }
+    if m.num("lower_bound_percentile") is .Some(_) || m.num("upper_bound_percentile") is .Some(_) { return .Err("I can't leave out the largest and smallest sums. Leave out lower_bound_percentile and upper_bound_percentile.") }
+    if m.yes("ignore_zeros") { return .Err("Everybody who saw a variant counts, also with nothing. Leave out ignore_zeros.") }
+    if m.text("funnel_order_type").len() > 0 && m.text("funnel_order_type") != "ordered" { return .Err("I count steps in their order, with anything in between, and not ${m.text("funnel_order_type")}.") }
+    if is_split(m) { return .Err("I can't split a metric by a property.") }
     let nodes = list_of(m.raw("series"))
     if nodes.len() == 0 && m.raw("source").starts_with("{") { nodes = [m.raw("source")] }
     // An older form has a whole query in it.
@@ -149,22 +286,23 @@ pub struct Results {
 pub fn experiment_outcome(f: Fields, goal: Goal, variants: Vec<str>, now: i64) -> Results needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let from = parse_time(f.text("start_date")) ?? now
     let to = parse_time(f.text("end_date")) ?? now
-    let seen = "(event = '$$feature_flag_called' AND properties.$$feature_flag = ${quote(f.text("feature_flag_key"))} AND properties.$$feature_flag_response IS NOT NULL)"
+    let (seen, got) = match exposure_of(f, Desk.read(), variants) { .Ok(x) => x.clone(), .Err(why) => fail wrong(why) }
+    let first_counts = (Fields.read(f.raw("exposure_criteria")) ?? Fields {}).text("multiple_variant_handling") == "first_seen"
     let time = "timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to + 1000)}"
     let window = if goal.window > 0.0 { show_num(goal.window) } else { "${(to - from) / 1000 + 1}" }
     let any = std.text.join(goal.steps, " OR ")
-    let a = ask("SELECT person_id, groupUniqArray(if($seen, properties.$$feature_flag_response, NULL)), windowFunnel($window)(timestamp, $seen, ${std.text.join(goal.steps, ", ")}), minIf(toUnixTimestamp64Milli(timestamp), $seen) FROM events WHERE $time AND ($seen OR $any) GROUP BY person_id LIMIT 5000000", now)?
+    let a = ask("SELECT person_id, ${if first_counts { "argMin(if($seen, $got, NULL), timestamp)" } else { "groupUniqArray(if($seen, $got, NULL))" }}, windowFunnel($window)(timestamp, $seen, ${std.text.join(goal.steps, ", ")}), minIf(toUnixTimestamp64Milli(timestamp), $seen) FROM events WHERE $time AND ($seen OR $any) GROUP BY person_id LIMIT 5000000", now)?
     let out = Results { arms: [Arm { key: v.clone(), steps: if goal.sum.len() == 0 { Vec.filled(goal.steps.len(), 0) } else { [] } } for v in variants] }
     // Who saw which variant, and when for the first time.
     let who: Map<u64, (u64, f64)> = Map.new()
     for row in a.rows {
-        let got = list_of(row[1].show())
-        if got.len() == 0 { continue }
-        if got.len() > 1 {
+        let names: Vec<str> = if first_counts { if row[1].is_null() { [] } else { [row[1].show()] } } else { [plain(x) for x in list_of(row[1].show())] }
+        if names.len() == 0 { continue }
+        if names.len() > 1 {
             out.mixed += 1
             continue
         }
-        let .Some(i) = out.arms.find_index({ x => x.key == plain(got[0]) }) else { continue }
+        let .Some(i) = out.arms.find_index({ x => x.key == names[0] }) else { continue }
         out.arms[i].people += 1
         if goal.sum.len() == 0 {
             let came = (row[2].num() ?? 0.0).to_u64()
@@ -194,10 +332,19 @@ pub fn experiment_outcome(f: Fields, goal: Goal, variants: Vec<str>, now: i64) -
     out
 }
 
-/// The variants of an experiment, by the flag that it uses.
+/// The variants of an experiment, by the flag that it uses. The first one is what the others are compared with: the one that
+/// somebody chose, or the one called control, or the first.
 pub fn arms_of(f: Fields, s: Settings) -> Vec<str> {
-    for (_, flag) in s.of_kind("flag") { if flag.text("key") == f.text("feature_flag_key") { return [v.0.clone() for v in variants_of(Fields.read(flag.raw("filters")) ?? Fields {})] } }
-    [(Fields.read(v) ?? Fields {}).text("key") for v in list_of((Fields.read(f.raw("parameters")) ?? Fields {}).raw("feature_flag_variants"))]
+    let all: Vec<str> = []
+    for (_, flag) in s.of_kind("flag") { if flag.text("key") == f.text("feature_flag_key") { all = [v.0.clone() for v in variants_of(Fields.read(flag.raw("filters")) ?? Fields {})] } }
+    let out = [plain(x) for x in list_of(f.raw("excluded_variants"))]
+    all.retain({ v => !out.contains(v) })
+    let want = (Fields.read(f.raw("stats_config")) ?? Fields {}).text("baseline_variant_key")
+    let i = all.find_index({ v => v == want }) ?? all.find_index({ v => v == "control" }) ?? 0
+    if i == 0 { return all }
+    let sorted: Vec<str> = [all[i].clone()]
+    for k in 0..all.len() { if k != i { sorted.push(all[k].clone()) } }
+    sorted
 }
 
 /// `{"kind": "ExperimentQuery", "experiment_id": 5, "metric": {…}}`.

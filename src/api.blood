@@ -51,9 +51,10 @@ pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, St
         "groups" => if get { groups_answer(ask, id) } else { wrong_method() }
         "cohorts" if at.len() > 5 && at[5] == "persons" => if get { persons_answer(Ask { post: false, path: ask.path.clone(), query: "${ask.query}&cohort=$id", now: ask.now, home: ask.home.clone() }, "") } else { wrong_method() }
         "feature_flags" if at.len() > 5 && at[5] == "remote_config" => if get { remote_config(id) } else { wrong_method() }
+        "cohorts" if at.len() > 5 => list_answer(req, ask, id, at[5])
         "surveys" if id == "responses_count" => if get { survey_counts(ask) } else { wrong_method() }
         "experiments" | "surveys" if at.len() > 5 => action_answer(req, ask, kind_of(at[3]), id, at[5])
-        "feature_flags" | "cohorts" | "experiments" | "surveys" => things_answer(req, ask, kind_of(at[3]), id)
+        "feature_flags" | "cohorts" | "experiments" | "surveys" if at.len() < 6 => things_answer(req, ask, kind_of(at[3]), id)
         _ => not_here()
     }
 }
@@ -320,13 +321,16 @@ priv fn names_of(text: str) -> Vec<str> {
     list ?? [text.clone()]
 }
 
-/// A date, or how long ago: -7d, -24h.
-priv fn moment(text: str, now: i64) -> Option<i64> {
+/// A date, or how long ago: -7d, -24h, -1y. A month and a year are those of the calendar.
+pub fn moment(text: str, now: i64) -> Option<i64> {
     if text.len() > 2 && text.starts_with("-") {
         // The unit first: before a letter like those, the text can be cut.
-        let unit = match text.byte(text.len() - 1) { 'h' => 3_600_000i64, 'd' => DAY_MS, 'w' => 7 * DAY_MS, 'm' => 30 * DAY_MS, _ => return .None }
+        let unit = text.byte(text.len() - 1)
+        if !(unit == 'h' || unit == 'd' || unit == 'w' || unit == 'm' || unit == 'y') { return .None }
         let n: Option<i64> = try std.num.parse_i64(text[1..text.len() - 1])
-        return if n is .Some(x) && x >= 0 && x < 100_000 { .Some(now - x * unit) } else { .None }
+        let x = n ?? return .None
+        if x < 0 || x > 9999 { return .None }
+        return .Some(match unit { 'h' => now - x * 3_600_000, 'd' => now - x * DAY_MS, 'w' => now - x * 7 * DAY_MS, 'm' => move_months(now, 0 - x), _ => move_months(now, 0 - x * 12) })
     }
     parse_time(text)
 }
@@ -491,7 +495,7 @@ priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, Peo
     let query = "{\"kind\":\"DataVisualizationNode\",\"source\":{\"kind\":\"HogQLQuery\",\"query\":${js(c.sql)}},\"display\":\"$display\"}"
     if c.is_insight() {
         query = c.sql.clone()
-        if answer && run_insight(source_of(c.sql), now) is .Ok(i) { result = "\"result\":${insight_results(i, source_of(c.sql), now)},\"columns\":null,\"hasMore\":false" }
+        if answer && run_insight(source_of(c.sql), now) is .Ok(i) { result = "\"result\":${insight_results(i, source_of(c.sql), now)},\"columns\":null,\"hasMore\":${has_more(i)}" }
     } else if answer {
         let r = try bloodstat.ask(c.sql, now)
         if r is .Ok(a) {
@@ -590,7 +594,7 @@ priv fn remote_config(id: str) -> http.Response needs { Desk } {
     for (t, f) in Desk.read().of_kind("flag") {
         if "${t.id}" != id && f.text("key") != id { continue }
         let payload = payload_of(Fields.read(f.raw("filters")) ?? Fields {}, "")
-        return as_json(200, if payload.len() > 0 { payload } else { "null" })
+        return as_json(200, if payload.len() > 0 && f.raw("active") != "false" { payload } else { "null" })
     }
     not_here()
 }
@@ -599,7 +603,7 @@ priv fn remote_config(id: str) -> http.Response needs { Desk } {
 // Groups, such as companies
 
 /// The types of groups. Each keeps the place that it got the first time, because that is its number for other programs.
-priv fn group_types(now: i64) -> Vec<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn group_types(now: i64) -> Vec<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let a = table("SELECT properties.$$group_type AS type, min(timestamp) AS first FROM events WHERE event = '$$groupidentify' AND properties.$$group_type IS NOT NULL GROUP BY type ORDER BY first, type LIMIT 100", now)
     let all = Desk.read().groups
     let had = all.len()
@@ -610,6 +614,57 @@ priv fn group_types(now: i64) -> Vec<str> needs { Store, People, Desk, std.sys.F
         s.groups.clone()
     })
     kept ?? all
+}
+
+/// Gives a new type of group its number as soon as an app has told about one of them.
+pub fn note_groups(types: Vec<str>) needs { Desk } {
+    let known = Desk.read().groups
+    if types.all({ t => known.contains(t) }) { return }
+    let _: Option<()> = try change_desk({ mut s => for t in types { if s.groups.len() < 100 && !s.groups.contains(t) { s.groups.push(t.clone()) } } })
+}
+
+/// Puts people on the list of a fixed cohort, or takes somebody off: `add_persons_to_static_cohort/` with `person_ids`, and
+/// `remove_person_from_static_cohort/` with a `person_id`.
+priv fn list_answer(req: http.Request, ask: Ask, id: str, what: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let adds = what == "add_persons_to_static_cohort"
+    if !adds && what != "remove_person_from_static_cohort" { return not_here() }
+    if req.method() != .Patch && req.method() != .Post { return wrong_method() }
+    let s = Desk.read()
+    let at = s.find_thing("cohort", id) ?? return not_here()
+    if !s.things[at].fields().yes("is_static") { return wrong_input("Only a fixed list can be changed by hand. This cohort keeps itself up to date.") }
+    let sent = Fields.read(std.text.from_utf8_lossy(req.body_bytes())) ?? return wrong_input("Send the fields as a JSON object.")
+    let ids: Vec<str> = if adds { [plain(x) for x in list_of(sent.raw("person_ids"))] } else { [plain(sent.raw("person_id"))] }
+    let who = ids_of_people(ids, ask.now)
+    if who.len() == 0 { return wrong_input("None of these people is here. I need their uuid, as persons/ gives it.") }
+    // Somebody can have more than one id, and be on the list with any of them.
+    let owners = Owners.read()
+    let numbers = [owners.of(x) for x in who]
+    let done: Option<()> = try change_desk({ mut s =>
+        let i = s.find_thing("cohort", id) ?? return
+        let f = s.things[i].fields()
+        let list = [plain(x) for x in list_of(f.raw("people")) if !numbers.contains(owners.of(plain(x)))]
+        if adds { list.append_cloned(who) }
+        f.set("people", "[${std.text.join([js(x) for x in list], ",")}]")
+        s.things[i].json = f.json()
+        s.things[i].touch(ask.now)
+    })
+    if done is .None { cant_write() } else { as_json(200, "{\"success\":true}") }
+}
+
+/// One id of each of these people, whom a program knows by their uuid.
+pub fn ids_of_people(uuids: Vec<str>, now: i64) -> Vec<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let numbers: Vec<str> = []
+    for x in uuids { if person_number(x) is .Some(n) { numbers.push("$n") } }
+    let out: Vec<str> = []
+    // A question can be only so long.
+    let from: u64 = 0
+    while from < numbers.len() {
+        let to = std.num.min(from + 1000, numbers.len())
+        let a = table("SELECT person_id, argMax(distinct_id, timestamp) FROM events WHERE person_id IN (${std.text.join([numbers[i].clone() for i in from..to], ", ")}) GROUP BY person_id LIMIT 1000", now)
+        for i in 0..a.rows.len() { out.push(cell(a, i, 1).show()) }
+        from = to
+    }
+    out
 }
 
 priv fn group_type_json(name: str, i: u64) -> str { "{\"group_type\":${js(name)},\"group_type_index\":$i,\"name_singular\":null,\"name_plural\":null}" }
@@ -645,7 +700,7 @@ priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store
     }
     if is_insight(source.text("kind")) {
         return match run_insight(source, ask.now) {
-            .Ok(i) => as_json(200, "{\"results\":${insight_results(i, source, ask.now)},\"hasMore\":false,\"error\":null,\"is_cached\":false,\"last_refresh\":\"${iso(ask.now)}\"}")
+            .Ok(i) => as_json(200, "{\"results\":${insight_results(i, source, ask.now)},\"hasMore\":${has_more(i)},\"error\":null,\"is_cached\":false,\"last_refresh\":\"${iso(ask.now)}\"}")
             .Err(why) => wrong_input(why)
         }
     }

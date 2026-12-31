@@ -55,6 +55,8 @@ pub shareable service Desk {
     fn read() -> Settings
     /// Saves other settings, unless somebody changed `was` in the meantime.
     fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError }
+    /// The id that counts for a person and a flag: the one from before, or this one from now on.
+    fn keep(flag: str, person: str, id: str) -> str
 }
 
 /// Changes the settings. If somebody else was faster, `f` gets what they made of it, so nothing gets lost.
@@ -83,6 +85,19 @@ pub fn random_name(n: u64) -> str needs { std.sys.Random } {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
+/// Flags, cohorts, experiments and surveys are in a file of their own. An older version of Bloodstat writes settings.json
+/// without what it doesn't know, and this file it leaves alone.
+@derive(std.Json)
+priv struct Trials { things: Vec<Thing> = [], last_thing: u64 = 0 }
+
+priv fn read_trials(dir: str, mut s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$dir/things.json"
+    if !std.sys.Fs.exists(path)? { return }
+    let t: Trials = std.json.decode<Trials>(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) ?? fail std.sys.IoError { path, kind: .Invalid }
+    s.things = t.things.clone()
+    s.last_thing = t.last_thing
+}
+
 priv fn open_desk(dir: str) -> Shared<Mutex<Settings>> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let path = "$dir/settings.json"
     let s = Settings {}
@@ -90,6 +105,7 @@ priv fn open_desk(dir: str) -> Shared<Mutex<Settings>> needs { std.sys.Fs, std.s
         let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
         s = std.json.decode<Settings>(text) ?? fail std.sys.IoError { path, kind: .Invalid }
     }
+    read_trials(dir, mut s)?
     if s.token.len() == 0 || s.key.len() == 0 {
         if s.token.len() == 0 { s.token = "phc_${random_name(40)}" }
         if s.key.len() == 0 { s.key = "key_${random_name(32)}" }
@@ -111,11 +127,33 @@ priv fn number_charts(mut s: Settings) {
 }
 
 priv fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.write_atomic("$dir/settings.json", std.json.format_pretty(std.json.encode(s)) ?? "")?
+    let rest = s.clone()
+    rest.things = []
+    rest.last_thing = 0
+    if s.last_thing > 0 { std.sys.Fs.write_atomic("$dir/things.json", std.json.format_pretty(std.json.encode(Trials { things: s.things.clone(), last_thing: s.last_thing })) ?? "")? }
+    std.sys.Fs.write_atomic("$dir/settings.json", std.json.format_pretty(std.json.encode(rest)) ?? "")?
+}
+
+/// Which id counted for somebody the first time that a flag was asked for, for flags that stay the same when people sign in.
+priv struct Remembered { all: Map<str, str> = Map.new() }
+
+const KEPT_MAX: u64 = 3_000_000
+
+priv fn read_kept(dir: str) -> Shared<Mutex<Remembered>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let k = Remembered {}
+    let path = "$dir/flags.kept"
+    if std.sys.Fs.exists(path)? {
+        for line in std.text.from_utf8_lossy(std.sys.Fs.read(path)?).lines() {
+            let parts = [plain(x) for x in list_of(line)]
+            if parts.len() == 3 && !k.all.contains("${parts[0]}\n${parts[1]}") { k.all.insert("${parts[0]}\n${parts[1]}", parts[2].clone()) }
+        }
+    }
+    std.sync.Shared.new_mutex<Remembered>(move k)
 }
 
 pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let settings: Shared<Mutex<Settings>> = open_desk(dir)?
+    let kept: Shared<Mutex<Remembered>> = read_kept(dir)?
 
     fn read() -> Settings { std.sync.Shared.with_mutex(settings, { s => s.clone() }) }
     fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError } {
@@ -130,6 +168,16 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
         })
         done?
     }
+    fn keep(flag: str, person: str, id: str) -> str {
+        std.sync.Shared.with_mutex(kept, { mut k =>
+            let name = "$flag\n$person"
+            if k.all.get_cloned(name) is .Some(old) { return old }
+            if id.len() == 0 || k.all.len() >= KEPT_MAX { return id.clone() }
+            append("$dir/flags.kept", "[${std.json.encode(flag)},${std.json.encode(person)},${std.json.encode(id)}]\n") ?? ()
+            k.all.insert(name, id.clone())
+            id.clone()
+        })
+    }
 }
 
 /// The same settings, to look at only.
@@ -138,12 +186,14 @@ pub layer Desk.Look(move dir: str): Desk needs { std.sys.Fs } fails { std.sys.Io
 
     fn read() -> Settings { settings.clone() }
     fn swap(_was: Settings, _s: Settings) -> bool fails { std.sys.IoError } { fail std.sys.IoError { path: "settings.json", kind: .Invalid } }
+    fn keep(_flag: str, _person: str, id: str) -> str { id.clone() }
 }
 
 priv fn look_at_desk(dir: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = "$dir/settings.json"
     if !std.sys.Fs.exists(path)? { return Settings {} }
-    let s = std.json.decode<Settings>(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) ?? fail std.sys.IoError { path, kind: .Invalid }
+    let s: Settings = std.json.decode<Settings>(std.text.from_utf8_lossy(std.sys.Fs.read(path)?)) ?? fail std.sys.IoError { path, kind: .Invalid }
+    read_trials(dir, mut s)?
     s
 }
 

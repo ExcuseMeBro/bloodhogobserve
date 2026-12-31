@@ -81,6 +81,9 @@ pub fn plain(json: str) -> str {
 
 pub fn Thing.fields(t: Thing) -> Fields { Fields.read(t.json) ?? Fields {} }
 
+/// It changed now. Every change has a time of its own, because what was worked out before a change no longer counts.
+pub fn Thing.touch(mut t: Thing, now: i64) { t.changed = std.num.max(now, t.changed + 1) }
+
 /// What the owner made of one kind, without what was deleted.
 pub fn Settings.of_kind(s: Settings, kind: str) -> Vec<(Thing, Fields)> {
     let out: Vec<(Thing, Fields)> = []
@@ -104,12 +107,50 @@ pub fn Settings.find_thing(s: Settings, kind: str, id: str) -> Option<u64> {
     let n: u64 = std.num.parse_u64(id) ?? 0
     for i in 0..s.things.len() {
         if s.things[i].kind != kind { continue }
-        if s.things[i].id == n || (kind == "survey" && survey_uuid(s.things[i].id) == id) { return .Some(i) }
+        if s.things[i].id == n || (kind == "survey" && s.things[i].uuid() == id.ascii_lower_str()) { return .Some(i) }
     }
     .None
 }
 
-pub fn survey_uuid(id: u64) -> str { uuid_of("survey $id") }
+/// The id that programs know a survey by. One that came from PostHog keeps its own, because its answers have that.
+pub fn Thing.uuid(t: Thing) -> str {
+    let own = t.fields().text("id")
+    if own.len() == 36 { own } else { uuid_of("survey ${t.id}") }
+}
+
+/// What still needs something that somebody wants to delete, in words, or nothing.
+pub fn needed_by(s: Settings, t: Thing) -> str {
+    let key = t.fields().text("key")
+    for kind in ["flag", "cohort"] { for (x, f) in s.of_kind(kind) {
+        if x.id != t.id && names_thing(f.raw("filters"), t, key, 0) { return if kind == "flag" { "The flag ${f.text("key")}" } else { "The cohort ${f.text("name")}" } }
+    } }
+    if t.kind != "flag" { return "" }
+    for (_, f) in s.of_kind("experiment") { if f.text("feature_flag_key") == key { return "The experiment ${f.text("name")}" } }
+    for (_, f) in s.of_kind("survey") { if f.text("end_date").len() == 0 && (f.raw("linked_flag_id") == "${t.id}" || f.raw("targeting_flag_id") == "${t.id}") { return "The survey ${f.text("name")}" } }
+    ""
+}
+
+/// Whether there is a condition about a cohort or a flag somewhere in this JSON.
+priv fn names_thing(raw: str, t: Thing, key: str, depth: u64) -> bool {
+    if depth > 20 { return false }
+    if raw.starts_with("[") { return list_of(raw).any({ x => names_thing(x, t, key, depth + 1) }) }
+    if !raw.starts_with("{") { return false }
+    let f = Fields.read(raw) ?? return false
+    if f.text("type") == "cohort" && t.kind == "cohort" && plain(f.raw("value")) == "${t.id}" { return true }
+    if f.text("type") == "flag" && t.kind == "flag" && (plain(f.raw("key")) == "${t.id}" || f.text("key") == key) { return true }
+    f.all.any({ x => names_thing(x.1, t, key, depth + 1) })
+}
+
+/// Takes something away, unless something else still needs it. Then it says what.
+pub fn delete_thing(mut s: Settings, kind: str, id: str) -> Option<str> {
+    let i = s.find_thing(kind, id) ?? return .None
+    let by = needed_by(s, s.things[i])
+    if by.len() > 0 { return .Some("$by still needs it. Change that first.") }
+    let gone = s.things.try_remove(i) ?? return .None
+    // The flag that says whom a survey is for goes with it.
+    if kind == "survey" && s.find_thing("flag", gone.fields().raw("targeting_flag_id")) is .Some(k) && s.things[k].fields().text("key").starts_with(AIMED) { let _ = s.things.try_remove(k) }
+    .None
+}
 
 // ---------------------------------------------------------------------------------------------------------
 // The API
@@ -132,7 +173,7 @@ priv fn blank(kind: str) -> str {
 /// One of them the way PostHog answers.
 pub fn thing_json(t: Thing, s: Settings) -> str {
     let f = Fields {}
-    f.set("id", if t.kind == "survey" { std.json.encode(survey_uuid(t.id)) } else { "${t.id}" })
+    f.set("id", if t.kind == "survey" { std.json.encode(t.uuid()) } else { "${t.id}" })
     for (k, v) in (Fields.read(blank(t.kind)) ?? Fields {}).all { f.set(k, v) }
     for (k, v) in t.fields().all { f.set(k, v) }
     f.set("created_by", "null")
@@ -147,9 +188,15 @@ pub fn thing_json(t: Thing, s: Settings) -> str {
         }
         "experiment" => {
             f.set("status", js(stage_of(f, s)))
-            for (flag, fields) in s.of_kind("flag") { if fields.text("key") == f.text("feature_flag_key") { f.set("feature_flag", thing_json(flag, Settings {})) } }
+            let p = Fields.read(f.raw("parameters")) ?? Fields {}
+            for (flag, fields) in s.of_kind("flag") { if fields.text("key") == f.text("feature_flag_key") {
+                f.set("feature_flag", thing_json(flag, Settings {}))
+                for (k, v) in told_in_parameters(fields).all { p.set(k, v) }
+            } }
+            f.set("parameters", p.json())
         }
         "survey" => {
+            f.set("internal_targeting_flag", thing_json(Thing { id: t.id, kind: "flag", json: unanswered_flag(t, f).json(), made: t.made, changed: t.changed }, Settings {}))
             for (flag, _) in s.of_kind("flag") {
                 if "${flag.id}" == f.raw("linked_flag_id") { f.set("linked_flag", thing_json(flag, Settings {})) }
                 if "${flag.id}" == f.raw("targeting_flag_id") { f.set("targeting_flag", thing_json(flag, Settings {})) }
@@ -164,38 +211,48 @@ pub fn thing_json(t: Thing, s: Settings) -> str {
 pub fn stage_of(f: Fields, s: Settings) -> str {
     if f.text("start_date").len() == 0 { return "draft" }
     if f.text("end_date").len() > 0 { return "stopped" }
-    if f.has("feature_flag_key") { for (_, flag) in s.of_kind("flag") { if flag.text("key") == f.text("feature_flag_key") && !flag.yes("active") { return "paused" } } }
+    if f.has("feature_flag_key") { for (_, flag) in s.of_kind("flag") { if flag.text("key") == f.text("feature_flag_key") && flag.raw("active") == "false" { return "paused" } } }
     "running"
 }
 
 /// What is wrong with something that somebody wants to keep, if anything. It also fills in what they left out.
-pub fn check_thing(kind: str, mut f: Fields, s: Settings, id: u64) -> Option<str> {
-    if f.yes("deleted") { return .None }
+/// Conditions are only looked at if they were just sent. Otherwise nobody could turn something off that has a mistake in it.
+pub fn check_thing(kind: str, mut f: Fields, s: Settings, id: u64, sent: Fields) -> Option<str> {
+    if f.yes("deleted") {
+        if !sent.yes("deleted") || id == 0 { return .None }
+        let i = s.find_thing(kind, "$id") ?? return .None
+        let by = needed_by(s, s.things[i])
+        return if by.len() > 0 { .Some("$by still needs it. Change that first.") } else { .None }
+    }
     match kind {
-        "flag" => check_flag(mut f, s, id)
+        "flag" => check_flag(mut f, s, id, id == 0 || sent.has("filters") || sent.has("rollout_percentage"))
         "cohort" => {
             if f.text("name").len() == 0 { return .Some("A cohort needs a name.") }
             for (t, other) in s.of_kind("cohort") { if t.id != id && other.text("name") == f.text("name") { return .Some("There is already a cohort with this name.") } }
+            if id > 0 && !sent.has("filters") && !sent.has("query") && !sent.has("is_static") { return .None }
             // Trying it says whether all conditions make sense. Its own number stands for a cohort inside itself.
             let made = cohort_sql(f, s, id, 0)
             if made is .Err(why) { .Some(why.clone()) } else { .None }
         }
-        "experiment" => check_experiment(mut f, s, id)
-        _ => check_survey(mut f)
+        "experiment" => check_experiment(f, s, id, sent)
+        _ => check_survey(mut f, s, id, sent)
     }
 }
 
+/// How old a number may be if somebody looks at it, in milliseconds.
+pub const JUST_NOW: i64 = 2_000
+
 /// The same, and for a cohort how many people are in it.
-priv fn show_thing(t: Thing, s: Settings) -> str needs { Crowd } {
+priv fn show_thing(t: Thing, s: Settings, fresh: i64) -> str needs { Crowd } {
     let json = thing_json(t, s)
     if t.kind != "cohort" { return json }
     let f = Fields.read(json) ?? return json
-    f.set("count", "${Crowd.size(t.id)}")
+    f.set("count", "${Crowd.size(t.id, fresh)}")
     f.json()
 }
 
 /// Lists, makes, changes and deletes things of one kind.
-pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Response needs { Desk, Crowd } {
+pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let method = req.method()
     let body = std.text.from_utf8_lossy(req.body_bytes())
     if id.len() == 0 {
@@ -207,18 +264,23 @@ pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Re
                 if find.len() > 0 && !f.text("name").ascii_lower_str().contains(find) && !f.text("key").ascii_lower_str().contains(find) { continue }
                 if ask.get("key").len() > 0 && f.text("key") != ask.get("key") { continue }
                 if ask.get("active").len() > 0 && f.raw("active") == (if ask.get("active") == "true" { "false" } else { "true" }) { continue }
-                all.push(show_thing(t, s))
+                all.push(show_thing(t, s, FRESH_MS))
             }
             return listed_part(ask, all)
         }
         if method != .Post { return wrong_method() }
         let sent = Fields.read(body) ?? return wrong_input("Send the fields as a JSON object.")
+        // A fixed list can start with people.
+        if kind == "cohort" && sent.raw("_create_static_person_ids").starts_with("[") {
+            let who = ids_of_people([plain(x) for x in list_of(sent.raw("_create_static_person_ids"))], ask.now)
+            sent.set("people", "[${std.text.join([js(x) for x in who], ",")}]")
+        }
         let done: Option<Result<u64, str>> = try change_desk({ mut s => make_thing(mut s, kind, sent, ask.now) })
         return match done ?? return cant_write() {
             .Ok(n) => {
                 let s = Desk.read()
                 let i = s.find_thing(kind, "$n") ?? return not_here()
-                as_json(201, show_thing(s.things[i], s))
+                as_json(201, show_thing(s.things[i], s, JUST_NOW))
             }
             .Err(why) => wrong_input(why)
         }
@@ -227,18 +289,18 @@ pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Re
     let at = s.find_thing(kind, id) ?? return not_here()
     if s.things[at].fields().yes("deleted") && method != .Patch { return not_here() }
     match method {
-        .Get => as_json(200, show_thing(s.things[at], s))
+        .Get => as_json(200, show_thing(s.things[at], s, JUST_NOW))
         .Patch | .Put => {
             let sent = Fields.read(body) ?? return wrong_input("Send the fields as a JSON object.")
             let done: Option<Option<str>> = try change_desk({ mut s => change_thing(mut s, kind, id, sent, ask.now) })
             if (done ?? return cant_write()) is .Some(why) { return wrong_input(why) }
             let now = Desk.read()
             let i = now.find_thing(kind, id) ?? return not_here()
-            as_json(200, show_thing(now.things[i], now))
+            as_json(200, show_thing(now.things[i], now, JUST_NOW))
         }
         .Delete => {
-            let done: Option<()> = try change_desk({ mut s => if s.find_thing(kind, id) is .Some(i) { let _ = s.things.try_remove(i) } })
-            if done is .None { cant_write() } else { http.Response.no_content() }
+            let done: Option<Option<str>> = try change_desk({ mut s => delete_thing(mut s, kind, id) })
+            if (done ?? return cant_write()) is .Some(why) { wrong_input(why) } else { http.Response.no_content() }
         }
         _ => wrong_method()
     }
@@ -246,66 +308,94 @@ pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Re
 
 pub fn cant_write() -> http.Response { problem(503, "server_error", "error", "The disk didn't take it. Try again.") }
 
-/// Adds something, or says what is wrong with it.
+/// Adds something, or says what is wrong with it. Then nothing changed.
 pub fn make_thing(mut s: Settings, kind: str, sent: Fields, now: i64) -> Result<u64, str> {
+    let was = s.clone()
+    let r = make_it(mut s, kind, sent, now)
+    if r is .Err(_) { s = was }
+    r
+}
+
+priv fn make_it(mut s: Settings, kind: str, sent: Fields, now: i64) -> Result<u64, str> {
     // Somebody can send what PostHog's API gave them. Its numbers and dates are of another place.
     let f = Fields {}
     for (k, v) in sent.all { if !is_one_of(SET_BY_US, k) { f.set(k, v) } }
-    if check_thing(kind, mut f, s, 0) is .Some(why) { return .Err(why.clone()) }
-    if kind == "experiment" { if make_flag_for(mut s, mut f, now) is .Some(why) { return .Err(why.clone()) } }
+    if kind == "survey" { if adopt_survey(mut f, s, sent) is .Some(why) { return .Err(why.clone()) } }
+    if check_thing(kind, mut f, s, 0, sent) is .Some(why) { return .Err(why.clone()) }
+    if kind == "experiment" { if make_flag_for(mut s, mut f, sent, now) is .Some(why) { return .Err(why.clone()) } }
     let id = s.add_thing(kind, f, now)
-    if kind == "survey" && aim_survey(mut s, s.things.len() - 1, now) is .Some(why) {
-        let _ = s.things.try_remove(s.things.len() - 1)
-        return .Err(why.clone())
-    }
+    if kind == "survey" && aim_survey(mut s, s.things.len() - 1, now) is .Some(why) { return .Err(why.clone()) }
     .Ok(id)
 }
 
-/// Changes the fields that were sent and leaves the others as they are, or says what is wrong.
+/// Changes the fields that were sent and leaves the others as they are, or says what is wrong. Then nothing changed.
 pub fn change_thing(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -> Option<str> {
+    let was = s.clone()
+    let why = change_it(mut s, kind, id, sent, now)
+    if why is .Some(_) { s = was }
+    why
+}
+
+priv fn change_it(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -> Option<str> {
     let i = s.find_thing(kind, id) ?? return .Some("It isn't here any more.")
     let f = s.things[i].fields()
     let version = (f.num("version") ?? 1.0).to_u64()
     for (k, v) in sent.all { if !is_one_of(SET_BY_US, k) { f.set(k, v) } }
     if kind == "flag" || kind == "cohort" { f.set("version", "${version + 1}") }
-    if check_thing(kind, mut f, s, s.things[i].id) is .Some(why) { return .Some(why.clone()) }
+    if check_thing(kind, mut f, s, s.things[i].id, sent) is .Some(why) { return .Some(why.clone()) }
     let before = s.things[i].clone()
-    s.things[i].json = f.json()
-    s.things[i].changed = now
     if kind == "experiment" {
-        // Its flag starts together with it, and has the variants of its draft.
-        let draft = before.fields().text("start_date").len() == 0
-        let p = Fields.read(sent.raw("parameters")) ?? Fields {}
-        if draft && p.raw("feature_flag_variants").starts_with("[") && change_flag(mut s, f.text("feature_flag_key"), "variants", p.raw("feature_flag_variants"), now) is .Some(why) {
-            s.things[i] = before
-            return .Some(why.clone())
+        let had = before.fields()
+        let draft = had.text("start_date").len() == 0
+        if had.text("feature_flag_key") != f.text("feature_flag_key") { return .Some("An experiment keeps its flag. Make a new experiment for another one.") }
+        // Until it starts, its flag can still change with it. After that people have seen their variant.
+        let flag = Fields {}
+        for (_, x) in s.of_kind("flag") { if x.text("key") == f.text("feature_flag_key") { flag = told_in_parameters(x) } }
+        let how = flag_config(sent, flag)
+        if how.all.len() > 0 {
+            if !draft && !sent.yes("update_feature_flag_params") { return .Some("People have seen their variant already. Send update_feature_flag_params to change the flag of this experiment anyway, or change the flag itself.") }
+            if shape_flag(mut s, f.text("feature_flag_key"), how, now) is .Some(why) { return .Some(why.clone()) }
         }
-        if draft && is_running(f) { let _ = change_flag(mut s, f.text("feature_flag_key"), "active", "true", now) }
+        drop_flag_config(mut f)
+        if draft && is_running(f) { if change_flag(mut s, f.text("feature_flag_key"), "active", "true", now) is .Some(why) { return .Some(why.clone()) } }
+        if wrong_baseline(f, s) is .Some(why) { return .Some(why.clone()) }
     }
-    if kind == "survey" && (sent.has("targeting_flag_filters") || sent.has("remove_targeting_flag")) && aim_survey(mut s, i, now) is .Some(why) {
-        s.things[i] = before
-        return .Some(why.clone())
+    s.things[i].json = f.json()
+    s.things[i].touch(now)
+    if kind == "flag" && before.fields().text("key") != f.text("key") {
+        // An experiment knows its flag by the key.
+        for x in mut s.things {
+            if x.kind != "experiment" { continue }
+            let e = x.fields()
+            if e.text("feature_flag_key") != before.fields().text("key") { continue }
+            e.set("feature_flag_key", f.raw("key"))
+            x.json = e.json()
+        }
     }
+    if kind == "survey" && (sent.has("targeting_flag_filters") || sent.has("remove_targeting_flag")) { return aim_survey(mut s, i, now) }
     .None
 }
 
-/// Changes one part of the flag with this key: `active`, its `variants`, or its whole `filters`.
-priv fn change_flag(mut s: Settings, key: str, part: str, json: str, now: i64) -> Option<str> {
+/// Changes one field of the flag with this key.
+pub fn change_flag(mut s: Settings, key: str, part: str, json: str, now: i64) -> Option<str> {
     for (t, flag) in s.of_kind("flag") {
         if flag.text("key") != key { continue }
         let sent = Fields {}
-        if part == "variants" {
-            let filters = Fields.read(flag.raw("filters")) ?? Fields {}
-            filters.set("multivariate", "{\"variants\":$json}")
-            sent.set("filters", filters.json())
-        } else { sent.set(part, json) }
+        sent.set(part, json)
         return change_thing(mut s, "flag", "${t.id}", sent, now)
     }
     .Some("The flag $key isn't here any more.")
 }
 
-/// Starts, stops or ends something, the way PostHog's own addresses for that do.
-priv fn act_on(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now: i64) -> Option<str> {
+/// Starts, stops or ends something, the way PostHog's own addresses for that do, or says why not. Then nothing changed.
+pub fn act_on(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now: i64) -> Option<str> {
+    let was = s.clone()
+    let why = act_it(mut s, kind, id, what, sent, now)
+    if why is .Some(_) { s = was }
+    why
+}
+
+priv fn act_it(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now: i64) -> Option<str> {
     let i = s.find_thing(kind, id) ?? return .Some("It isn't here any more.")
     let f = s.things[i].fields()
     let state = stage_of(f, s)
@@ -330,7 +420,13 @@ priv fn act_on(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now
                 if !list.any({ v => v.text("key") == won }) { return .Some("There is no variant $won.") }
                 for k in 0..list.len() { list[k].set("rollout_percentage", if list[k].text("key") == won { "100" } else { "0" }) }
                 filters.set("multivariate", "{\"variants\":[${std.text.join([v.json() for v in list], ",")}]}")
-                filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]")
+                // The flag stays for the same people, unless everybody should get it.
+                if sent.yes("release_to_everyone") {
+                    let groups: Vec<str> = ["{\"properties\":[],\"rollout_percentage\":100}"]
+                    groups.append_cloned(list_of(filters.raw("groups")))
+                    filters.set("groups", "[${std.text.join(groups, ",")}]")
+                    if change_flag(mut s, key, "active", "true", now) is .Some(why) { return .Some(why.clone()) }
+                }
                 if change_flag(mut s, key, "filters", filters.json(), now) is .Some(why) { return .Some(why.clone()) }
             } else if state == "stopped" { return if kind == "survey" { .None } else { .Some("This experiment has ended already.") } }
             if state != "stopped" { change.set("end_date", js_moment(now)) }
@@ -367,8 +463,8 @@ pub fn action_answer(req: http.Request, ask: Ask, kind: str, id: str, what: str)
     if (done ?? return cant_write()) is .Some(why) { return wrong_input(why) }
     let now = Desk.read()
     let i = now.find_thing(kind, id) ?? return not_here()
-    as_json(200, show_thing(now.things[i], now))
+    as_json(200, show_thing(now.things[i], now, JUST_NOW))
 }
 
 /// Fields that nobody else can change.
-const SET_BY_US: [str; 12] = ["id", "pk", "internal_targeting_flag", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag", "targeting_flag"]
+const SET_BY_US: [str; 14] = ["id", "pk", "internal_targeting_flag", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag", "targeting_flag", "update_feature_flag_params", "_create_static_person_ids"]

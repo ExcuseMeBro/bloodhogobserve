@@ -107,7 +107,7 @@ test "forms make the same things, and what people type stays text" {
         let flag = Desk.read().of_kind("flag")[0].1.clone()
         assert flag.raw("filters").contains("\"value\":[\"a\",\"b\"]") && flag.raw("filters").contains("\"type\":\"cohort\",\"operator\":\"in\",\"value\":1") && flag.raw("filters").contains("\"rollout_percentage\":40")
         for (p, form) in [("/experiment", "id=4&do=launch"), ("/survey", "id=5&do=launch"), ("/flag", "id=2&do=off"), ("/flag", "id=2&do=on")] { assert http.call(.Post, p, me, form).status == 303 }
-        let id = survey_uuid(5)
+        let id = Desk.read().of_kind("survey")[0].0.uuid()
         let q = (Fields.read(list_of(Desk.read().of_kind("survey")[0].1.raw("questions"))[0]) ?? Fields {}).text("id")
         let json = js(evil)
         for (name, more) in [
@@ -140,7 +140,12 @@ test "forms make the same things, and what people type stays text" {
         // Nobody else can use them, and other things stay as they are.
         assert http.call(.Post, "/flag", "", "id=2&do=delete").status == 303 && Desk.read().of_kind("flag").len() == 2
         assert http.call(.Post, "/flag", "${me}Sec-Fetch-Site: cross-site\r\n", "id=2&do=delete").status == 403
-        for (p, id) in [("/flag", 2u64), ("/cohort", 1), ("/survey", 5), ("/experiment", 4)] { assert http.call(.Post, p, me, "id=$id&do=delete").status == 303 && http.call(.Get, "$p?id=$id", me).status == 404 }
+        // What something else needs can't go before that.
+        for (p, id, by) in [("/flag", 2u64, "The survey"), ("/cohort", 1, "The flag red")] {
+            let r = http.call(.Post, p, me, "id=$id&do=delete")
+            assert r.status == 400 && body_of(r).contains(by)
+        }
+        for (p, id) in [("/survey", 5u64), ("/flag", 2), ("/cohort", 1), ("/experiment", 4)] { assert http.call(.Post, p, me, "id=$id&do=delete").status == 303 && http.call(.Get, "$p?id=$id", me).status == 404 }
         assert Desk.read().of_kind("flag").len() == 1
     }
 }

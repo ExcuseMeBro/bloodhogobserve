@@ -114,7 +114,7 @@ node.capture({ distinctId: 'renfield', event: '$ai_generation', properties: { $a
 const seen = { control: 0, short: 0 }, bought = { control: 0, short: 0 }, sums = { control: 0, short: 0 };
 await Promise.all(Array.from({ length: 200 }, async (_, i) => {
   const distinctId = 'guest-' + i, form = await node.getFeatureFlag('short-form', distinctId); seen[form]++;
-  if (i % (form === 'short' ? 3 : 8) === 0) { bought[form]++; sums[form] += i; node.capture({ distinctId, event: 'blood paid', properties: { amount: i } }); }
+  if (i % (form === 'short' ? 3 : 8) === 0) { bought[form]++; sums[form] += i; await wait(5); node.capture({ distinctId, event: 'blood paid', properties: { amount: i } }); }
 }));
 const flags = await node.getAllFlags('renfield'); await node.shutdown(); await wait(300);
 // The same, decided by the app itself from the definitions.

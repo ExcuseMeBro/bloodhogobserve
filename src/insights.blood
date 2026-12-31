@@ -1,17 +1,28 @@
-/// Trends, funnels and retention: questions the way PostHog's insights write them, as JSON.
+/// Trends, funnels and retention: questions the way PostHog's insights write them, as JSON. What can't be done here is
+/// refused with a reason, because an answer that leaves something out without a word is a wrong answer.
 namespace bloodstat
 
 pub struct Trend {
+    /// The name for people, and the event.
     pub label: str
-    /// The value that this line is about, if the question splits by one.
+    pub event: str = ""
+    /// The name that somebody gave it.
+    pub custom: str = ""
+    /// The value that this line is about, if the question splits by one. Empty if there is none, and `REST` for all others.
     pub part: Option<str> = .None
     pub values: Vec<f64> = []
-    /// All days together. For people that isn't the sum of the days.
+    /// All points together. For people that isn't the sum of the points.
     pub total: f64 = 0.0
+    /// The number of its series, or of its formula.
+    pub order: u64 = 0
+    /// What a formula makes of all points together.
+    pub count: Option<f64> = .None
 }
 
 pub struct Step {
     pub name: str
+    pub event: str = ""
+    pub custom: str = ""
     pub people: u64 = 0
     /// Seconds since the step before.
     pub average: Option<f64> = .None
@@ -20,15 +31,22 @@ pub struct Step {
 
 pub struct Funnel { pub part: Option<str> = .None, pub steps: Vec<Step> = [] }
 
-/// People who came for the first time in one period, and how many of them came back in each one after it.
+/// People who came in one period, and how many of them came back in each one after it.
 pub struct Kept { pub start: i64, pub people: Vec<u64> = [] }
 
 pub enum Insight {
-    /// The start of every point in local time, how long a point is, and the lines.
-    Trends { starts: Vec<i64>, every: str, lines: Vec<Trend> }
+    /// The start of every point in local time, how long a point is, and the lines. `more`: there were more values than lines.
+    Trends { starts: Vec<i64>, every: str, lines: Vec<Trend>, more: bool }
     Funnels(Vec<Funnel>)
+    /// A row for every period. What is still to come in one is 0.
     Retention { every: str, rows: Vec<Kept> }
 }
+
+/// All values together that have no line of their own, as PostHog calls them.
+pub const REST: str = "$$$$_posthog_breakdown_other_$$$$"
+const NO_PART: str = "$$$$_posthog_breakdown_null_$$$$"
+/// The same in a funnel.
+pub const OTHER: str = "Other"
 
 /// The part of a saved insight that has the question.
 pub fn source_of(raw: str) -> Fields {
@@ -55,31 +73,87 @@ pub fn run_insight(q: Fields, now: i64) -> Result<Insight, str> needs { Store, P
     }
 }
 
+/// As many rows as there can be. An answer that is cut off would be wrong without saying so.
+priv fn ask_all(sql: str, most: u64, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let a = ask("$sql LIMIT $most", now)?
+    if a.more { fail wrong("That is more than I can put together at once. Choose a shorter time, or split by something with fewer values.") }
+    a
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What a question may ask
+
+/// What PostHog's questions can have in them. Anything else is a typing mistake, and leaving it out would answer another question.
+const KNOWN: [(str, str); 8] = [
+    ("TrendsQuery", "kind series dateRange interval properties breakdownFilter compareFilter trendsFilter filterTestAccounts samplingFactor aggregation_group_type_index conversionGoal calendarHeatmapFilter dataColorTheme marketingAnalyticsCostFallback modifiers response tags version bloodstat_page"),
+    ("FunnelsQuery", "kind series dateRange interval properties breakdownFilter compareFilter funnelsFilter filterTestAccounts samplingFactor aggregation_group_type_index dataColorTheme modifiers response tags version bloodstat_page"),
+    ("RetentionQuery", "kind dateRange properties breakdownFilter retentionFilter filterTestAccounts samplingFactor aggregation_group_type_index dataColorTheme modifiers response tags version bloodstat_page"),
+    ("dateRange", "date_from date_to daysOfWeek excludeIncompletePeriods explicitDate"),
+    ("breakdownFilter", "breakdown breakdown_type breakdown_limit breakdowns breakdown_group_type_index breakdown_hide_other_aggregation breakdown_histogram_bin_count breakdown_normalize_url breakdown_path_cleaning"),
+    ("trendsFilter", "display formula formulas formulaNodes smoothingIntervals breakdown_histogram_bin_count aggregationAxisFormat aggregationAxisPostfix aggregationAxisPrefix annotationsScope annotationsStyle chartStyle confidenceLevel decimalPlaces detailedResultsAggregationType excludeBoxPlotOutliers goalLines hiddenLegendIndexes hideWeekends legendPosition metricChangeDecreaseColor metricChangeIncreaseColor metricColorByDirection metricLineDecreaseColor metricLineIncreaseColor metricShowChange metricSummary minDecimalPlaces movingAverageIntervals resultCustomizationBy resultCustomizations showAlertThresholdLines showAnnotations showConfidenceIntervals showLabelsOnSeries showLegend showMovingAverage showMultipleYAxes showPercentStackView showTrendLines showValuesOnSeries stackBreakdownValues xAxisLabel yAxisLabel yAxisMax yAxisMin yAxisScaleType yAxisStartAtZero"),
+    ("funnelsFilter", "annotationsScope binCount breakdownAttributionType breakdownAttributionValue breakdownSorting chartStyle customAggregationTarget exclusions funnelAggregateByHogQL funnelFromStep funnelOrderType funnelStepReference funnelToStep funnelVizType funnelWindowInterval funnelWindowIntervalUnit goalLines hiddenLegendBreakdowns hideIncompleteConversionWindowPeriods layout legendPosition resultCustomizations showAnnotations showLegend showSummaryOnDashboards showTrendLines showValuesOnSeries useUdf"),
+    ("retentionFilter", "aggregationProperty aggregationPropertyType aggregationType chartStyle cohortLabelStartIndex cumulative customAggregationTarget dashboardDisplay display goalLines meanRetentionCalculation minimumOccurrences period retentionCustomBrackets retentionReference retentionType returningEntity selectedInterval showMeanLine showTrendLines targetEntity timeWindowMode totalIntervals"),
+]
+
+/// A part of a question, in which everything has a name that PostHog knows.
+priv fn part_of_it(q: Fields, name: str) -> Fields fails { AskError } {
+    let f = if name.ends_with("Query") { q.clone() } else { Fields.read(q.raw(name)) ?? Fields {} }
+    for (key, names) in KNOWN {
+        if key != name { continue }
+        let all = names.split(" ")
+        for (k, v) in f.all { if v != "null" && !all.any({ x => x == k }) { fail wrong("I don't know $k in $name.") } }
+    }
+    f
+}
+
+/// Whether a field says something: not nothing, and not no.
+priv fn says(f: Fields, key: str) -> bool { !is_one_of(["", "null", "false", "[]", "{}", "\"\""], f.raw(key).trim()) }
+
+/// Refuses what would change the answer and can't be done here.
+priv fn turn_down(f: Fields, list: Vec<(str, str)>) fails { AskError } { for (key, why) in list { if says(f, key) { fail wrong(why) } } }
+
+const COUNTS_PEOPLE: str = "I count people here, and not groups."
+
 // ---------------------------------------------------------------------------------------------------------
 // Which time, and which events
 
 /// The time of a question: from and to in milliseconds, and the time zone.
 priv struct Range { from: i64, to: i64, zone: Zone, now: i64 }
 
-priv fn range_of(q: Fields, now: i64, days: i64) -> Range needs { Store, std.sys.Clock } fails { AskError } {
-    let r = Fields.read(q.raw("dateRange")) ?? Fields {}
+/// The time as PostHog reads it. A question by day, week or month goes on until the end of its last day.
+priv fn range_of(q: Fields, now: i64, days: i64, every: str) -> Range needs { Store, std.sys.Clock } fails { AskError } {
+    let r = part_of_it(q, "dateRange")?
+    turn_down(r, [("daysOfWeek", "I can't leave out days of the week."), ("excludeIncompletePeriods", "I can't leave out the period that is still going on. Set date_to instead.")])?
     let zone = Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS)
-    let today = floor_div(zone.local(now), DAY_MS) * DAY_MS
-    let from = today - days * DAY_MS
-    if r.text("date_from") == "all" { from = zone.local(std.num.max(Store.totals().first, 0)) } else if r.text("date_from").len() > 0 { from = day_named(r.text("date_from"), zone.local(now), false) ?? fail wrong("I can't read '${r.text("date_from")}' as a time.") }
-    let to = zone.local(now)
-    if r.text("date_to").len() > 0 { to = day_named(r.text("date_to"), zone.local(now), true) ?? fail wrong("I can't read '${r.text("date_to")}' as a time.") }
+    let here = zone.local(now)
+    let short = every == "hour" || every == "minute"
+    let from = floor_div(here, DAY_MS) * DAY_MS - days * DAY_MS
+    let t = r.text("date_from")
+    if t == "all" { from = zone.local(std.num.max(Store.totals().first, 0)) } else if t.len() > 0 {
+        let (x, unit) = time_named(t, here, zone) ?? fail wrong("I can't read '$t' as a time.")
+        from = if unit == "exact" || every == "minute" { x } else { at_of(start_of(x, unit)) }
+    }
+    let to = here
+    let how = "day"
+    if r.text("date_to").len() > 0 {
+        let (x, unit) = time_named(r.text("date_to"), here, zone) ?? fail wrong("I can't read '${r.text("date_to")}' as a time.")
+        to = x
+        how = unit
+    }
+    if !r.yes("explicitDate") {
+        if !short { to = at_of(start_of(to, "day")) + DAY_MS - 1 } else if how != "exact" { to = next_start(at_of(start_of(to, every)), every) - 1 }
+    }
     Range { from: zone.utc(from), to: std.num.max(zone.utc(to), zone.utc(from)), zone, now }
 }
 
-/// `-7d`, `-24h`, `dStart`, `-1mStart`, `mEnd`, `yStart` and `2026-12-31`, in local time. A day is meant as a whole.
-priv fn day_named(text: str, now: i64, end: bool) -> Option<i64> {
+/// A moment in local time, from `-7d`, `-24h`, `dStart`, `-1mStart`, `mEnd`, `yStart`, `2026-12-31` or a full time. It says also how
+/// exact that is: `exact`, or up to an `hour` or a `day`.
+priv fn time_named(text: str, now: i64, zone: Zone) -> Option<(i64, str)> {
     let t = text.trim()
-    if read_date(std.bytes.of_str(t)) is .Some((ms, _)) { return .Some(if end && t.len() == 10 { ms + DAY_MS - 1 } else { ms }) }
+    if read_date(std.bytes.of_str(t)) is .Some((ms, zoned)) { return .Some((if zoned { zone.local(ms) } else { ms }, "exact")) }
     let edge = if t.ends_with("Start") { "start" } else if t.ends_with("End") { "end" } else { "" }
     let bare = if edge == "start" { t[0..t.len() - 5].clone() } else if edge == "end" { t[0..t.len() - 3].clone() } else { t.clone() }
-    let back = bare.starts_with("-")
-    if back { bare = bare[1..].clone() }
+    if bare.starts_with("-") { bare = bare[1..].clone() }
     if bare.len() == 0 { return .None }
     let letter = bare.byte(bare.len() - 1)
     let n: i64 = 0
@@ -90,17 +164,26 @@ priv fn day_named(text: str, now: i64, end: bool) -> Option<i64> {
         if n < 0 || n > 100_000 { return .None }
     }
     let (unit, moved): (str, i64) = match letter {
-        'h' => ("hour", now - n * 3_600_000)
-        'd' => ("day", now - n * DAY_MS)
-        'w' => ("week from sunday", now - n * 7 * DAY_MS)
+        'M' => ("minute", now - n * 60_000)
+        'h' | 'H' => ("hour", now - n * 3_600_000)
+        'd' | 'D' => ("day", now - n * DAY_MS)
+        'w' | 'W' => ("week from sunday", now - n * 7 * DAY_MS)
         'm' => ("month", move_months(now, 0 - n))
-        'q' => ("quarter", move_months(now, 0 - n * 3))
-        'y' => ("year", move_months(now, 0 - n * 12))
+        'q' | 'Q' => ("quarter", move_months(now, 0 - n * 3))
+        'y' | 'Y' => ("year", move_months(now, 0 - n * 12))
         _ => return .None
     }
-    let start = at_of(start_of(moved, if edge.len() > 0 { unit } else if letter == 'h' { "minute" } else { "day" }))
-    if edge == "end" { return .Some(next_start(start, unit) - 1) }
-    .Some(if end && edge.len() == 0 && letter != 'h' { moved } else { start })
+    let how = if unit == "hour" || unit == "minute" { "hour" } else { "day" }
+    let start = at_of(start_of(moved, unit))
+    .Some((match edge { "start" => start, "end" => next_start(start, unit) - 1, _ => moved }, how))
+}
+
+/// The first or the last moment that somebody means with a time, in UTC. A day is meant as a whole.
+pub fn moment_named(text: str, zone: Zone, now: i64, end: bool) -> Option<i64> {
+    if text.len() == 0 { return .None }
+    let (x, how) = time_named(text, zone.local(now), zone) ?? return .None
+    let whole = how == "day" || text.trim().len() == 10
+    .Some(zone.utc(if whole { at_of(start_of(x, "day")) + (if end { DAY_MS - 1 } else { 0 }) } else { x }))
 }
 
 priv fn at_of(v: Value) -> i64 { match v { .Time(t) | .Day(t) => t, _ => 0 } }
@@ -110,6 +193,12 @@ priv fn next_start(at: i64, unit: str) -> i64 {
 }
 
 priv fn time_sql(r: Range) -> str { "timestamp >= '${iso(r.from)}' AND timestamp <= '${iso(r.to)}'" }
+
+/// The time of a question as a condition, for a list of who is in its answer.
+pub fn asked_time(q: Fields, now: i64) -> str needs { Store, std.sys.Clock } {
+    let r: Result<Range, AskError> = try range_of(q, now, 7, "day")
+    match r { .Ok(x) => time_sql(x), .Err(_) => "1 = 1" }
+}
 
 /// The conditions that count for the whole question.
 priv fn filters_sql(q: Fields) -> str needs { Desk } fails { AskError } {
@@ -121,55 +210,198 @@ priv fn filters_sql(q: Fields) -> str needs { Desk } fails { AskError } {
     }
 }
 
-priv fn series_of(q: Fields) -> Vec<(str, str, str)> needs { Desk } fails { AskError } {
+/// One of the events that a question counts.
+priv struct Serie { raw: Fields, sql: str, label: str, event: str, custom: str }
+
+priv fn series_of(q: Fields) -> Vec<Serie> needs { Desk } fails { AskError } {
     let s = Desk.read()
-    let out: Vec<(str, str, str)> = []
+    let out: Vec<Serie> = []
     for raw in list_of(q.raw("series")) {
-        match event_sql(raw, s) { .Ok(sql) => out.push((raw.clone(), sql.clone(), event_label(raw))), .Err(why) => fail wrong(why) }
+        let n = Fields.read(raw) ?? Fields {}
+        let event = if n.text("event").len() > 0 { n.text("event") } else { "All events" }
+        let custom = if n.text("custom_name").len() > 0 { n.text("custom_name") } else if n.text("name") != event { n.text("name") } else { "" }
+        match event_sql(raw, s) { .Ok(sql) => out.push(Serie { raw: n, sql: sql.clone(), label: event_label(raw), event, custom }), .Err(why) => fail wrong(why) }
     }
     if out.len() == 0 { fail wrong("Say which events to count, in series.") }
     out
 }
 
-/// What a question is split by, as SQL, and into how many parts at most.
-priv fn split_of(q: Fields) -> (str, u64) fails { AskError } {
+/// Whether something is split by a property.
+pub fn is_split(q: Fields) -> bool {
     let b = Fields.read(q.raw("breakdownFilter")) ?? Fields {}
-    let most = std.num.clamp(round_off(b.num("breakdown_limit") ?? 25.0, FAR), 1, 200).to_u64()
+    list_of(b.raw("breakdowns")).len() > 0 || (b.raw("breakdown").len() > 2 && b.raw("breakdown") != "null")
+}
+
+/// What a question is split by, as SQL that is empty text if there is no value, and into how many parts at most.
+priv fn split_of(q: Fields, most: u64) -> (str, u64) fails { AskError } {
+    let b = part_of_it(q, "breakdownFilter")?
+    let limit = std.num.clamp(round_off(b.num("breakdown_limit") ?? most.to_f64(), FAR), 1, 1000).to_u64()
+    if !is_split(q) { return ("", limit) }
     let many = list_of(b.raw("breakdowns"))
-    let one = if many.len() > 0 { Fields.read(many[0]) ?? Fields {} } else { b.clone() }
     if many.len() > 1 { fail wrong("I can split by one property, and not by ${many.len()}.") }
-    let raw = if many.len() > 0 { one.raw("property") } else { b.raw("breakdown") }
-    if raw.len() == 0 || raw == "null" { return ("", most) }
+    let one = if many.len() > 0 { Fields.read(many[0]) ?? Fields {} } else { b.clone() }
+    turn_down(one, [("breakdown_histogram_bin_count", "I can't put numbers together in bins."), ("histogram_bin_count", "I can't put numbers together in bins.")])?
+    turn_down(one, [("breakdown_normalize_url", "I can't clean up addresses before I split by them."), ("normalize_url", "I can't clean up addresses before I split by them.")])?
+    let raw = one.raw(if many.len() > 0 { "property" } else { "breakdown" })
     let keys: Vec<str> = if raw.starts_with("[") { [plain(x) for x in list_of(raw)] } else { [plain(raw)] }
     if keys.len() != 1 { fail wrong("I can split by one property, and not by ${keys.len()}.") }
-    let kind = if many.len() > 0 { one.text("type") } else { b.text("breakdown_type") }
-    (match kind { "person" => "person.properties[${quote(keys[0])}]", "" | "event" => "properties[${quote(keys[0])}]", "hogql" => "(${keys[0]})", k => fail wrong("I can't split by a $k.") }, most)
+    let value = match one.text(if many.len() > 0 { "type" } else { "breakdown_type" }) { "person" => "person.properties[${quote(keys[0])}]", "" | "event" => "properties[${quote(keys[0])}]", "hogql" => "(${keys[0]})", k => fail wrong("I can't split by a $k.") }
+    ("ifNull(toString($value), '')", limit)
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // Trends
 
-priv fn math_sql(raw: str) -> str fails { AskError } {
-    let n = Fields.read(raw) ?? Fields {}
-    let math = n.text("math")
-    let col = "toFloat(properties[${quote(n.text("math_property"))}])"
-    match math {
-        "" | "total" => "count()"
-        "dau" => "uniq(person_id)"
-        "unique_session" => "uniq($$session_id)"
-        "hogql" => n.text("math_hogql")
-        "sum" | "avg" | "min" | "max" | "median" | "p75" | "p90" | "p95" | "p99" => {
-            if n.text("math_property").len() == 0 { fail wrong("$math needs a math_property.") }
-            "$math($col)"
-        }
-        _ => fail wrong("I don't know the math $math.")
-    }
+/// How a series is counted, as SQL.
+priv struct Count {
+    /// For one group of events.
+    one: str
+    /// The sum of that over all points, and over all values of a split. Empty if there is no such sum in SQL.
+    points: str = ""
+    parts: str = ""
+    /// It counts people, who can be there on more than one day.
+    people: bool = false
+    /// How values without a line go together: `sum`, `min` or `max`.
+    fold: str = "sum"
 }
 
+priv fn count_of(n: Fields, at: str, split: str) -> Count fails { AskError } {
+    let math = n.text("math")
+    turn_down(n, [("math_property_revenue_currency", "I don't know what currencies are worth. Leave out math_property_revenue_currency.")])?
+    if math == "" || math == "total" { return Count { one: "count()", points: "count()", parts: "count()" } }
+    if math == "dau" { return Count { one: "uniq(person_id)", points: "uniq(person_id, $at)", parts: "uniq(person_id, $split)", people: true } }
+    if math == "unique_session" { return Count { one: "uniq($$session_id)", points: "uniq($$session_id, $at)", parts: "uniq($$session_id, $split)" } }
+    if math == "hogql" { return Count { one: n.text("math_hogql") } }
+    if !is_one_of(["sum", "avg", "min", "max", "median", "p75", "p90", "p95", "p99"], math) { fail wrong("I can't count $math.") }
+    let key = n.text("math_property")
+    if key.len() == 0 { fail wrong("$math needs a math_property.") }
+    let of = n.text("math_property_type")
+    if key == "$$session_duration" || of.contains("session") || of.contains("warehouse") { fail wrong("I can't work out the $math of $key for sessions.") }
+    let col = "toFloat(${if of.contains("person") { "person." } else { "" }}properties[${quote(key)}])${if n.num("math_multiplier") is .Some(x) { " * ${show_num(x)}" } else { "" }}"
+    if math == "sum" { return Count { one: "sum($col)", points: "sum($col)", parts: "sum($col)" } }
+    Count { one: "$math($col)", fold: if math == "min" || math == "max" { math } else { "sum" } }
+}
+
+/// What is the same for all lines of a question.
+priv struct Trending {
+    time: str
+    /// The point that an event belongs to, as SQL, and when each point starts.
+    at: str
+    starts: Vec<i64>
+    split: str
+    most: u64
+    /// One number for everything, without points.
+    whole: bool
+    /// Every point has what was before it too.
+    adds: bool
+    now: i64
+}
+
+/// The values of a split that get a line, and whether there are more.
+priv struct Tops { names: Vec<str>, more: bool = false }
+
+priv fn Tops.of(a: Answer, most: u64) -> Tops { Tops { names: [a.rows[i][0].show() for i in 0..std.num.min(a.rows.len(), most)], more: a.rows.len() > most } }
+
+priv fn Tops.sql(t: Tops, split: str) -> str { "$split IN (${std.text.join([quote(x) for x in t.names], ", ")})" }
+
+const LINES_AT_ONCE: u64 = 1_000_000
+
+/// The largest values of a split, by `by`. No value comes after all others.
+priv fn tops_by(t: Trending, by: str, where_sql: str) -> Tops needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    Tops.of(ask("SELECT ${t.split} AS part, $by AS n FROM events WHERE $where_sql GROUP BY part ORDER BY part = '', n DESC, part LIMIT ${t.most + 1}", t.now)?, t.most)
+}
+
+priv fn lines_of(s: Serie, i: u64, t: Trending, shared: Option<Tops>) -> Vec<Trend> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let c = count_of(s.raw, t.at, t.split)?
+    let mine = "${t.time} AND ${s.sql}"
+    let from = "FROM events WHERE $mine"
+    let blank = Trend { label: s.label.clone(), event: s.event.clone(), custom: s.custom.clone(), order: i, values: if t.whole { [] } else { Vec.filled(t.starts.len(), 0.0) } }
+    if t.split.len() == 0 {
+        let a = ask("SELECT ${c.one} $from", t.now)?
+        blank.total = if a.rows.len() > 0 { a.rows[0][0].num() ?? 0.0 } else { 0.0 }
+        if !t.whole { for r in points_sql(c, t, "", mine, t.now)?.rows { fill(mut blank, t.starts, r[0], r[1], false) } }
+        add_up(mut blank, t.adds)
+        return [blank]
+    }
+    // An average or a middle can't be put together from others in SQL. All values come, and are put together here.
+    let slow = c.points.len() == 0
+    let all: Answer = if slow { ask_all(if t.whole { "SELECT ${t.split} AS part, ${c.one} $from GROUP BY part" } else { "SELECT ${t.split} AS part, ${t.at} AS t, ${c.one} $from GROUP BY part, t" }, LINES_AT_ONCE, t.now)? } else { Answer {} }
+    let last: u64 = if t.whole { 1 } else { 2 }
+    let tops = if shared is .Some(x) { x.clone() } else if !slow { tops_by(t, if t.whole || (c.people && t.adds) { c.one } else { c.points }, mine)? } else {
+        let sums: Map<str, f64> = Map.new()
+        for r in all.rows { sums.insert(r[0].show(), (sums.get_cloned(r[0].show()) ?? 0.0) + (r[last].num() ?? 0.0)) }
+        let list: Vec<(str, f64)> = [(name.clone(), x) for (name, x) in sums.entries()]
+        list.sort_by { a, b => rank_of(.Some(a.0.clone())).cmp(rank_of(.Some(b.0.clone()))).then(if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { a.0.cmp(b.0) }) }
+        Tops { names: [list[k].0.clone() for k in 0..std.num.min(list.len(), t.most)], more: list.len() > t.most }
+    }
+    let lines: Vec<Trend> = [Trend { part: .Some(name.clone()), ..blank.clone() } for name in tops.names]
+    if tops.more { lines.push(Trend { part: .Some(REST), ..blank.clone() }) }
+    let place: Map<str, u64> = Map.new()
+    for k in 0..tops.names.len() { place.insert(tops.names[k].clone(), k) }
+    if slow {
+        let first: Vec<bool> = Vec.filled(lines.len() * std.num.max(t.starts.len(), 1), true)
+        for r in all.rows {
+            let k = place.get_cloned(r[0].show()) ?? lines.len() - 1
+            let x = r[last].num() ?? 0.0
+            if t.whole {
+                lines[k].total = join_values(c.fold, lines[k].total, x, first[k])
+                first[k] = false
+            } else if point_at(t.starts, at_of(r[1])) is .Some(p) {
+                lines[k].values[p] = join_values(c.fold, lines[k].values[p], x, first[k * t.starts.len() + p])
+                first[k * t.starts.len() + p] = false
+            }
+        }
+        if !t.whole && tops.names.len() > 0 { for r in ask("SELECT ${t.split} AS part, ${c.one} FROM events WHERE $mine AND ${tops.sql(t.split)} GROUP BY part LIMIT 2000", t.now)?.rows { if place.get_cloned(r[0].show()) is .Some(k) { lines[k].total = r[1].num() ?? 0.0 } } }
+    } else if tops.names.len() > 0 {
+        let within = tops.sql(t.split)
+        for r in ask("SELECT ${t.split} AS part, ${c.one} FROM events WHERE $mine AND $within GROUP BY part LIMIT 2000", t.now)?.rows { if place.get_cloned(r[0].show()) is .Some(k) { lines[k].total = r[1].num() ?? 0.0 } }
+        if !t.whole { for r in points_sql(c, t, t.split, "$mine AND $within", t.now)?.rows { if place.get_cloned(r[0].show()) is .Some(k) { fill(mut lines[k], t.starts, r[1], r[2], false) } } }
+        if tops.more {
+            let rest = Count { one: c.parts.clone(), points: c.points.clone(), parts: c.parts.clone(), people: c.people }
+            let k = lines.len() - 1
+            let a = ask("SELECT ${c.parts} FROM events WHERE $mine AND NOT ($within)", t.now)?
+            lines[k].total = if a.rows.len() > 0 { a.rows[0][0].num() ?? 0.0 } else { 0.0 }
+            if !t.whole { for r in points_sql(rest, t, if c.people && t.adds { t.split } else { "" }, "$mine AND NOT ($within)", t.now)?.rows { fill(mut lines[k], t.starts, r[r.len() - 2], r[r.len() - 1], true) } }
+        }
+    }
+    for line in mut lines { add_up(mut line, t.adds) }
+    lines
+}
+
+priv fn join_values(fold: str, a: f64, b: f64, first: bool) -> f64 { if first { b } else if fold == "min" { std.f64.min(a, b) } else if fold == "max" { std.f64.max(a, b) } else { a + b } }
+
+/// Every point with its number: rows of the value of the split, if there is one, the point, and the number.
+priv fn points_sql(c: Count, t: Trending, split: str, where_sql: str, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let (part, by): (str, str) = if split.len() > 0 { ("$split AS part, ", "part, ") } else { ("", "") }
+    // If people add up, everybody counts once: on their first day.
+    if c.people && t.adds { return ask_all("SELECT ${by}t, count() FROM (SELECT $part${"person_id"}, min(${t.at}) AS t FROM events WHERE $where_sql GROUP BY ${by}person_id) GROUP BY ${by}t", LINES_AT_ONCE, now)? }
+    ask_all("SELECT $part${t.at} AS t, ${c.one} FROM events WHERE $where_sql GROUP BY ${by}t", LINES_AT_ONCE, now)?
+}
+
+priv fn fill(mut line: Trend, starts: [i64], at: Value, n: Value, add: bool) {
+    if point_at(starts, at_of(at)) is .Some(p) { line.values[p] = (if add { line.values[p] } else { 0.0 }) + (n.num() ?? 0.0) }
+}
+
+/// The number of the point that starts at this moment.
+priv fn point_at(starts: [i64], at: i64) -> Option<u64> { try starts.binary_search_by({ y => y.cmp(at) }) }
+
+priv fn add_up(mut line: Trend, adds: bool) { if adds { for k in 1..line.values.len() { line.values[k] += line.values[k - 1] } } }
+
+/// Forms that show one number for everything, and no points.
+const WHOLE: [str; 7] = ["BoldNumber", "ActionsPie", "ActionsDonut", "ActionsProportionBar", "ActionsBarValue", "ActionsTable", "WorldMap"]
+const POINTS: [str; 7] = ["", "ActionsLineGraph", "ActionsLineGraphCumulative", "ActionsAreaGraph", "ActionsBar", "ActionsUnstackedBar", "Metric"]
+
 priv fn trends(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
-    let r = range_of(q, now, 7)?
+    let _ = part_of_it(q, "TrendsQuery")?
+    turn_down(q, [("aggregation_group_type_index", COUNTS_PEOPLE), ("conversionGoal", "I can't compare with a conversion goal.")])?
+    turn_down(Fields.read(q.raw("compareFilter")) ?? Fields {}, [("compare", "I can't compare with the time before. Ask for that with a question of its own.")])?
+    let how = part_of_it(q, "trendsFilter")?
+    let show = how.text("display")
+    if !is_one_of(WHOLE, show) && !is_one_of(POINTS, show) { fail wrong("I can't make a $show.") }
     let every = if q.text("interval").len() > 0 { q.text("interval") } else { "day" }
     let (unit, f): (str, str) = match every { "minute" => ("minute", "toStartOfMinute"), "hour" => ("hour", "toStartOfHour"), "day" => ("day", "toStartOfDay"), "week" => ("week from sunday", "toStartOfWeek"), "month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the interval $every.") }
+    let r = range_of(q, now, 7, every)?
+    let whole = is_one_of(WHOLE, show)
     let starts: Vec<i64> = []
     let at = at_of(start_of(r.zone.local(r.from), unit))
     while at <= r.zone.local(r.to) {
@@ -177,96 +409,253 @@ priv fn trends(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std.
         if starts.len() > 5000 { fail wrong("That are more than 5,000 points. Choose a longer interval.") }
         at = next_start(at, unit)
     }
-    let more = filters_sql(q)?
-    let (split, most) = split_of(q)?
+    let (split, most) = split_of(q, if show == "WorldMap" { 250 } else { 25 })?
+    let t = Trending { time: "${time_sql(r)}${filters_sql(q)?}", at: "$f(timestamp)", starts: starts.clone(), split, most, whole, adds: show == "ActionsLineGraphCumulative", now }
+    let series = series_of(q)?
+    let formulas = formulas_of(how)
+    // With a formula, all series have the same values: those with the most events.
+    let shared: Option<Tops> = if formulas.len() > 0 && series.len() > 1 && t.split.len() > 0 {
+        let any = std.text.join([s.sql.clone() for s in series], " OR ")
+        .Some(tops_by(t, std.text.join(["countIf(${s.sql})" for s in series], " + "), "${t.time} AND ($any)")?)
+    } else { .None }
+    let all: Vec<Vec<Trend>> = []
+    for i in 0..series.len() { all.push(lines_of(series[i], i, t, shared)?) }
+    let smooth = round_off(how.num("smoothingIntervals") ?? 0.0, 1000.0).to_u64()
+    if smooth > 1 { for lines in mut all { for line in mut lines { smooth_out(mut line, smooth) } } }
+    let more = all.any({ x => x.any({ y => y.part == .Some(REST) }) })
     let lines: Vec<Trend> = []
-    for (raw, event, label) in series_of(q)? {
-        let math = math_sql(raw)?
-        let from = "FROM events WHERE ${time_sql(r)} AND $event$more"
-        // Which values are the largest, and what everything together is.
-        let sums = ask("SELECT ${if split.len() > 0 { "$split AS part" } else { "1 AS part" }}, $math AS n $from GROUP BY part ORDER BY n DESC LIMIT $most", now)?
-        let first = lines.len()
-        for row in sums.rows { lines.push(Trend { label: label.clone(), part: if split.len() > 0 { .Some(if row[0].is_null() { "" } else { row[0].show() }) } else { .None }, values: Vec.filled(starts.len(), 0.0), total: row[1].num() ?? 0.0 }) }
-        if lines.len() == first {
-            if split.len() == 0 { lines.push(Trend { label: label.clone(), values: Vec.filled(starts.len(), 0.0) }) }
-            continue
-        }
-        let a = ask("SELECT ${if split.len() > 0 { split } else { "1" }} AS part, $f(timestamp) AS t, $math $from GROUP BY part, t LIMIT 5000000", now)?
-        for row in a.rows {
-            let part = if row[0].is_null() { "" } else { row[0].show() }
-            let t = at_of(row[1])
-            let .Some(i) = starts.find_index({ x => x == t }) else { continue }
-            for k in first..lines.len() { if split.len() == 0 || lines[k].part == .Some(part.clone()) { lines[k].values[i] = row[2].num() ?? 0.0 } }
-        }
-    }
-    let formula = (Fields.read(q.raw("trendsFilter")) ?? Fields {}).text("formula")
-    if formula.len() > 0 && split.len() == 0 { lines = [formula_line(formula, lines, starts.len())?] }
-    .Trends { starts, every, lines }
+    if formulas.len() > 0 {
+        for i in 0..formulas.len() { lines.append_cloned(formula_lines(formulas[i], i, all, whole)?) }
+    } else { for x in all { lines.append_cloned(x) } }
+    if (Fields.read(q.raw("breakdownFilter")) ?? Fields {}).yes("breakdown_hide_other_aggregation") { lines.retain({ x => x.part != .Some(REST) }) }
+    .Trends { starts, every, lines, more }
 }
 
-/// A line that is worked out from the others: `A / B * 100`.
-priv fn formula_line(formula: str, lines: [Trend], n: u64) -> Trend fails { AskError } {
-    let e = parse_expr(formula) catch { e => fail AskError.Sql(e) }
-    let w = World {}
-    let out = Trend { label: "Formula ($formula)" }
-    for i in 0..n + 1 {
-        let v = eval(e, w, { x =>
-            let name = if x is .Name(s) { s.ascii_upper_str() } else if x is .Prop(s) { s.ascii_upper_str() } else { "" }
-            let k = if name.len() == 1 && name.byte(0) >= 'A' && name.byte(0) <= 'Z' { (name.byte(0) - 'A').to_u64() } else { 99 }
-            if k >= lines.len() { .Null } else { .Num(if i == n { lines[k].total } else { lines[k].values[i] }) }
-        })
-        let x = v.num() ?? 0.0
-        if i == n { out.total = x } else { out.values.push(x) }
+/// Every point becomes the average of the last few, without what is behind the comma, as PostHog does it.
+priv fn smooth_out(mut line: Trend, n: u64) {
+    let was = line.values.clone()
+    for i in 0..was.len() {
+        let from = if i + 1 > n { i + 1 - n } else { 0 }
+        let sum: f64 = 0.0
+        for k in from..i + 1 { sum += was[k] }
+        line.values[i] = (sum / (i + 1 - from).to_f64()).floor()
     }
+}
+
+/// The formulas of a question, each with its name.
+priv fn formulas_of(how: Fields) -> Vec<(str, str)> {
+    let nodes: Vec<(str, str)> = []
+    for x in list_of(how.raw("formulaNodes")) {
+        let n = Fields.read(x) ?? Fields {}
+        if n.text("formula").trim().len() > 0 { nodes.push((n.text("formula"), n.text("custom_name"))) }
+    }
+    if nodes.len() > 0 { return nodes }
+    for x in list_of(how.raw("formulas")) { if plain(x).trim().len() > 0 { nodes.push((plain(x), "")) } }
+    if nodes.len() == 0 && how.text("formula").trim().len() > 0 { nodes.push((how.text("formula"), "")) }
+    nodes
+}
+
+/// What a formula makes of the series: one line, or one for every value that they are split by.
+priv fn formula_lines(formula: (str, str), order: u64, all: Vec<Vec<Trend>>, whole: bool) -> Vec<Trend> fails { AskError } {
+    let parts: Vec<Option<str>> = []
+    for lines in all { for x in lines { if !parts.contains(x.part) { parts.push(x.part.clone()) } } }
+    let out: Vec<Trend> = []
+    for part in parts {
+        let rows: Vec<Trend> = [lines[lines.find_index({ x => x.part == part }) ?? lines.len()].clone() for lines in all if lines.any({ x => x.part == part })]
+        // A series without this value has nothing.
+        if rows.len() < all.len() {
+            let n = rows[0].values.len()
+            rows = [if lines.find_index({ x => x.part == part }) is .Some(k) { lines[k].clone() } else { Trend { label: "", values: Vec.filled(n, 0.0) } } for lines in all]
+        }
+        let line = Trend { label: if formula.1.len() > 0 { formula.1.clone() } else { "Formula (${formula.0})" }, custom: formula.1.clone(), part: part.clone(), order }
+        line.event = line.label.clone()
+        for i in 0..rows[0].values.len() { line.values.push(work_out_formula(formula.0, [x.values[i] for x in rows])?) }
+        line.total = work_out_formula(formula.0, [x.total for x in rows])?
+        // The sum of a ratio over all days says nothing. PostHog puts the sums of the series in the formula.
+        line.count = .Some(work_out_formula(formula.0, [sum_up(x.values) for x in rows])?)
+        out.push(line)
+    }
+    if parts.len() > 1 { out.sort_by { a, b => rank_of(a.part).cmp(rank_of(b.part)).then(if size_of(a, whole) > size_of(b, whole) { .Less } else if size_of(a, whole) < size_of(b, whole) { .Greater } else { .Equal }) } }
     out
+}
+
+priv fn rank_of(part: Option<str>) -> u8 { if part == .Some(REST) { 2 } else if part == .Some("") { 1 } else { 0 } }
+priv fn size_of(t: Trend, whole: bool) -> f64 { if whole { t.total } else { sum_up(t.values) } }
+
+priv fn sum_up(values: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for v in values { sum += v }
+    sum
+}
+
+/// Arithmetic between series, such as `(A + B) / C * 100`.
+priv struct Sums { s: Vec<u8>, i: u64 = 0, v: Vec<f64>, deep: u64 = 0 }
+
+priv fn work_out_formula(text: str, v: Vec<f64>) -> f64 fails { AskError } {
+    let f = Sums { s: std.bytes.of_str(text), v: v.clone() }
+    let x = f.sum()?
+    if f.next() != 0 { fail f.lost() }
+    if x.is_nan() || x.is_infinite() { 0.0 } else { x }
+}
+
+priv fn Sums.lost(f: Sums) -> AskError { wrong("A formula can add, subtract, multiply and divide series, as in (A + B) / 2. I can't read ${std.text.from_utf8_lossy(f.s)}.") }
+
+priv fn Sums.next(mut f: Sums) -> u8 {
+    while f.i < f.s.len() && f.s[f.i] <= 32 { f.i += 1 }
+    if f.i < f.s.len() { f.s[f.i] } else { 0 }
+}
+
+priv fn Sums.sum(mut f: Sums) -> f64 fails { AskError } {
+    f.deep += 1
+    if f.deep > 50 { fail f.lost() }
+    let x = f.product()?
+    loop {
+        let c = f.next()
+        if c != '+' && c != '-' { break }
+        f.i += 1
+        let y = f.product()?
+        x = if c == '+' { x + y } else { x - y }
+    }
+    f.deep -= 1
+    x
+}
+
+priv fn Sums.product(mut f: Sums) -> f64 fails { AskError } {
+    let x = f.signed()?
+    loop {
+        let c = f.next()
+        if c != '*' && c != '/' && c != '%' { return x }
+        f.i += 1
+        let y = f.signed()?
+        // Nothing divided by nothing is nothing here.
+        x = if c == '*' { x * y } else if y == 0.0 { 0.0 } else if c == '/' { x / y } else { x - y * (x / y).floor() }
+    }
+}
+
+priv fn Sums.signed(mut f: Sums) -> f64 fails { AskError } {
+    let c = f.next()
+    if c == '-' || c == '+' {
+        f.i += 1
+        f.deep += 1
+        if f.deep > 50 { fail f.lost() }
+        let x = f.signed()?
+        f.deep -= 1
+        return if c == '-' { 0.0 - x } else { x }
+    }
+    let x = f.one()?
+    if f.next() == '*' && f.i + 1 < f.s.len() && f.s[f.i + 1] == '*' {
+        f.i += 2
+        let y = f.signed()?
+        return x.pow(y)
+    }
+    x
+}
+
+priv fn Sums.one(mut f: Sums) -> f64 fails { AskError } {
+    let c = f.next()
+    if c == '(' {
+        f.i += 1
+        let x = f.sum()?
+        if f.next() != ')' { fail f.lost() }
+        f.i += 1
+        return x
+    }
+    let from = f.i
+    while f.i < f.s.len() && (std.text.is_ascii_alnum(f.s[f.i]) || f.s[f.i] == '.') { f.i += 1 }
+    let word = std.text.from_utf8_lossy(f.s[from..f.i])
+    if word.len() == 1 && !(c >= '0' && c <= '9') {
+        let k = (word.ascii_upper_str().byte(0) - 'A').to_u64()
+        if k >= f.v.len() { fail wrong("The formula asks for series ${word.ascii_upper_str()}, and there ${if f.v.len() == 1 { "is only one" } else { "are only ${f.v.len()}" }}.") }
+        return f.v[k]
+    }
+    let n: Option<f64> = try std.num.parse_f64(word)
+    if n is .Some(x) && (c >= '0' && c <= '9' || c == '.') { x } else { fail f.lost() }
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // Funnels
 
+/// How long a unit is in seconds. PostHog takes 31 days for a month.
 pub fn unit_seconds(unit: str) -> Option<f64> {
-    match unit { "second" => .Some(1.0), "minute" => .Some(60.0), "hour" => .Some(3600.0), "" | "day" => .Some(86_400.0), "week" => .Some(604_800.0), "month" => .Some(2_592_000.0), _ => .None }
+    match unit { "second" => .Some(1.0), "minute" => .Some(60.0), "hour" => .Some(3600.0), "" | "day" => .Some(86_400.0), "week" => .Some(604_800.0), "month" => .Some(2_678_400.0), _ => .None }
+}
+
+/// The people of one value of a split: how many got to each step, and how long each step took them.
+priv struct Flow { part: str, people: Vec<u64>, took: Vec<Vec<f64>> }
+
+priv fn Flow.new(part: str, n: u64) -> Flow { Flow { part: part.clone(), people: Vec.filled(n, 0), took: Vec.filled(n, []) } }
+
+/// Who has more people at the last step, or at the one before it.
+priv fn Flow.order(a: Flow, b: Flow) -> Ordering {
+    for i in 0..a.people.len() {
+        let k = a.people.len() - 1 - i
+        if a.people[k] != b.people[k] { return b.people[k].cmp(a.people[k]) }
+    }
+    a.part.cmp(b.part)
 }
 
 priv fn funnels(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
-    let r = range_of(q, now, 7)?
-    let how = Fields.read(q.raw("funnelsFilter")) ?? Fields {}
-    let order = how.text("funnelOrderType")
-    if order.len() > 0 && order != "ordered" { fail wrong("I count steps in their order, with anything in between, and not $order.") }
+    let _ = part_of_it(q, "FunnelsQuery")?
+    turn_down(q, [("aggregation_group_type_index", COUNTS_PEOPLE)])?
+    turn_down(Fields.read(q.raw("compareFilter")) ?? Fields {}, [("compare", "I can't compare with the time before. Ask for that with a question of its own.")])?
+    let how = part_of_it(q, "funnelsFilter")?
+    turn_down(how, [("exclusions", "I can't leave out people who did something in between."), ("funnelAggregateByHogQL", "I count people in a funnel, and nothing else."), ("customAggregationTarget", "I count people in a funnel, and nothing else.")])?
+    if !is_one_of(["", "steps", "flow"], how.text("funnelVizType")) { fail wrong("I can show the steps of a funnel, and not ${how.text("funnelVizType").replace("_", " ")}.") }
+    if !is_one_of(["", "ordered"], how.text("funnelOrderType")) { fail wrong("I count steps in their order, with anything in between, and not ${how.text("funnelOrderType")}.") }
+    let touch = how.text("breakdownAttributionType")
+    if !is_one_of(["", "first_touch", "last_touch"], touch) && is_split(q) { fail wrong("Somebody can count for the first value or the last one, and not for ${touch.replace("_", " ")}.") }
+    let r = range_of(q, now, 7, if q.text("interval").len() > 0 { q.text("interval") } else { "day" })?
     let n = how.num("funnelWindowInterval") ?? 14.0
     let window = n * (unit_seconds(how.text("funnelWindowIntervalUnit")) ?? fail wrong("I don't know the unit ${how.text("funnelWindowIntervalUnit")}."))
     let steps = series_of(q)?
     if steps.len() > 32 { fail wrong("A funnel can have 32 steps.") }
-    let conditions = [x.1.clone() for x in steps]
-    let (split, most) = split_of(q)?
-    let a = ask("SELECT person_id, windowFunnelTimes(${show_num(window)})(timestamp, ${std.text.join(conditions, ", ")})${if split.len() > 0 { ", argMin(if(${conditions[0]}, $split, NULL), timestamp)" } else { "" }} FROM events WHERE ${time_sql(r)} AND (${std.text.join(conditions, " OR ")})${filters_sql(q)?} GROUP BY person_id LIMIT 5000000", now)?
-    // For every part: how many got to each step, and how long each step took them.
-    let parts: Vec<(str, Vec<u64>, Vec<Vec<f64>>)> = []
+    for s in steps {
+        turn_down(s.raw, [("optionalInFunnel", "Every step of a funnel counts. I can't skip one.")])?
+        if !is_one_of(["", "total"], s.raw.text("math")) { fail wrong("A step of a funnel is an event. I can't use ${s.raw.text("math")} there.") }
+    }
+    let conditions = [s.sql.clone() for s in steps]
+    let (split, most) = split_of(q, 25)?
+    // The first value that somebody had at any of the steps counts for all of them.
+    let value = if split.len() > 0 { ", ${if touch == "last_touch" { "argMax" } else { "argMin" }}(nullIf($split, ''), timestamp)" } else { "" }
+    let a = ask_all("SELECT person_id, windowFunnelTimes(${show_num(window)})(timestamp, ${std.text.join(conditions, ", ")})$value FROM events WHERE ${time_sql(r)} AND (${std.text.join(conditions, " OR ")})${filters_sql(q)?} GROUP BY person_id", 5_000_000, now)?
+    let parts: Vec<Flow> = []
+    let place: Map<str, u64> = Map.new()
     for row in a.rows {
         let times = [std.num.parse_f64(x) ?? 0.0 for x in list_of(row[1].show())]
         if times.len() == 0 { continue }
         let part = if split.len() == 0 || row[2].is_null() { "" } else { row[2].show() }
-        let i = parts.find_index({ x => x.0 == part }) ?? parts.len()
-        if i == parts.len() { parts.push((part, Vec.filled(steps.len(), 0), Vec.filled(steps.len(), []))) }
+        let i = place.get_cloned(part) ?? parts.len()
+        if i == parts.len() {
+            place.insert(part.clone(), i)
+            parts.push(Flow.new(part, steps.len()))
+        }
         for k in 0..times.len() {
-            parts[i].1[k] += 1
-            if k > 0 { parts[i].2[k].push((times[k] - times[k - 1]) / 1000.0) }
+            parts[i].people[k] += 1
+            // Two events in the same moment say nothing about how long it takes.
+            if k > 0 && times[k] > times[k - 1] { parts[i].took[k].push((times[k] - times[k - 1]) / 1000.0) }
         }
     }
-    if parts.len() == 0 { parts.push(("", Vec.filled(steps.len(), 0), Vec.filled(steps.len(), []))) }
-    parts.sort_by { a, b => b.1[0].cmp(a.1[0]).then(a.0.cmp(b.0)) }
-    parts.truncate(most)
+    if parts.len() == 0 { parts.push(Flow.new("", steps.len())) }
+    parts.sort_by { a, b => a.order(b) }
+    if parts.len() > most {
+        let rest = Flow.new(OTHER, steps.len())
+        for i in most..parts.len() { for k in 0..steps.len() {
+            rest.people[k] += parts[i].people[k]
+            rest.took[k].append_cloned(parts[i].took[k])
+        } }
+        parts.truncate(most)
+        parts.push(rest)
+        parts.sort_by { a, b => a.order(b) }
+    }
     let out: Vec<Funnel> = []
-    for (part, counts, took) in parts {
-        let f = Funnel { part: if split.len() > 0 { .Some(part.clone()) } else { .None } }
+    for p in parts {
+        let f = Funnel { part: if split.len() > 0 { .Some(p.part.clone()) } else { .None } }
         for k in 0..steps.len() {
-            let s = Step { name: steps[k].2.clone(), people: counts[k] }
-            let all = took[k].clone()
+            let s = Step { name: steps[k].label.clone(), event: steps[k].event.clone(), custom: steps[k].custom.clone(), people: p.people[k] }
+            let all = p.took[k].clone()
             if all.len() > 0 {
                 all.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
-                let sum: f64 = 0.0
-                for x in all { sum += x }
-                s.average = .Some(sum / all.len().to_f64())
+                s.average = .Some(sum_up(all) / all.len().to_f64())
                 s.middle = .Some(if all.len() % 2 == 1 { all[all.len() / 2] } else { (all[all.len() / 2 - 1] + all[all.len() / 2]) / 2.0 })
             }
             f.steps.push(s)
@@ -282,76 +671,160 @@ priv fn funnels(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std
 priv fn entity_sql(raw: str) -> str needs { Desk } fails { AskError } {
     if raw.len() < 3 || raw == "null" { return "event = '$$pageview'" }
     let f = Fields.read(raw) ?? Fields {}
+    if !is_one_of(["", "events"], f.text("type")) { fail wrong("People come back for an event. I don't know ${f.text("type").replace("_", " ")}.") }
     let node = Fields {}
     node.set("event", f.raw(if f.has("id") { "id" } else { "name" }))
     if f.has("properties") { node.set("properties", f.raw("properties")) }
     match event_sql(node.json(), Desk.read()) { .Ok(sql) => sql.clone(), .Err(why) => fail wrong(why) }
 }
 
+/// Who was there in each period: a bit for every person.
+priv struct Present { all: Vec<Vec<u64>> }
+
+priv fn Present.put(mut p: Present, period: u64, person: u64) { p.all[period][person >> 6] = p.all[period][person >> 6] | (1u64 << (person & 63).to_u32()) }
+
 priv fn retention(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
-    let how = Fields.read(q.raw("retentionFilter")) ?? Fields {}
-    let every = if how.text("period").len() > 0 { how.text("period") } else { "Day" }
-    let (unit, f): (str, str) = match every.ascii_lower_str() { "hour" => ("hour", "toStartOfHour"), "day" => ("day", "toStartOfDay"), "week" => ("week from sunday", "toStartOfWeek"), "month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the period $every.") }
-    let n = std.num.clamp(round_off(how.num("totalIntervals") ?? 8.0, FAR), 1, 60).to_u64()
-    let r = range_of(q, now, 0)?
-    // The last period is the one that the end is in.
+    let _ = part_of_it(q, "RetentionQuery")?
+    turn_down(q, [("aggregation_group_type_index", COUNTS_PEOPLE)])?
+    if is_split(q) { fail wrong("I can't split retention by a property.") }
+    let how = part_of_it(q, "retentionFilter")?
+    turn_down(how, [("retentionCustomBrackets", "I can't put periods together in brackets."), ("aggregationProperty", "I count who comes back, and not a sum."), ("customAggregationTarget", "I count people, and nothing else.")])?
+    if (how.num("minimumOccurrences") ?? 1.0) > 1.0 { fail wrong("Once is enough to come back here. I can't ask for more with minimumOccurrences.") }
+    if !is_one_of(["", "strict_calendar_dates"], how.text("timeWindowMode")) { fail wrong("I count by the calendar, and not by ${how.text("timeWindowMode").replace("_", " ")}.") }
+    if !is_one_of(["", "count"], how.text("aggregationType")) { fail wrong("I count who comes back, and not the ${how.text("aggregationType")} of something.") }
+    let kind = how.text("retentionType")
+    if !is_one_of(["", "retention_recurring", "retention_first_time", "retention_first_ever_occurrence"], kind) { fail wrong("I don't know the retentionType $kind.") }
+    let every = capital(if how.text("period").len() > 0 { how.text("period").ascii_lower_str() } else { "day" })
+    let (unit, f): (str, str) = match every { "Hour" => ("hour", "toStartOfHour"), "Day" => ("day", "toStartOfDay"), "Week" => ("week from sunday", "toStartOfWeek"), "Month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the period $every.") }
+    // How many periods to look ahead, and how many rows: as many, or all that the question names.
+    let look = std.num.clamp(round_off(how.num("totalIntervals") ?? 7.0, FAR), 1, 100).to_u64()
+    let r = range_of(q, now, 0, every.ascii_lower_str())?
     let last = at_of(start_of(r.zone.local(r.to), unit))
     let starts: Vec<i64> = [last]
-    while starts.len() < n { starts.push(at_of(start_of(starts[starts.len() - 1] - 1, unit))) }
-    starts.reverse()
+    if (Fields.read(q.raw("dateRange")) ?? Fields {}).text("date_from").len() > 0 {
+        let first = at_of(start_of(r.zone.local(r.from), unit))
+        starts = [first]
+        while starts[starts.len() - 1] < last && starts.len() <= 10_000 { starts.push(next_start(starts[starts.len() - 1], unit)) }
+    } else {
+        while starts.len() < look { starts.push(at_of(start_of(starts[starts.len() - 1] - 1, unit))) }
+        starts.reverse()
+    }
+    let n = starts.len()
+    let (people, _) = People.counts()
+    let words = people / 64 + 1
+    if n > 10_000 || n * look > 100_000 || n * words > 32_000_000 { fail wrong("That are too many periods. Choose longer ones, or a shorter time.") }
     let more = filters_sql(q)?
-    let from = "timestamp >= '${iso(r.zone.utc(starts[0]))}' AND timestamp <= '${iso(r.to)}'"
-    let first_ever = how.text("retentionType") != "retention_recurring"
+    let end = next_start(last, unit)
+    let since = "min(timestamp) >= '${iso(r.zone.utc(starts[0]))}' AND min(timestamp) < '${iso(r.zone.utc(end))}'"
     let first = entity_sql(how.raw("targetEntity"))?
     let again = entity_sql(how.raw("returningEntity"))?
-    // For everybody, as bits: in which periods they began, and in which they came back.
-    let began: Map<u64, u64> = Map.new()
-    let a = ask(if first_ever { "SELECT person_id, $f(min(timestamp)) AS t FROM events WHERE $first$more GROUP BY person_id HAVING min(timestamp) >= '${iso(r.zone.utc(starts[0]))}' AND min(timestamp) <= '${iso(r.to)}' LIMIT 5000000" } else { "SELECT person_id, $f(timestamp) AS t FROM events WHERE $from AND $first$more GROUP BY person_id, t LIMIT 5000000" }, now)?
-    for row in a.rows { if starts.find_index({ x => x == at_of(row[1]) }) is .Some(i) { began.insert((row[0].num() ?? 0.0).to_u64(), (began.get_cloned((row[0].num() ?? 0.0).to_u64()) ?? 0) | (1u64 << i.to_u32())) } }
-    let came: Map<u64, u64> = Map.new()
-    let b = ask("SELECT person_id, $f(timestamp) AS t FROM events WHERE $from AND $again$more GROUP BY person_id, t LIMIT 5000000", now)?
-    for row in b.rows { if starts.find_index({ x => x == at_of(row[1]) }) is .Some(i) { came.insert((row[0].num() ?? 0.0).to_u64(), (came.get_cloned((row[0].num() ?? 0.0).to_u64()) ?? 0) | (1u64 << i.to_u32())) } }
-    let rows: Vec<Kept> = [Kept { start: starts[i], people: Vec.filled(n - i, 0) } for i in 0..n]
-    for (who, bits) in began.entries() {
-        let later = came.get_cloned(who) ?? 0
-        for i in 0..n {
-            if bits >> i.to_u32() & 1 == 0 { continue }
-            rows[i].people[0] += 1
-            for k in 1..n - i { if later >> (i + k).to_u32() & 1 == 1 { rows[i].people[k] += 1 } }
+    let began = Present { all: Vec.filled(n, Vec.filled(words, 0)) }
+    let came = Present { all: Vec.filled(n, Vec.filled(words, 0)) }
+    if kind == "retention_first_time" || kind == "retention_first_ever_occurrence" {
+        // The first time ever, with the conditions, or the first time of the event if that had them.
+        let any = entity_sql(bare_entity(how.raw("targetEntity")))?
+        let a = ask_all(if kind == "retention_first_time" { "SELECT person_id, $f(min(timestamp)) FROM events WHERE $first$more GROUP BY person_id HAVING $since" } else { "SELECT person_id, $f(min(timestamp)) FROM events WHERE $any GROUP BY person_id HAVING $since AND argMin(if($first$more, 1, 0), timestamp) = 1" }, 5_000_000, now)?
+        for row in a.rows { if point_at(starts, at_of(row[1])) is .Some(i) { began.put(i, (row[0].num() ?? 0.0).to_u64()) } }
+    } else { see(mut began, starts, end, f, "$first$more", r.zone, now)? }
+    see(mut came, starts, end, f, "$again$more", r.zone, now)?
+    let adds = how.yes("cumulative")
+    let rows: Vec<Kept> = [Kept { start: starts[i], people: Vec.filled(look, 0) } for i in 0..n]
+    for i in 0..n {
+        for w in began.all[i] { rows[i].people[0] += w.popcount() }
+        if rows[i].people[0] == 0 { continue }
+        // With `cumulative`, who comes back later counts for the periods before that too.
+        let later: Vec<u64> = Vec.filled(words, 0)
+        for j in 1..look {
+            let k = look - j
+            if i + k >= n { continue }
+            let sum: u64 = 0
+            for w in 0..words {
+                let back = began.all[i][w] & came.all[i + k][w]
+                if adds {
+                    later[w] = later[w] | back
+                    back = later[w]
+                }
+                sum += back.popcount()
+            }
+            rows[i].people[k] = sum
         }
     }
     .Retention { every, rows }
 }
 
+/// The same event without its conditions.
+priv fn bare_entity(raw: str) -> str {
+    let f = Fields.read(raw) ?? return raw.clone()
+    f.all.retain({ x => x.0 != "properties" })
+    f.json()
+}
+
+/// Marks who did something in each period. It asks for a few periods at a time, so that it doesn't have everybody's
+/// visits in the memory at once.
+priv fn see(mut p: Present, starts: [i64], end: i64, f: str, what: str, zone: Zone, now: i64) needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let some = starts.len() / 32 + 1
+    let i: u64 = 0
+    while i < starts.len() {
+        let to = std.num.min(i + some, starts.len())
+        let until = if to < starts.len() { starts[to] } else { end }
+        let a = ask_all("SELECT person_id, $f(timestamp) AS t FROM events WHERE timestamp >= '${iso(zone.utc(starts[i]))}' AND timestamp < '${iso(zone.utc(until))}' AND $what GROUP BY person_id, t", 5_000_000, now)?
+        for row in a.rows { if point_at(starts, at_of(row[1])) is .Some(k) { p.put(k, (row[0].num() ?? 0.0).to_u64()) } }
+        i = to
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // The answer as PostHog writes it
 
-const NO_PART: str = "$$$$_posthog_breakdown_null_$$$$"
+priv fn part_named(p: str) -> str { if p.len() == 0 { NO_PART } else { p.clone() } }
 
-priv fn part_json(part: Option<str>) -> str { if part is .Some(p) { ",\"breakdown_value\":${js(if p.len() == 0 { NO_PART } else { p })}" } else { "" } }
-
-priv fn point_names(at: i64, every: str) -> (str, str) {
-    let c = Civil.of(at)
+/// The names of a point, for programs and for people.
+priv fn point_names(at: i64, every: str, from: i64, to: i64) -> (str, str) {
     let day = show_time(at)[0..10].clone()
-    let pretty_day = "${if c.day < 10 { "0" } else { "" }}${c.day}-${MONTHS[c.month.to_u64() - 1]}-${c.year}"
-    if every == "hour" || every == "minute" { ("$day ${show_time(at)[11..19]}", "$pretty_day ${show_time(at)[11..16]}") } else { (day, pretty_day) }
+    let time = show_time(at)[11..16].clone()
+    let c = Civil.of(at)
+    match every {
+        "hour" | "minute" => ("$day ${show_time(at)[11..19]}", "${c.day}-${MONTHS[c.month.to_u64() - 1]} $time")
+        "month" => (day, "${MONTHS[c.month.to_u64() - 1]} ${c.year}")
+        "week" => {
+            // Only the days that the question is about.
+            let (a, b) = (Civil.of(std.num.max(at, from)), Civil.of(std.num.max(std.num.min(at + 6 * DAY_MS, to), std.num.max(at, from))))
+            (day, if a.year != b.year { "${day_label(a)} – ${day_label(b)}" } else if a.month != b.month { "${a.day}-${MONTHS[a.month.to_u64() - 1]} – ${b.day}-${MONTHS[b.month.to_u64() - 1]}" } else if a.day != b.day { "${a.day}–${b.day} ${MONTHS[b.month.to_u64() - 1]}" } else { day_label(a) })
+        }
+        _ => (day, day_label(c))
+    }
 }
 
-pub fn insight_results(i: Insight, q: Fields, now: i64) -> str needs { std.sys.Clock } {
+priv fn day_label(c: Civil) -> str { "${c.day}-${MONTHS[c.month.to_u64() - 1]}-${c.year}" }
+
+priv fn or_null(s: str) -> str { if s.len() == 0 { "null" } else { js(s) } }
+
+/// The start of a period in local time, with how far that is from UTC.
+priv fn local_moment(at: i64, zone: Zone) -> str {
+    let ahead = (at - zone.utc(at)) / 60_000
+    let far = (if ahead < 0 { 0 - ahead } else { ahead }).to_u64()
+    "${show_time(at)[0..10]}T${show_time(at)[11..19]}${if ahead == 0 { "Z" } else { "${if ahead < 0 { "-" } else { "+" }}${two(far / 60)}:${two(far % 60)}" }}"
+}
+
+pub fn has_more(i: Insight) -> bool { i is .Trends { more, .. } && more }
+
+pub fn insight_results(i: Insight, q: Fields, now: i64) -> str needs { Store, std.sys.Clock } {
     let out: Vec<str> = []
     match i {
-        .Trends { starts, every, lines } => {
-            let days = std.text.join([js(point_names(t, every).0) for t in starts], ",")
-            let labels = std.text.join([js(point_names(t, every).1) for t in starts], ",")
-            let display = (Fields.read(q.raw("trendsFilter")) ?? Fields {}).text("display")
-            // Some forms show one number for everything, and no days.
-            let whole = is_one_of(["BoldNumber", "ActionsPie", "ActionsBarValue", "ActionsTable", "WorldMap"], display)
+        .Trends { starts, every, lines, .. } => {
+            let zone = Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS)
+            let r: Result<Range, AskError> = try range_of(q, now, 7, every)
+            let (from, to): (i64, i64) = match r { .Ok(x) => (zone.local(x.from), zone.local(x.to)), .Err(_) => (0, now) }
+            let days = std.text.join([js(point_names(t, every, from, to).0) for t in starts], ",")
+            let labels = std.text.join([js(point_names(t, every, from, to).1) for t in starts], ",")
+            let show = (Fields.read(q.raw("trendsFilter")) ?? Fields {}).text("display")
+            let whole = is_one_of(WHOLE, show)
+            let many = list_of(q.raw("series")).len() > 1
             for t in lines {
-                let label = if t.part is .Some(p) { if lines.any({ x => x.label != t.label }) { "${t.label} - $p" } else { p.clone() } } else { t.label.clone() }
-                let head = "\"action\":{\"id\":${js(t.label)},\"type\":\"events\",\"name\":${js(t.label)}},\"label\":${js(label)}${part_json(t.part)}"
-                let sum: f64 = 0.0
-                for v in t.values { sum += v }
-                out.push(if whole { "{$head,\"aggregated_value\":${show_num(t.total)},\"count\":0,\"data\":[],\"days\":[],\"labels\":[]}" } else { "{$head,\"count\":${show_num(sum)},\"data\":[${std.text.join([show_num(v) for v in t.values], ",")}],\"labels\":[$labels],\"days\":[$days]}" })
+                let named = if t.part is .Some(p) && t.count is .None { if many { "${t.event} - ${part_named(p)}" } else { part_named(p) } } else { t.event.clone() }
+                let count = if t.count is .Some(x) { x } else if show == "Metric" { t.total } else if show == "ActionsLineGraphCumulative" { if t.values.len() > 0 { t.values[t.values.len() - 1] } else { 0.0 } } else { sum_up(t.values) }
+                let head = "\"action\":{\"id\":${js(t.event)},\"type\":\"events\",\"order\":${t.order},\"name\":${js(t.event)},\"custom_name\":${or_null(t.custom)}},\"label\":${js(named)}${if t.part is .Some(p) { ",\"breakdown_value\":${js(part_named(p))}" } else { "" }},\"order\":${t.order},\"custom_name\":${or_null(t.custom)}"
+                out.push(if whole { "{$head,\"aggregated_value\":${show_num(t.total)},\"count\":0,\"data\":[],\"days\":[$days],\"labels\":[]}" } else { "{$head,\"count\":${show_num(count)},\"data\":[${std.text.join([show_num(v) for v in t.values], ",")}],\"labels\":[$labels],\"days\":[$days]}" })
             }
         }
         .Funnels(all) => {
@@ -360,19 +833,27 @@ pub fn insight_results(i: Insight, q: Fields, now: i64) -> str needs { std.sys.C
                 let steps: Vec<str> = []
                 for k in 0..f.steps.len() {
                     let s = f.steps[k]
-                    steps.push("{\"action_id\":${js(s.name)},\"name\":${js(s.name)},\"custom_name\":null,\"order\":$k,\"people\":[],\"count\":${s.people},\"type\":\"events\",\"average_conversion_time\":${if s.average is .Some(x) { show_num(x) } else { "null" }},\"median_conversion_time\":${if s.middle is .Some(x) { show_num(x) } else { "null" }},\"converted_people_url\":null,\"dropped_people_url\":null${if f.part is .Some(p) { ",\"breakdown\":[${js(if p.len() == 0 { NO_PART } else { p })}]${part_json(f.part)}" } else { "" }}}")
+                    steps.push("{\"action_id\":${js(s.event)},\"name\":${js(s.event)},\"custom_name\":${or_null(s.custom)},\"order\":$k,\"people\":[],\"count\":${s.people},\"type\":\"events\",\"average_conversion_time\":${if s.average is .Some(x) { show_num(x) } else { "null" }},\"median_conversion_time\":${if s.middle is .Some(x) { show_num(x) } else { "null" }},\"converted_people_url\":null,\"dropped_people_url\":null${if f.part is .Some(p) { ",\"breakdown\":[${js(p)}],\"breakdown_value\":[${js(p)}]" } else { "" }}}")
                 }
                 parts.push("[${std.text.join(steps, ",")}]")
             }
             return if all.len() == 1 && all[0].part is .None { parts[0].clone() } else { "[${std.text.join(parts, ",")}]" }
         }
         .Retention { every, rows } => {
-            let zone = Zone.of(now - 1200 * DAY_MS, now + DAY_MS)
+            let zone = Zone.of(if rows.len() > 0 { rows[0].start - 400 * DAY_MS } else { now }, now + 400 * DAY_MS)
             for i in 0..rows.len() {
                 let values = std.text.join(["{\"count\":${rows[i].people[k]},\"label\":\"$every $k\"}" for k in 0..rows[i].people.len()], ",")
-                out.push("{\"date\":\"${iso(zone.utc(rows[i].start))}\",\"label\":\"$every $i\",\"values\":[$values]}")
+                out.push("{\"date\":\"${local_moment(rows[i].start, zone)}\",\"label\":\"$every $i\",\"values\":[$values],\"breakdown_value\":null}")
             }
         }
     }
     "[${std.text.join(out, ",")}]"
+}
+
+test "formulas" {
+    for (text, want) in [("A + B * 2", 14.0f64), ("(A+B)/2", 5.0), ("a / b * 100", 150.0), ("-A ** 2", -36.0), ("2 ** 3 ** 2", 512.0), ("-7 % B", 1.0), ("A / (B - 4)", 0.0), ("1.5*a - -b", 13.0)] { assert (work_out_formula(text, [6.0, 4.0])? - want).abs() < 0.000001 }
+    for bad in ["", "A +", "sum(A)", "C", "A B", "(A", "A // B", "é", "((((((((((((((((((((((((((((((((((((((((((((((((((((((((A"] {
+        let r = try work_out_formula(bad, [6.0, 4.0])
+        assert r is .Err(_)
+    }
 }

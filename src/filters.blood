@@ -1,7 +1,10 @@
 /// Conditions the way PostHog writes them, as JSON, turned into SQL.
 namespace bloodstat
 
-const SIGNS: [str; 14] = ["exact", "is_not", "icontains", "not_icontains", "regex", "not_regex", "gt", "gte", "lt", "lte", "is_set", "is_not_set", "is_date_before", "is_date_after"]
+const SIGNS: [str; 23] = [
+    "exact", "is_not", "icontains", "not_icontains", "icontains_multi", "not_icontains_multi", "starts_with", "not_starts_with", "ends_with", "not_ends_with", "regex", "not_regex",
+    "gt", "gte", "lt", "lte", "between", "not_between", "is_set", "is_not_set", "is_date_before", "is_date_after", "is_date_exact",
+]
 
 /// One condition, a list of them, or a group such as `{"type": "OR", "values": […]}`. `kind` is what a condition is about if
 /// it doesn't say so: the event or the person. `inside` is the cohort that this belongs to, or 0.
@@ -59,19 +62,26 @@ priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
     if key.len() == 0 { return .Err("A condition needs a key.") }
     let col = if of == "person" { "person.properties[${quote(key)}]" } else { "properties[${quote(key)}]" }
     let sign = if f.text("operator").len() > 0 { f.text("operator") } else { "exact" }
-    if !is_one_of(SIGNS, sign) { return .Err("I don't know the operator $sign.") }
+    if !is_one_of(SIGNS, sign) { return .Err(if sign.starts_with("semver_") { "Only flags can compare versions, and this isn't one." } else { "I don't know the operator $sign." }) }
     if sign == "is_set" || sign == "is_not_set" { return .Ok("$col IS ${if sign == "is_set" { "NOT " } else { "" }}NULL") }
     let values = values_of(f)
     let list_sql = std.text.join([quote(v) for v in values], ", ")
+    if sign.ends_with("between") {
+        let ends = [std.num.parse_f64(v) ?? return .Err("$sign needs numbers, and got '$v'.") for v in values]
+        if ends.len() != 2 { return .Err("$sign needs two numbers.") }
+        return .Ok(if sign == "between" { "(toFloat($col) >= ${show_num(ends[0])} AND toFloat($col) <= ${show_num(ends[1])})" } else { "($col IS NULL OR toFloat($col) IS NULL OR toFloat($col) < ${show_num(ends[0])} OR toFloat($col) > ${show_num(ends[1])})" })
+    }
     // Of several values one has to fit, or none if the sign says not. Without a value there is nothing to ask.
     let parts: Vec<str> = []
     for v in values {
-        let part = quote("%${v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")
+        let bare = v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        let part = quote(if sign.ends_with("starts_with") { "$bare%" } else if sign.ends_with("ends_with") { "%$bare" } else { "%$bare%" })
         parts.push(match sign {
             "exact" => "$col IN ($list_sql)"
             "is_not" => "$col NOT IN ($list_sql)"
-            "icontains" => "$col ILIKE $part"
-            "not_icontains" => "$col NOT ILIKE $part"
+            "icontains" | "icontains_multi" | "starts_with" | "ends_with" => "$col ILIKE $part"
+            // An event without the property doesn't have the text in it either.
+            "not_icontains" | "not_icontains_multi" | "not_starts_with" | "not_ends_with" => "($col IS NULL OR $col NOT ILIKE $part)"
             "regex" => "match($col, ${quote(v)})"
             // An event without the property doesn't fit the pattern either.
             "not_regex" => "($col IS NULL OR NOT match($col, ${quote(v)}))"
@@ -81,7 +91,7 @@ priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
             }
             _ => {
                 let when = ago_sql(v) ?? return .Err("I can't read '$v' as a time. Write it as 2026-12-31 or -7d.")
-                "toDateTime($col) ${if sign == "is_date_before" { "<" } else { ">" }} $when"
+                "toDateTime($col) ${match sign { "is_date_before" => "<", "is_date_after" => ">", _ => "=" }} $when"
             }
         })
         if sign == "exact" || sign == "is_not" { break }
@@ -106,12 +116,12 @@ priv fn behavior_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<
     if event.len() == 0 { return .Err("Say which event they did.") }
     if f.text("event_type") == "actions" { return .Err("There are no actions here. Name the event.") }
     let when = f.text("explicit_datetime")
-    if when.len() == 0 {
-        let n = (f.num("time_value") ?? std.num.parse_f64(f.text("time_value")) ?? 30.0).to_u64()
+    let since = if when.len() > 0 { ago_sql(when) ?? return .Err("I can't read '$when' as a time.") } else {
+        let n = round_off(f.num("time_value") ?? 30.0, 100_000.0)
         let unit = if f.text("time_interval").len() > 0 { f.text("time_interval") } else { "day" }
-        when = match unit { "minute" => "-${n / 60 + 1}h", "hour" => "-${n}h", "day" => "-${n}d", "week" => "-${n}w", "month" => "-${n}m", "year" => "-${n}y", _ => return .Err("I don't know the time $unit.") }
+        if !is_one_of(["minute", "hour", "day", "week", "month", "year"], unit) { return .Err("I don't know the time $unit.") }
+        "(now() - INTERVAL ${std.num.max(n, 0)} ${unit.ascii_upper_str()})"
     }
-    let since = ago_sql(when) ?? return .Err("I can't read '$when' as a time.")
     let more = "1 = 1"
     if f.raw("event_filters").starts_with("[") {
         match joined(list_of(f.raw("event_filters")), "AND", "event", s, inside, depth) { .Ok(x) => more = x, .Err(why) => return .Err(why.clone()) }

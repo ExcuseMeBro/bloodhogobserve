@@ -1,19 +1,24 @@
 /// What has to be known about people in a hurry, because a website waits for it: one property or one cohort for everybody.
-/// It is worked out once a minute at most, and only while somebody asks.
+/// It is worked out again and again while somebody asks for it now and then: every second if that takes no time, and once
+/// a minute if there are many people.
 namespace bloodstat
 
 pub shareable service Crowd {
     /// The latest value of a property of a person.
     fn trait_of(key: str, person: u32) -> Value
     fn is_in(cohort: u64, person: u32) -> bool
-    /// How many people are in a cohort.
-    fn size(cohort: u64) -> u64
+    /// How many people are in a cohort. `fresh` is how old that may be at most, in milliseconds.
+    fn size(cohort: u64, fresh: i64) -> u64
     /// What is known about a group, as JSON.
     fn group(kind: str, key: str) -> str
+    /// Works out one thing again that somebody will ask for, so that no website has to wait. Says whether there was one.
+    fn refresh() -> bool
 }
 
 priv struct Known {
     at: i64 = 0
+    /// How long it took to work it out.
+    took: i64 = 0
     traits: Map<u32, Value> = Map.new()
     people: Set<u32> = Set.new()
     groups: Map<str, str> = Map.new()
@@ -21,63 +26,178 @@ priv struct Known {
 
 priv struct Minds {
     all: Map<str, Known> = Map.new()
-    /// What somebody is working out again.
+    /// When somebody asked for each of them.
+    asked: Map<str, i64> = Map.new()
+    /// What somebody is working out now.
     busy: Set<str> = Set.new()
+    /// How long things stay as they are, if they are worked out again in the background. 0 if nobody does that.
+    pause: i64 = 0
+    /// How long it took to work out everything once.
+    took: i64 = 0
+    /// The last change of a flag or a cohort that this knows about.
+    changed: i64 = -1
 }
 
-const FRESH_MS: i64 = 60_000
+/// How long something is good enough after it was worked out, if it takes this long to do that. So it takes at most one
+/// five-hundredth of the time.
+priv fn Known.good_for(k: Known) -> i64 { std.num.max(k.took * 500, 1000) }
+
+pub const FRESH_MS: i64 = 60_000
+/// What nobody asks for this long is forgotten.
+const FORGET_MS: i64 = 600_000
 
 pub layer Crowd.Here: Crowd needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let known: Shared<Mutex<Minds>> = std.sync.Shared.new_mutex<Minds>(Minds {})
 
     fn trait_of(key: str, person: u32) -> Value {
         let name = "p $key"
-        if is_old(known, name, FRESH_MS) { keep_known(known, name, read_trait(key)) }
+        make_known(known, name, FRESH_MS)
         std.sync.Shared.with_mutex(known, { m => if m.all.get_view(name) is .Some(k) { k.traits.get_cloned(person) ?? .Null } else { .Null } })
     }
     fn is_in(cohort: u64, person: u32) -> bool {
-        let name = cohort_name(cohort)
-        if is_old(known, name, FRESH_MS) { keep_known(known, name, read_cohort(cohort)) }
+        let name = cohort_name(Desk.read(), cohort)
+        make_known(known, name, FRESH_MS)
         std.sync.Shared.with_mutex(known, { m => m.all.get_view(name) is .Some(k) && k.people.contains(person) })
     }
-    fn size(cohort: u64) -> u64 {
-        let name = cohort_name(cohort)
-        // Here no website waits, but somebody who looks at the number.
-        if is_old(known, name, 2_000) { keep_known(known, name, read_cohort(cohort)) }
+    fn size(cohort: u64, fresh: i64) -> u64 {
+        let name = cohort_name(Desk.read(), cohort)
+        make_known(known, name, fresh)
         std.sync.Shared.with_mutex(known, { m => if m.all.get_view(name) is .Some(k) { k.people.len() } else { 0 } })
     }
     fn group(kind: str, key: str) -> str {
         let name = "g $kind"
-        if is_old(known, name, FRESH_MS) { keep_known(known, name, read_groups_of(kind)) }
+        make_known(known, name, FRESH_MS)
         std.sync.Shared.with_mutex(known, { m => if m.all.get_view(name) is .Some(k) { k.groups.get_cloned(key) ?? "{}" } else { "{}" } })
+    }
+    fn refresh() -> bool {
+        let now = now_ms()
+        let s = Desk.read()
+        let last: i64 = s.things.len().to_i64()
+        for t in s.things { last = std.num.max(last, t.changed) }
+        let next: Option<str> = std.sync.Shared.with_mutex(known, { mut m =>
+            if m.changed != last {
+                // After a start and after a change, all that the flags need is worked out before somebody asks.
+                m.changed = last
+                for name in needed_names(s) { m.asked.insert(name.clone(), now) }
+            }
+            // It may take one twentieth of the time.
+            m.pause = std.num.max(45_000, m.took * 20)
+            let old: Vec<str> = []
+            let next: Option<(str, i64)> = .None
+            for (name, asked) in m.asked.entries() {
+                if asked + FORGET_MS < now {
+                    old.push(name.clone())
+                    continue
+                }
+                let (at, good): (i64, i64) = if m.all.get_view(name) is .Some(k) { (k.at, k.good_for()) } else { (0, 0) }
+                // Nobody asked since the last time, so there is no hurry.
+                if at + (if asked > at { std.num.min(good, m.pause) } else { m.pause }) > now || m.busy.contains(name) { continue }
+                if next is .None || (next is .Some(x) && at < x.1) { next = .Some((name.clone(), at)) }
+            }
+            for name in old {
+                let _ = m.all.remove(name)
+                let _ = m.asked.remove(name)
+            }
+            if next is .Some(x) {
+                let _ = m.busy.insert(x.0.clone())
+                .Some(x.0.clone())
+            } else { .None }
+        })
+        let name = next ?? return false
+        let k = work_out(name)
+        let ms = k.took
+        keep_known(known, name, move k)
+        std.sync.Shared.with_mutex(known, { mut m => m.took = m.took - m.took / std.num.max(m.all.len().to_i64(), 1) + ms })
+        true
     }
 }
 
 /// A cohort that was changed is another one.
-priv fn cohort_name(id: u64) -> str needs { Desk } {
-    let s = Desk.read()
-    if s.find_thing("cohort", "$id") is .Some(i) { "c $id ${s.things[i].changed}" } else { "c $id" }
+priv fn cohort_name(s: Settings, id: u64) -> str { if s.find_thing("cohort", "$id") is .Some(i) { "c $id ${s.things[i].changed}" } else { "c $id 0" } }
+
+/// What the flags that are on need to know about people, by name.
+priv fn needed_names(s: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    let all = s.of_kind("flag")
+    all.append_cloned(survey_flags(s))
+    for (_, f) in all {
+        if f.raw("active") == "false" { continue }
+        let filters = Fields.read(f.raw("filters")) ?? Fields {}
+        if filters.yes("feature_enrollment") { out.push("p $$feature_enrollment/${f.text("key")}") }
+        for raw in list_of(filters.raw("groups")) {
+            let c = Fields.read(raw) ?? Fields {}
+            let kind = group_kind(if c.num("aggregation_group_type_index") is .Some(_) { c } else { filters }, "aggregation_group_type_index", s)
+            for p in list_of(c.raw("properties")) { add_names(p, kind, s, 0, mut out) }
+        }
+    }
+    out
 }
 
-/// Whether this has to be worked out, by whoever asks. Others get what was known until it is done.
-priv fn is_old(known: Shared<Mutex<Minds>>, name: str, fresh: i64) -> bool needs { std.sys.Clock } {
-    let now = now_ms()
-    std.sync.Shared.with_mutex(known, { mut m =>
-        let at: Option<i64> = if m.all.get_view(name) is .Some(k) { .Some(k.at) } else { .None }
-        if at is .None { return true }
-        if (at ?? 0) + fresh > now || m.busy.contains(name) { return false }
-        let _ = m.busy.insert(name.clone())
-        true
-    })
+priv fn add_names(raw: str, kind: str, s: Settings, depth: u64, mut out: Vec<str>) {
+    let f = Fields.read(raw) ?? return
+    if depth > 8 { return }
+    if f.has("values") {
+        for x in list_of(f.raw("values")) { add_names(x, kind, s, depth + 1, mut out) }
+        return
+    }
+    let name = match f.text("type") {
+        "flag" => return
+        "cohort" => {
+            let i = s.find_thing("cohort", plain(f.raw("value"))) ?? return
+            let c = s.things[i].fields()
+            if is_plain_cohort(c) {
+                add_names((Fields.read(c.raw("filters")) ?? Fields {}).raw("properties"), "", s, depth + 1, mut out)
+                return
+            }
+            cohort_name(s, s.things[i].id)
+        }
+        _ => {
+            let about = about_group(f, kind, s)
+            if about.len() > 0 { "g $about" } else if f.text("key") == "distinct_id" { return } else { "p ${f.text("key")}" }
+        }
+    }
+    if !out.contains(name) { out.push(name) }
+}
+
+priv enum Turn { Known, Mine, Wait }
+
+/// Makes sure that something is known. Whoever comes first works it out. Others take what was known before, or wait if
+/// there is nothing yet.
+priv fn make_known(known: Shared<Mutex<Minds>>, name: str, fresh: i64) needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let now = now_ms()
+        let turn: Turn = std.sync.Shared.with_mutex(known, { mut m =>
+            m.asked.insert(name.clone(), now)
+            let busy = m.busy.contains(name)
+            if m.all.get_view(name) is .Some(k) && (busy || k.at + std.num.min(k.good_for(), if fresh == FRESH_MS { std.num.max(fresh, m.pause * 2) } else { fresh }) > now) { return .Known }
+            if busy { return .Wait }
+            let _ = m.busy.insert(name.clone())
+            .Mine
+        })
+        match turn {
+            .Known => return
+            .Mine => {
+                keep_known(known, name, work_out(name))
+                return
+            }
+            .Wait => std.tasks.sleep(std.time.millis(2)) ?? return
+        }
+    }
 }
 
 priv fn keep_known(known: Shared<Mutex<Minds>>, name: str, move k: Known) {
     std.sync.Shared.with_mutex(known, { mut m =>
-        // Names that nobody asks for any more, such as those of changed cohorts, shouldn't pile up.
-        if m.all.len() > 200 { m.all = Map.new() }
         m.all.insert(name.clone(), k.clone())
         let _ = m.busy.remove(name)
     })
+}
+
+priv fn work_out(name: str) -> Known needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let rest = name[2..].clone()
+    let t0 = std.perf.now_ns()
+    let k = match name.byte(0) { 'p' => read_trait(rest), 'g' => read_groups_of(rest), _ => read_cohort(std.num.parse_u64(rest.split(" ")[0]) ?? 0) }
+    k.took = ((std.perf.now_ns() - t0) / 1_000_000).to_i64()
+    k
 }
 
 priv fn read_trait(key: str) -> Known needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {

@@ -168,6 +168,7 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
             match r {
                 .Ok(added) => {
                     Heat.add(added.heat, now, false)
+                    if added.groups.len() > 0 { note_groups(added.groups) }
                     if kind == .Events { return http.Response.json(200, Done { status: "Ok" }) }
                     let out = "{\"results\":{"
                     for i in 0..added.ids.len() {
@@ -199,14 +200,17 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
         }
         .Flags | .Decide => {
             let query = std.text.from_utf8_lossy(req.query())
-            let v2 = if kind == .Flags { !query.contains("v=1") } else { query.contains("v=4") }
+            let said = std.url.query_param(query, "v") ?? ""
+            let config = std.url.query_param(query, "config") ?? ""
+            let v: i64 = std.num.parse_i64(said) ?? 1
+            let form: FlagForm = if kind == .Flags { if v >= 2 || (said.len() == 0 && config.len() == 0) { .Reasons } else { .Values } } else if v >= 4 { .Reasons } else if v == 3 { .Values } else if v == 2 { .OnlyOn } else { .Names }
             let json: Vec<u8> = []
             let body = if body_json(req.body_bytes(), mut json) { std.text.from_utf8_lossy(json) } else { "{}" }
             let b = Fields.read(body) ?? Fields {}
             // An app without a known token still gets the settings, and no flags.
-            let token = plain(b.raw(if b.has("token") { "token" } else { "api_key" }))
+            let token = plain(b.raw(if b.has("token") { "token" } else if b.has("api_key") { "api_key" } else { "$$token" }))
             let none = !all_tokens(s).contains(token) || b.yes("disable_flags")
-            let list = flags_json(if none { Settings {} } else { s.clone() }, asker_of(body), [plain(x) for x in list_of(b.raw("flag_keys_to_evaluate"))], v2)
+            let list = flags_json(if none { Settings {} } else { s.clone() }, asker_of(body, req.header("user-agent") ?? "", from_site(req)), [plain(x) for x in list_of(b.raw(if b.has("flag_keys") { "flag_keys" } else { "flag_keys_to_evaluate" }))], form)
             http.Response.text(200, "{\"errorsWhileComputingFlags\":false,$list,\"requestId\":\"$now\",\"evaluatedAt\":$now,${sdk_config(s)}}").with_content_type("application/json")
         }
         .Surveys => {
@@ -233,8 +237,14 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
     }
 }
 
+/// Whether a request says that it is from a website, which programs on a server don't do.
+priv fn from_site(req: http.Request) -> bool {
+    for name in ["origin", "referer", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest"] { if req.header(name) is .Some(_) { return true } }
+    false
+}
+
 /// The settings that posthog-js asks for when it starts.
 priv fn sdk_config(s: Settings) -> str {
     let replay = if s.record { r#"{"endpoint":"/s/","recorderVersion":"v2","consoleLogRecordingEnabled":true,"sampleRate":null,"minimumDurationMilliseconds":null,"linkedFlag":null,"networkPayloadCapture":null,"masking":null,"urlTriggers":[],"urlBlocklist":[],"eventTriggers":[],"triggerMatchType":null,"scriptConfig":null,"version":1}"# } else { "false" }
-    "\"analytics\":{\"endpoint\":\"/i/v0/e/\"},\"autocaptureExceptions\":true,\"autocapture_opt_out\":false,\"captureDeadClicks\":false,\"capturePerformance\":{\"network_timing\":false,\"web_vitals\":true,\"web_vitals_allowed_metrics\":null},\"conversations\":false,\"defaultIdentifiedOnly\":true,\"elementsChainAsString\":true,\"errorTracking\":{\"autocaptureExceptions\":true,\"suppressionRules\":[]},\"hasFeatureFlags\":${s.of_kind("flag").len() > 0},\"heatmaps\":true,\"logs\":{\"captureConsoleLogs\":false},\"productTours\":false,\"sessionRecording\":$replay,\"siteApps\":[],\"supportedCompression\":[\"gzip\",\"gzip-js\"],\"surveys\":${running_surveys(s).len() > 0},\"toolbarParams\":{},\"isAuthenticated\":false"
+    "\"analytics\":{\"endpoint\":\"/i/v0/e/\"},\"autocaptureExceptions\":true,\"autocapture_opt_out\":false,\"captureDeadClicks\":false,\"capturePerformance\":{\"network_timing\":false,\"web_vitals\":true,\"web_vitals_allowed_metrics\":null},\"conversations\":false,\"defaultIdentifiedOnly\":true,\"elementsChainAsString\":true,\"errorTracking\":{\"autocaptureExceptions\":true,\"suppressionRules\":[]},\"hasFeatureFlags\":${s.of_kind("flag").len() > 0 || running_surveys(s).len() > 0},\"heatmaps\":true,\"logs\":{\"captureConsoleLogs\":false},\"productTours\":false,\"sessionRecording\":$replay,\"siteApps\":[],\"supportedCompression\":[\"gzip\",\"gzip-js\"],\"surveys\":${running_surveys(s).len() > 0},\"toolbarParams\":{},\"isAuthenticated\":false"
 }

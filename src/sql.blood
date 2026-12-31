@@ -653,6 +653,8 @@ priv fn Parser.call(mut p: Parser, name: str) -> Expr fails { SqlError } {
                 if !p.take_sym(",") { break }
             }
             p.need_sym(")")?
+            // `toDateTime(timestamp)` is how others write it.
+            if args.len() > 0 && args[0] is .Call { f: .ToTime, args: of } && of.len() > 0 && of[0] is .Field(.Time) { args[0] = .Field(.Time) }
             if !(args[0] is .Field(.Time)) || args.len() < 2 || args.len() > 33 || has_if { fail SqlError { why: "$name needs the timestamp and 1 to 32 conditions, as in $name(86400)(timestamp, event = 'a', event = 'b').", at } }
             return .Agg { f, args, only: [], param }
         }

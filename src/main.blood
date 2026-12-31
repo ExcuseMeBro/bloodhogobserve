@@ -181,10 +181,10 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
         let how = http.ServeOptions { config: limits, tick_ms: .Some(500), drain_ms: 2000, max_conns: 10_000 }
         let doors = std.num.max(std.tasks.Tasks.width(), 1)
         scope {
-            // One door for every core. A visitor may take any of them. Source maps are read by somebody who has no door.
+            // One door for every core. A visitor may take any of them. Three others have no door, and work in the back.
             let crew = fork {
-                std.tasks.run_workers(doors + 1, { i =>
-                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else { hold_door(listener, how, stop) }
+                std.tasks.run_workers(doors + 2, { i =>
+                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else { hold_door(listener, how, stop) }
                 })
             }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
@@ -221,6 +221,18 @@ priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Maps, Store, 
             Maps.tidy(before)
         }
         n += 1
+    }
+}
+
+/// Works out what flags need to know about people, so that no website waits for it, and ends surveys with enough answers.
+priv fn keep_up(stop: std.sync.Atomic<bool>) needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let _ = group_types(now_ms())
+    let n: u64 = 0
+    while !stop.load(.Relaxed) {
+        if Crowd.refresh() { continue }
+        if n % 30 == 0 { close_full_surveys(now_ms()) }
+        n += 1
+        std.tasks.sleep(std.time.millis(1000)) ?? return
     }
 }
 

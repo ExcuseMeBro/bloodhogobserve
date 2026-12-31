@@ -124,8 +124,9 @@ pub fn funnels_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
     let stopped: Vec<str> = []
     let does: Vec<str> = []
     for x in steps { does.push(if x.starts_with("/") { "(event = '$$pageview' AND properties.$$pathname = ${quote(x)})" } else { "event = ${quote(x)}" }) }
+    let time = asked_time(source_of(q), ask.now)
     let unit: u64 = match within.2 { "minute" => 60, "hour" => 3600, _ => 86_400 }
-    for k in 1..steps.len() { stopped.push("SELECT any(distinct_id) AS person, any(person.properties.name) AS name, max(timestamp) AS last_seen\nFROM events\nWHERE timestamp >= ${time_of(s.from)} AND (${std.text.join(does, " OR ")})\nGROUP BY person_id\nHAVING windowFunnel(${within.3 * unit})(timestamp, ${std.text.join(does, ", ")}) = $k\nORDER BY last_seen DESC\nLIMIT 100") }
+    for k in 1..steps.len() { stopped.push("SELECT any(distinct_id) AS person, any(person.properties.name) AS name, max(timestamp) AS last_seen\nFROM events\nWHERE $time AND (${std.text.join(does, " OR ")})\nGROUP BY person_id\nHAVING windowFunnel(${within.3 * unit})(timestamp, ${std.text.join(does, ", ")}) = $k\nORDER BY last_seen DESC\nLIMIT 100") }
     let f = made[0]
     let last = f.steps[f.steps.len() - 1].people
     let sum = if f.steps[0].people == 0 { "<p class=\"soft\">Nobody did the first step in this period</p>" } else if f.steps.len() == 1 { "<p class=\"say\"><b>${pretty(f.steps[0].people.to_f64())}</b> people did this. Add a step to see who goes on.</p>" } else { "<p class=\"say\"><b>${percent(last.to_f64(), f.steps[0].people.to_f64())}</b> of ${pretty(f.steps[0].people.to_f64())} people got to the end</p>" }
@@ -154,26 +155,28 @@ pub fn funnels_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
 
 /// A table that is redder where more people came back.
 priv fn kept_table(every: str, rows: Vec<Kept>) -> str {
-    let n = rows.len()
-    if n == 0 { return "" }
+    if rows.len() == 0 { return "" }
+    // As many periods as a row can have by now, and no more than there are.
+    let n = std.num.min(rows[0].people.len(), rows.len())
     let unit = every.ascii_lower_str()
     let out = "<div class=\"scroll\"><table class=\"kept\"><thead><tr><th>First came</th><th class=\"n\">People</th>"
     for k in 1..n { out.push("<th>$k ${if k == 1 { unit } else { "${unit}s" }}</th>") }
     out.push("</tr></thead><tbody>")
     // Everybody together: only those who had the time to come back count.
     let sums: Vec<(u64, u64)> = Vec.filled(n, (0, 0))
-    for r in rows { for k in 1..r.people.len() { if k + 1 < r.people.len() {
-        sums[k].0 += r.people[k]
-        sums[k].1 += r.people[0]
+    for i in 0..rows.len() { for k in 1..n { if i + k + 1 < rows.len() {
+        sums[k].0 += rows[i].people[k]
+        sums[k].1 += rows[i].people[0]
     } } }
     let all: u64 = 0
     for r in rows { all += r.people[0] }
     out.push("<tr><th>All together</th><td class=\"n\">${pretty(all.to_f64())}</td>")
     for k in 1..n { out.push(if sums[k].1 == 0 { "<td></td>" } else { kept_cell(sums[k].0, sums[k].1, false) }) }
     out.push("</tr>")
-    for r in rows {
+    for i in 0..rows.len() {
+        let r = rows[i]
         out.push("<tr><th>${if unit == "hour" { hour_name(r.start) } else if unit == "month" { "${MONTHS[Civil.of(r.start).month.to_u64() - 1]} ${Civil.of(r.start).year}" } else { day_name(r.start) }}</th><td class=\"n\">${pretty(r.people[0].to_f64())}</td>")
-        for k in 1..n { out.push(if k >= r.people.len() { "<td></td>" } else if r.people[0] == 0 { "<td class=\"soft\">–</td>" } else { kept_cell(r.people[k], r.people[0], k + 1 == r.people.len()) }) }
+        for k in 1..n { out.push(if i + k >= rows.len() { "<td></td>" } else if r.people[0] == 0 { "<td class=\"soft\">–</td>" } else { kept_cell(r.people[k], r.people[0], i + k + 1 == rows.len()) }) }
         out.push("</tr>")
     }
     out.push("</tbody></table></div>")
@@ -228,7 +231,7 @@ pub fn draw_insight(i: Insight, q: Fields) -> str {
             bars(rows)
         }
         .Retention { every, rows } => kept_table(every, rows)
-        .Trends { starts, every, lines } => {
+        .Trends { starts, every, lines, .. } => {
             let show = (Fields.read(q.raw("trendsFilter")) ?? Fields {}).text("display")
             if show == "BoldNumber" { return "<div class=\"big\">${pretty(if lines.len() > 0 { lines[0].total } else { 0.0 })}</div><div class=\"soft\">${if lines.len() > 0 { esc(event_name(lines[0].label)) } else { "" }}</div>" }
             if is_one_of(["ActionsBarValue", "ActionsPie", "ActionsTable", "WorldMap"], show) {
@@ -248,7 +251,7 @@ pub fn draw_insight(i: Insight, q: Fields) -> str {
 
 priv fn line_name(t: Trend, all: Vec<Trend>) -> str {
     let part = t.part ?? return event_name(t.label)
-    let shown = if part.len() == 0 { "(none)" } else { part.clone() }
+    let shown = if part.len() == 0 { "(none)" } else if part == REST { "Everything else" } else { part.clone() }
     if all.any({ x => x.label != t.label }) { "${event_name(t.label)}, $shown" } else { shown }
 }
 

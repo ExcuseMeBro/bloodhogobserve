@@ -336,7 +336,7 @@ test "recordings over the API" {
         let list = get_json("/api/projects/1/session_recordings/?distinct_ids=%5B%22v1%22%5D&date_from=1970-01-01", s.key)
         assert list.starts_with("{\"results\":[{\"id\":\"s-1\",\"distinct_id\":\"v1\"") && list.contains("\"recording_duration\":3,") && list.contains("\"click_count\":1")
         assert get_json("/api/projects/1/session_recordings/?distinct_ids=v2&date_from=1970-01-01", s.key).starts_with("{\"results\":[],")
-        for bad in ["-%E2%82%AC", "-d", "-", "-1y", "-99999999999d", "soon"] { assert http.call(.Get, "/api/projects/1/session_recordings/?date_from=$bad", "Authorization: Bearer ${s.key}\r\n").status == 400 }
+        for bad in ["-%E2%82%AC", "-d", "-", "-1x", "-99999999999d", "soon"] { assert http.call(.Get, "/api/projects/1/session_recordings/?date_from=$bad", "Authorization: Bearer ${s.key}\r\n").status == 400 }
         assert get_json("/api/projects/1/session_recordings/s-1/snapshots/", s.key).contains("\"source\":\"blob_v2\"")
         let lines = get_json("/api/projects/1/session_recordings/s-1/snapshots/?source=blob_v2&blob_key=0", s.key).trim().split("\n")
         assert lines.len() == 2 && lines[0].starts_with("[\"w\",{\"type\":4,")

@@ -78,7 +78,7 @@ pub fn make_trials(now: i64) needs { Visitors, Store, People, Desk, std.sys.Fs, 
     let id = ""
     let questions: Vec<str> = []
     for (t, f) in s.of_kind("survey") {
-        id = survey_uuid(t.id)
+        id = t.uuid()
         questions = [(Fields.read(q) ?? Fields {}).text("id") for q in list_of(f.raw("questions"))]
     }
     let paid = table("SELECT distinct_id, $$session_id, toUnixTimestamp64Milli(timestamp) FROM events WHERE timestamp > ${time_of(start)} AND event = 'order paid' ORDER BY timestamp LIMIT 20000", now)

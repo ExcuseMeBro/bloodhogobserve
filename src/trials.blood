@@ -11,8 +11,9 @@ priv fn choices(list: Vec<(str, str)>, chosen: str) -> str {
 }
 
 /// What a form can ask about somebody.
-const ASKS: [(str, str); 12] = [
-    ("exact", "is"), ("is_not", "isn't"), ("icontains", "contains"), ("not_icontains", "doesn't contain"), ("gt", "is more than"), ("lt", "is less than"),
+const ASKS: [(str, str); 16] = [
+    ("exact", "is"), ("is_not", "isn't"), ("icontains", "contains"), ("not_icontains", "doesn't contain"), ("starts_with", "starts with"), ("ends_with", "ends with"),
+    ("gt", "is more than"), ("gte", "is at least"), ("lt", "is less than"), ("lte", "is at most"),
     ("is_date_after", "is after"), ("is_date_before", "is before"), ("is_set", "is known"), ("is_not_set", "isn't known"), ("regex", "matches"), ("not_regex", "doesn't match"),
 ]
 
@@ -30,6 +31,19 @@ priv fn trait_choices(now: i64) -> str needs { Store, People, Desk, std.sys.Fs, 
 
 /// A value for people: a list with commas, and nothing for conditions without one.
 priv fn value_text(f: Fields) -> str { if f.text("operator") == "is_set" || f.text("operator") == "is_not_set" { "" } else { std.text.join(values_of(f), ", ") } }
+
+/// Whether a form can show a condition about a person, and gives back the same one when somebody saves it.
+priv fn fits_a_row(p: Fields) -> bool {
+    let sign = if p.text("operator").len() == 0 { "exact" } else { p.text("operator") }
+    if p.text("type") != "person" || p.yes("negation") || !ASKS.any({ a => a.0 == sign }) { return false }
+    if sign == "is_set" || sign == "is_not_set" { return true }
+    let all = values_of(p)
+    // Commas are between the values of a list, and nowhere else.
+    (if sign == "exact" || sign == "is_not" { all.len() > 0 && !all.any({ v => v.contains(",") }) } else { all.len() == 1 }) && !all.any({ v => v.trim() != v })
+}
+
+/// JSON that somebody typed and that made no sense stays in the form as it was typed.
+priv fn json_field(f: Fields, name: str, now: str) -> str { "<label class=\"field\">$name<textarea name=\"filters\" spellcheck=\"false\">${esc(if f.has("typed") { f.text("typed") } else { spread_json(now, 0) })}</textarea></label>" }
 
 /// Rows for conditions about people, and two empty ones.
 priv fn trait_rows(all: Vec<Fields>) -> str {
@@ -96,8 +110,8 @@ priv fn settle_thing(req: http.Request, kind: str, now: i64, sent: Fields, to: s
     let id = form_value(req, "id")
     let what = form_value(req, "do")
     if what == "delete" {
-        let done: Option<()> = try change_desk({ mut s => if s.find_thing(kind, id) is .Some(i) { let _ = s.things.try_remove(i) } })
-        return if done is .None { .Err("The disk didn't take it. Try again.") } else { .Ok(see_other(if kind == "flag" { "/feature-flags" } else { "${to}s" })) }
+        let done: Option<Option<str>> = try change_desk({ mut s => delete_thing(mut s, kind, id) })
+        return match done ?? return .Err("The disk didn't take it. Try again.") { .Some(why) => .Err(why.clone()), .None => .Ok(see_other(if kind == "flag" { "/feature-flags" } else { "${to}s" })) }
     }
     if is_action(kind, what) || what == "on" || what == "off" {
         let change = Fields {}
@@ -172,10 +186,10 @@ pub fn flags_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sy
 /// PostHog keeps the value of a flag as text with JSON in it.
 priv fn payload_text(raw: str) -> str { if raw.starts_with("\"") { plain(raw) } else { raw.clone() } }
 
-/// Whether the form can show everything in a flag. If not, there is only the JSON.
+/// Whether the form can show everything that decides who gets a flag. If not, there is only the JSON.
 priv fn is_plain_flag(filters: Fields) -> bool {
     let groups = list_of(filters.raw("groups"))
-    if groups.len() != 1 || filters.num("aggregation_group_type_index") is .Some(_) || filters.yes("early_exit") { return false }
+    if groups.len() != 1 || filters.num("aggregation_group_type_index") is .Some(_) || filters.yes("early_exit") || filters.yes("feature_enrollment") || filters.raw("holdout").starts_with("{") { return false }
     let g = Fields.read(groups[0]) ?? return false
     if g.text("variant").len() > 0 || g.num("aggregation_group_type_index") is .Some(_) { return false }
     let cohorts: u64 = 0
@@ -185,8 +199,7 @@ priv fn is_plain_flag(filters: Fields) -> bool {
             cohorts += 1
             continue
         }
-        if p.text("type") != "person" || p.yes("negation") || (p.has("operator") && p.raw("operator") != "null" && !ASKS.any({ a => a.0 == p.text("operator") })) { return false }
-        if values_of(p).any({ v => v.contains(",") }) { return false }
+        if !fits_a_row(p) { return false }
     }
     cohorts <= 1
 }
@@ -200,7 +213,7 @@ pub fn flag_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response need
     let filters = Fields.read(f.raw("filters")) ?? Fields {}
     if !filters.has("groups") { filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]") }
     let g = Fields.read((list_of(filters.raw("groups"))).get(0) ?? "{}") ?? Fields {}
-    let simple = is_plain_flag(filters)
+    let simple = is_plain_flag(filters) && !f.has("typed")
     let payloads = Fields.read(filters.raw("payloads")) ?? Fields {}
     let body = ""
     if simple {
@@ -220,7 +233,7 @@ pub fn flag_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response need
         }
         body = "<fieldset><legend>Who gets it</legend><div class=\"line\"><input name=\"share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${show_num(g.num("rollout_percentage") ?? 100.0)}\" aria-label=\"Percent\" size=\"5\"> % of <select name=\"cohort\" aria-label=\"Cohort\">${choices(cohorts, cohort)}</select> whose</div>${trait_rows(traits)}</fieldset><fieldset><legend>Variants</legend><p class=\"soft\">Leave this empty for a flag that is on or off.</p>$rows</fieldset>${if variants.len() == 0 { "<label class=\"field\">A value for the app, as JSON<input name=\"payload\" value=\"${esc(payload_text(payloads.raw("true")))}\" placeholder=\"{&quot;color&quot;: &quot;red&quot;}\"></label>" } else { "" }}<input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}"
     } else {
-        body = "<label class=\"field\">Who gets it, as PostHog writes it<textarea name=\"filters\" spellcheck=\"false\">${esc(spread_json(filters.json(), 0))}</textarea></label>"
+        body = json_field(f, "Who gets it, as PostHog writes it", filters.json())
     }
     let form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Key, the name in your code<input name=\"key\" required pattern=\"[A-Za-z0-9_\\-]+\" value=\"${esc(f.text("key"))}\" placeholder=\"new-checkout\"${if id.len() == 0 { " autofocus" } else { "" }}></label><label class=\"field\">What it is for<input name=\"name\" value=\"${esc(f.text("name"))}\"></label>$body<div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this flag" } else { "Save" }}</button></div></form>"
     if id.len() == 0 { return page("New flag", "/feature-flags", "<div class=\"top\"><h1>New flag</h1></div>$form") }
@@ -272,17 +285,27 @@ pub fn change_flag_page(req: http.Request, ask: Ask) -> http.Response needs { St
             let conditions = traits_in(req)
             if form_value(req, "cohort").len() > 0 { conditions.push("{\"key\":\"id\",\"type\":\"cohort\",\"operator\":\"in\",\"value\":${std.num.parse_u64(form_value(req, "cohort")) ?? 0}}") }
             let share = std.num.parse_f64(form_value(req, "share").trim()) ?? 100.0
-            let filters = Fields {}
-            filters.set("groups", "[{\"properties\":[${std.text.join(conditions, ",")}],\"rollout_percentage\":${show_num(std.f64.min(std.f64.max(share, 0.0), 100.0))}}]")
-            let payloads = Fields {}
+            // Only what the form shows changes. Names and descriptions from somewhere else stay.
+            let s = Desk.read()
+            let filters = if s.find_thing("flag", id) is .Some(i) { Fields.read(s.things[i].fields().raw("filters")) ?? Fields {} } else { Fields {} }
+            let group = Fields.read(list_of(filters.raw("groups")).get(0) ?? "{}") ?? Fields {}
+            group.set("properties", "[${std.text.join(conditions, ",")}]")
+            group.set("rollout_percentage", show_num(std.f64.min(std.f64.max(share, 0.0), 100.0)))
+            filters.set("groups", "[${group.json()}]")
+            let had = list_of((Fields.read(filters.raw("multivariate")) ?? Fields {}).raw("variants"))
             let given: Vec<(str, str)> = [("true", form_value(req, "payload").trim().clone())]
             let (keys, shares, values) = (form_all(req, "v_key"), form_all(req, "v_share"), form_all(req, "v_payload"))
             let variants: Vec<str> = []
             for i in 0..keys.len() {
                 if keys[i].len() == 0 { continue }
-                variants.push("{\"key\":${js(keys[i])},\"name\":\"\",\"rollout_percentage\":${show_num(if i < shares.len() { std.num.parse_f64(shares[i]) ?? 0.0 } else { 0.0 })}}")
+                let v = Fields.read(if i < had.len() { had[i] } else { "{\"key\":\"\",\"name\":\"\"}" }) ?? Fields {}
+                for x in had { if (Fields.read(x) ?? Fields {}).text("key") == keys[i] { v = Fields.read(x) ?? Fields {} } }
+                v.set("key", js(keys[i]))
+                v.set("rollout_percentage", show_num(if i < shares.len() { std.num.parse_f64(shares[i]) ?? 0.0 } else { 0.0 }))
+                variants.push(v.json())
                 if i < values.len() { given.push((keys[i].clone(), values[i].clone())) }
             }
+            let payloads = Fields {}
             for (key, value) in given {
                 if value.len() == 0 { continue }
                 if !is_json(value) { why = "This value isn't JSON: $value. Text goes between quotes." }
@@ -293,10 +316,11 @@ pub fn change_flag_page(req: http.Request, ask: Ask) -> http.Response needs { St
             sent.set("filters", filters.json())
         } else {
             let json = form_value(req, "filters").trim()
-            if Fields.read(json) is .None { why = "This isn't JSON." } else { sent.set("filters", json.clone()) }
+            if !json.starts_with("{") || !is_json(json) { why = "This isn't JSON." } else { sent.set("filters", json.clone()) }
         }
     }
     if why.len() == 0 { match settle_thing(req, "flag", ask.now, sent, "/flag") { .Ok(r) => return r, .Err(x) => why = x } }
+    if form_value(req, "plain").len() == 0 { sent.set("typed", js(form_value(req, "filters"))) }
     with_status(flag_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if what == "save" { .Some(sent) } else { .None }, why), 400)
 }
 
@@ -309,7 +333,7 @@ pub fn cohorts_page(ask: Ask) -> http.Response needs { Store, Desk, Crowd } {
     let top = "<div class=\"top\"><h1>Cohorts</h1><a class=\"button\" href=\"/cohort\">New cohort</a></div>"
     if all.len() == 0 { return page("Cohorts", "/cohorts", "$top<div class=\"stack\" style=\"max-width:620px\"><p>A cohort is a group of people who have something in common, such as everybody who paid twice this month. It keeps itself up to date. You can use it for flags and surveys, and in SQL.</p></div>") }
     let rows = ""
-    for (t, f) in all { rows.push("<tr data-to=\"/cohort?id=${t.id}\"><td><a href=\"/cohort?id=${t.id}\"><b>${esc(f.text("name"))}</b></a></td><td>${esc(clip(say_cohort(f, s), 200))}</td><td class=\"n\">${pretty(Crowd.size(t.id).to_f64())}</td></tr>") }
+    for (t, f) in all { rows.push("<tr data-to=\"/cohort?id=${t.id}\"><td><a href=\"/cohort?id=${t.id}\"><b>${esc(f.text("name"))}</b></a></td><td>${esc(clip(say_cohort(f, s), 200))}</td><td class=\"n\">${pretty(Crowd.size(t.id, FRESH_MS).to_f64())}</td></tr>") }
     page("Cohorts", "/cohorts", "$top<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Cohort</th><th>Who</th><th class=\"n\">People</th></tr></thead><tbody>$rows</tbody></table></div>")
 }
 
@@ -350,12 +374,13 @@ pub fn cohort_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
     let traits: Vec<Fields> = []
     let deeds: Vec<Fields> = []
     let every = true
-    let simple = !f.yes("is_static") && f.raw("query").len() <= 4
+    let fixed = f.yes("is_static")
+    let simple = !fixed && f.raw("query").len() <= 4 && !f.has("typed")
     if cohort_parts(f) is .Some((all, all_of_it)) {
         every = all_of_it
         for p in all {
-            let is_trait = p.text("type") == "person" && !p.yes("negation") && !values_of(p).any({ v => v.contains(",") })
-            let is_deed = p.text("type") == "behavioral" && is_one_of(["performed_event", "performed_event_multiple"], p.text("value")) && !p.has("event_filters") && !p.has("explicit_datetime") && is_one_of(["", "gte"], p.text("operator")) && is_one_of(["", "day"], p.text("time_interval"))
+            let is_trait = fits_a_row(p)
+            let is_deed = p.text("type") == "behavioral" && is_one_of(["performed_event", "performed_event_multiple"], p.text("value")) && !p.has("event_filters") && !p.has("explicit_datetime") && is_one_of(["", "gte"], p.text("operator")) && is_one_of(["", "day"], p.text("time_interval")) && (p.num("time_value") ?? 30.0) <= 3650.0
             if is_trait { traits.push(p.clone()) } else if is_deed { deeds.push(p.clone()) } else { simple = false }
         }
     } else { simple = false }
@@ -367,12 +392,14 @@ pub fn cohort_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
             rows.push("<div class=\"deed\"><select name=\"d_did\" aria-label=\"Did or didn't\">${choices([("yes", "Did"), ("no", "Didn't do")], if d.yes("negation") { "no" } else { "yes" })}</select><input name=\"d_event\" list=\"events\" value=\"${esc(d.text("key"))}\" placeholder=\"An event\" aria-label=\"Event\"><input name=\"d_times\" type=\"number\" min=\"1\" value=\"${show_num(d.num("operator_value") ?? 1.0)}\" aria-label=\"Times\"><span>× in</span><input name=\"d_days\" type=\"number\" min=\"1\" value=\"${show_num(d.num("time_value") ?? 30.0)}\" aria-label=\"Days\"><span>days</span></div>")
         }
         body = "<fieldset><legend>Who is in it</legend><div class=\"line\">People for whom <select name=\"every\" aria-label=\"All or any\">${choices([("all", "all"), ("any", "any")], if every { "all" } else { "any" })}</select> of this is true</div>$rows${trait_rows(traits)}</fieldset><input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}${event_choices(ask.now)}"
-    } else { body = "<label class=\"field\">Who is in it, as PostHog writes it<textarea name=\"filters\" spellcheck=\"false\">${esc(spread_json(f.raw(if f.raw("query").len() > 4 { "query" } else { "filters" }), 0))}</textarea></label>" }
+    } else if fixed {
+        body = "<p>This is a fixed list. Programs can add people to it and take them off, over the API.</p><input type=\"hidden\" name=\"fixed\" value=\"1\">"
+    } else { body = json_field(f, "Who is in it, as PostHog writes it", f.raw(if f.raw("query").len() > 4 { "query" } else { "filters" })) }
     let form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Name<input name=\"name\" required value=\"${esc(f.text("name"))}\"${if id.len() == 0 { " autofocus" } else { "" }}></label>$body<div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this cohort" } else { "Save" }}</button></div></form>"
     if id.len() == 0 { return page("New cohort", "/cohorts", "<div class=\"top\"><h1>New cohort</h1></div>$form") }
-    let n = if at is .Some(i) { Crowd.size(s.things[i].id) } else { 0 }
+    let n = if at is .Some(i) { Crowd.size(s.things[i].id, JUST_NOW) } else { 0 }
     let people = if n == 0 { "<p class=\"soft\">Nobody yet</p>" } else { people_table("person_id IN COHORT $id", ask.now) }
-    page(f.text("name"), "/cohorts", "<div class=\"top\"><h1>${esc(f.text("name"))}</h1><span class=\"now\">${pretty(n.to_f64())} ${if n == 1 { "person" } else { "people" }}</span></div><div class=\"pair wide\"><div class=\"stack\">$people</div><div class=\"stack\">$form<section><header><h2>In SQL</h2></header><pre>person_id IN COHORT ${esc(quote(f.text("name")))}</pre></section>${delete_button(id, "The people stay. Flags that need this cohort are for nobody from then on.")}</div></div>")
+    page(f.text("name"), "/cohorts", "<div class=\"top\"><h1>${esc(f.text("name"))}</h1><span class=\"now\">${pretty(n.to_f64())} ${if n == 1 { "person" } else { "people" }}</span></div><div class=\"pair wide\"><div class=\"stack\">$people</div><div class=\"stack\">$form<section><header><h2>In SQL</h2></header><pre>person_id IN COHORT ${esc(quote(f.text("name")))}</pre></section>${delete_button(id, "The people stay.")}</div></div>")
 }
 
 pub fn change_cohort_page(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -395,12 +422,13 @@ pub fn change_cohort_page(req: http.Request, ask: Ask) -> http.Response needs { 
             if all.len() == 0 { why = "Say who is in it: something they did, or a property." }
             let how = if form_value(req, "every") == "any" { "OR" } else { "AND" }
             sent.set("filters", "{\"properties\":{\"type\":\"$how\",\"values\":[{\"type\":\"$how\",\"values\":[${std.text.join(all, ",")}]}]}}")
-        } else {
+        } else if form_value(req, "fixed").len() == 0 {
             let json = form_value(req, "filters").trim()
-            if Fields.read(json) is .Some(x) { sent.set(if x.has("kind") { "query" } else { "filters" }, json.clone()) } else { why = "This isn't JSON." }
+            if !json.starts_with("{") || !is_json(json) { why = "This isn't JSON." } else { sent.set(if (Fields.read(json) ?? Fields {}).has("kind") { "query" } else { "filters" }, json.clone()) }
         }
     }
     if why.len() == 0 { match settle_thing(req, "cohort", ask.now, sent, "/cohort") { .Ok(r) => return r, .Err(x) => why = x } }
+    if form_value(req, "fixed").len() > 0 { sent.set("is_static", "true") } else if form_value(req, "plain").len() == 0 { sent.set("typed", js(form_value(req, "filters"))) }
     with_status(cohort_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if saves { .Some(sent) } else { .None }, why), 400)
 }
 
@@ -497,8 +525,12 @@ pub fn experiment_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Respons
             rows.push("<div class=\"cond two\"><input name=\"v_key\" value=\"${esc(v.text("key"))}\" placeholder=\"Variant\" aria-label=\"Variant\"><input name=\"v_share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${if v.num("rollout_percentage") is .Some(x) { show_num(x) } else { "" }}\" placeholder=\"%\" aria-label=\"Percent\"></div>")
         }
         let goals = ""
-        for i in 0..3u64 { goals.push("<div class=\"cond\"><input name=\"g_event\" list=\"events\"${if i == 0 { " required" } else { "" }} placeholder=\"${if i == 0 { "An event, such as order paid" } else { "One more, if you like" }}\" aria-label=\"Event\"><select name=\"g_how\" aria-label=\"What counts\">${choices([("did", "how many do it"), ("times", "how often they do it"), ("sum", "the sum of")], "did")}</select><input name=\"g_of\" placeholder=\"Property, for a sum\" aria-label=\"Property\"></div>") }
-        return page("New experiment", "/experiments", "<div class=\"top\"><h1>New experiment</h1></div><form method=\"post\" class=\"make\">${wrong_line(why)}<label class=\"field\">What you try<input name=\"name\" required autofocus value=\"${esc(f.text("name"))}\" placeholder=\"A shorter checkout\"></label><label class=\"field\">Flag, the name in your code<input name=\"key\" required pattern=\"[A-Za-z0-9_\\-]+\" value=\"${esc(f.text("feature_flag_key"))}\" placeholder=\"short-checkout\"></label><fieldset><legend>Variants</legend><p class=\"soft\">The first is how it is now. The others are compared with it.</p>$rows</fieldset><fieldset><legend>What should people do more?</legend>$goals</fieldset><div class=\"line\"><button name=\"do\" value=\"save\">Make this experiment</button></div>${event_choices(ask.now)}</form>")
+        let typed = list_of(f.raw("typed"))
+        for i in 0..std.num.max(typed.len(), 3) {
+            let g: Vec<str> = if i < typed.len() { [plain(x) for x in list_of(typed[i])] } else { ["", "did", ""] }
+            goals.push("<div class=\"cond\"><input name=\"g_event\" list=\"events\"${if i == 0 { " required" } else { "" }} value=\"${esc(g[0])}\" placeholder=\"${if i == 0 { "An event, such as order paid" } else { "One more, if you like" }}\" aria-label=\"Event\"><select name=\"g_how\" aria-label=\"What counts\">${choices([("did", "how many do it"), ("times", "how often they do it"), ("sum", "the sum of")], g[1])}</select><input name=\"g_of\" value=\"${esc(g[2])}\" placeholder=\"Property, for a sum\" aria-label=\"Property\"></div>")
+        }
+        return page("New experiment", "/experiments", "<div class=\"top\"><h1>New experiment</h1></div><form method=\"post\" class=\"make\">${wrong_line(why)}<label class=\"field\">What you try<input name=\"name\" required autofocus value=\"${esc(f.text("name"))}\" placeholder=\"A shorter checkout\"></label><label class=\"field\">Flag, the name in your code<input name=\"key\" required pattern=\"[A-Za-z0-9_\\-]+\" value=\"${esc(f.text("feature_flag_key"))}\" placeholder=\"short-checkout\"></label><fieldset><legend>Variants</legend><p class=\"soft\">The one called control, or else the first, is how it is now. The others are compared with it.</p>$rows</fieldset><fieldset><legend>What should people do more?</legend>$goals</fieldset><div class=\"line\"><button name=\"do\" value=\"save\">Make this experiment</button></div>${event_choices(ask.now)}</form>")
     }
     let state = stage_of(f, s)
     let variants = arms_of(f, s)
@@ -546,7 +578,11 @@ pub fn change_experiment_page(req: http.Request, ask: Ask) -> http.Response need
     let id = form_value(req, "id")
     let sent = Fields {}
     let why = ""
-    if what == "ship_variant" { sent.set("variant_key", js(form_value(req, "variant"))) }
+    if what == "ship_variant" {
+        sent.set("variant_key", js(form_value(req, "variant")))
+        sent.set("release_to_everyone", "true")
+    }
+    let typed: Vec<str> = []
     if what == "save" {
         sent.set("name", js(form_value(req, "name").trim()))
         sent.set("feature_flag_key", js(form_value(req, "key").trim()))
@@ -558,6 +594,7 @@ pub fn change_experiment_page(req: http.Request, ask: Ask) -> http.Response need
         let goals: Vec<str> = []
         for i in 0..events.len() {
             if events[i].len() == 0 || i >= how.len() || i >= of.len() { continue }
+            typed.push("[${js(events[i])},${js(how[i])},${js(of[i])}]")
             let node = step_json(events[i])
             let name = js(events[i])
             goals.push(match how[i] {
@@ -571,6 +608,7 @@ pub fn change_experiment_page(req: http.Request, ask: Ask) -> http.Response need
         sent.set("metrics", "[${std.text.join(goals, ",")}]")
     }
     if why.len() == 0 { match settle_thing(req, "experiment", ask.now, sent, "/experiment") { .Ok(r) => return r, .Err(x) => why = x } }
+    sent.set("typed", "[${std.text.join(typed, ",")}]")
     with_status(experiment_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if what == "save" { .Some(sent) } else { .None }, why), 400)
 }
 
@@ -587,7 +625,7 @@ pub fn surveys_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
     for k in 0..all.len() {
         let (t, f) = all[all.len() - 1 - k]
         let (shown, sent): (f64, f64) = (0.0, 0.0)
-        for r in a.rows { if r[0].show() == survey_uuid(t.id) {
+        for r in a.rows { if r[0].show() == t.uuid() {
             shown = r[1].num() ?? 0.0
             sent = r[2].num() ?? 0.0
         } }
@@ -597,6 +635,19 @@ pub fn surveys_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
 }
 
 const ASK_KINDS: [(str, str); 6] = [("open", "Their own words"), ("rating10", "A number from 0 to 10"), ("rating5", "One of five faces"), ("single_choice", "One of these"), ("multiple_choice", "Some of these"), ("link", "A link to click")]
+
+/// The kind of a question as the form names it. A rating that the form doesn't have stays what it is.
+priv fn kind_shown(q: Fields) -> str {
+    if q.text("type") != "rating" { return if q.text("type").len() == 0 { "open" } else { q.text("type") } }
+    if q.num("scale") == .Some(10.0) && q.text("display") != "emoji" { "rating10" } else if q.num("scale") == .Some(5.0) && q.text("display") != "number" { "rating5" } else { "rating" }
+}
+
+/// The choices of a question on one line, or its link. If there is a comma in one of them, there are lines between them.
+priv fn more_shown(q: Fields) -> str {
+    if q.text("link").len() > 0 { return q.text("link") }
+    let all = [plain(c) for c in list_of(q.raw("choices"))]
+    std.text.join(all, if all.any({ c => c.contains(",") }) { " | " } else { ", " })
+}
 
 /// Columns for a rating, as high as they were chosen often.
 priv fn rating_columns(q: Asked) -> str {
@@ -620,11 +671,12 @@ pub fn survey_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
     if state == "draft" {
         let list = [Fields.read(q) ?? Fields {} for q in list_of(f.raw("questions"))]
         let rows = ""
-        for i in 0..std.num.min(std.num.max(list.len() + 1, 3), 20) {
+        for i in 0..std.num.max(list.len() + 1, 3) {
             let q = if i < list.len() { list[i].clone() } else { Fields {} }
-            let kind = if q.text("type") == "rating" { if q.num("scale") == .Some(10.0) { "rating10" } else { "rating5" } } else if q.text("type").len() == 0 { "open" } else { q.text("type") }
+            let kind = kind_shown(q)
             let kinds = [(k.0.clone(), k.1.clone()) for k in ASK_KINDS]
-            rows.push("<div class=\"cond wide\"><input name=\"q_text\" value=\"${esc(q.text("question"))}\"${if i == 0 { " required" } else { "" }} placeholder=\"${if i == 0 { "How likely are you to recommend us?" } else { "Next question, if you like" }}\" aria-label=\"Question ${i + 1}\"><select name=\"q_kind\" aria-label=\"Kind of answer\">${choices(kinds, kind)}</select><input name=\"q_more\" value=\"${esc(if q.text("link").len() > 0 { q.text("link") } else { std.text.join([plain(c) for c in list_of(q.raw("choices"))], ", ") })}\" placeholder=\"Choices with commas, or the link\" aria-label=\"Choices\"><input type=\"hidden\" name=\"q_id\" value=\"${esc(q.text("id"))}\"></div>")
+            if kind == "rating" { kinds.push(("rating", "A rating up to ${show_num(q.num("scale") ?? 5.0)}")) }
+            rows.push("<div class=\"cond wide\"><input name=\"q_text\" value=\"${esc(q.text("question"))}\"${if i == 0 { " required" } else { "" }} placeholder=\"${if i == 0 { "How likely are you to recommend us?" } else { "Next question, if you like" }}\" aria-label=\"Question ${i + 1}\"><select name=\"q_kind\" aria-label=\"Kind of answer\">${choices(kinds, kind)}</select><input name=\"q_more\" value=\"${esc(more_shown(q))}\" placeholder=\"Choices with commas, or the link\" aria-label=\"Choices\"><input type=\"hidden\" name=\"q_id\" value=\"${esc(q.text("id"))}\"></div>")
         }
         let flags: Vec<(str, str)> = [("", "everybody")]
         for (t, x) in s.of_kind("flag") { flags.push(("${t.id}", "people with the flag ${x.text("key")}")) }
@@ -679,12 +731,22 @@ pub fn change_survey_page(req: http.Request, ask: Ask) -> http.Response needs { 
         sent.set("name", js(form_value(req, "name").trim()))
         let (texts, kinds, mores, ids) = (form_all(req, "q_text"), form_all(req, "q_kind"), form_all(req, "q_more"), form_all(req, "q_id"))
         let out: Vec<str> = []
+        let s = Desk.read()
+        let old = if s.find_thing("survey", id) is .Some(i) { s.things[i].fields() } else { Fields {} }
+        let had = [Fields.read(x) ?? Fields {} for x in list_of(old.raw("questions"))]
         for i in 0..texts.len() {
             if texts[i].len() == 0 || i >= kinds.len() || i >= mores.len() || i >= ids.len() { continue }
+            // Only what the form shows changes. Labels and what comes after which answer stay.
             let q = Fields {}
+            for x in had { if ids[i].len() > 0 && x.text("id") == ids[i] { q = x.clone() } }
+            let (same_kind, same_more) = (q.all.len() > 0 && kind_shown(q) == kinds[i], more_shown(q) == mores[i])
             if ids[i].len() > 0 { q.set("id", js(ids[i])) }
             q.set("type", js(if kinds[i].starts_with("rating") { "rating" } else { kinds[i] }))
             q.set("question", js(texts[i]))
+            if same_kind && same_more {
+                out.push(q.json())
+                continue
+            }
             match kinds[i] {
                 "rating10" => {
                     q.set("scale", "10")
@@ -698,16 +760,22 @@ pub fn change_survey_page(req: http.Request, ask: Ask) -> http.Response needs { 
                     q.set("lowerBoundLabel", "\"Bad\"")
                     q.set("upperBoundLabel", "\"Good\"")
                 }
-                "single_choice" | "multiple_choice" => q.set("choices", "[${std.text.join([js(c.trim()) for c in mores[i].split(",") if c.trim().len() > 0], ",")}]")
+                "single_choice" | "multiple_choice" => q.set("choices", "[${std.text.join([js(c.trim()) for c in mores[i].split(if mores[i].contains("|") { "|" } else { "," }) if c.trim().len() > 0], ",")}]")
                 "link" => q.set("link", js(mores[i]))
                 _ => {}
             }
             out.push(q.json())
         }
-        sent.set("type", "\"popover\"")
+        sent.set("type", if old.text("type").len() > 0 { old.raw("type") } else { "\"popover\"" })
         sent.set("questions", "[${std.text.join(out, ",")}]")
         let url = form_value(req, "url").trim()
-        sent.set("conditions", if url.len() == 0 { "null" } else { "{\"url\":${js(url)},\"urlMatchType\":\"icontains\"}" })
+        let when = Fields.read(old.raw("conditions")) ?? Fields {}
+        if url != when.text("url") {
+            when.set("url", js(url))
+            if !when.has("urlMatchType") { when.set("urlMatchType", "\"icontains\"") }
+        }
+        if url.len() == 0 { when.all.retain({ x => x.0 != "url" && x.0 != "urlMatchType" }) }
+        sent.set("conditions", if when.all.len() == 0 { "null" } else { when.json() })
         let flag: Option<u64> = try std.num.parse_u64(form_value(req, "flag"))
         sent.set("linked_flag_id", if flag is .Some(n) { "$n" } else { "null" })
     }
