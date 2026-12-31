@@ -75,10 +75,11 @@ pub fn told(numbers: [u64]) -> Map<u64, str> needs { Store, People, std.sys.Fs }
     // Their other ids lead to them too.
     for (id, person) in People.merged() { if place.get_cloned(person) is .Some(i) { place.insert(id, i) } else { let _ = place.remove(id) } }
     let look = Store.look([".distinct_id", "$$set", "$$set_once", "$$unset"], Store.oldest(), std.i64.MAX, Extras {})
-    for part in look.hot { read_told(part, place, mut facts) }
+    // Files first and then memory, so that of two values from the same moment the newer one stays.
     for plan in look.plans {
         if plan.cols[1] is .Some(_) || plan.cols[2] is .Some(_) || plan.cols[3] is .Some(_) { read_told(plan.load(Extras {})?, place, mut facts) }
     }
+    for part in look.hot { read_told(part, place, mut facts) }
     let out: Map<u64, str> = Map.new()
     for i in 0..numbers.len() { out.insert(numbers[i], facts[i].json()) }
     out
@@ -115,16 +116,8 @@ pub fn told_groups(kind: str) -> Vec<Group> needs { Store, std.sys.Fs } fails { 
     let facts: Vec<Facts> = []
     let made: Vec<i64> = []
     let look = Store.look([".event", "$$group_type", "$$group_key", "$$group_set"], Store.oldest(), std.i64.MAX, Extras {})
-    let read = [part.rows for part in look.hot]
-    for i in 0..read.len() + look.plans.len() {
-        let loaded: Vec<Part> = []
-        if i >= read.len() {
-            let plan = look.plans[i - read.len()]
-            if plan.cols[1] is .None || plan.cols[2] is .None { continue }
-            loaded.push(plan.load(Extras {})?)
-        }
-        read_groups(if i < read.len() { look.hot[i] } else { loaded[0] }, kind, mut place, mut facts, mut made)
-    }
+    for plan in look.plans { if plan.cols[1] is .Some(_) && plan.cols[2] is .Some(_) { read_groups(plan.load(Extras {})?, kind, mut place, mut facts, mut made) } }
+    for part in look.hot { read_groups(part, kind, mut place, mut facts, mut made) }
     let out: Vec<Group> = []
     for (key, i) in place.entries() { out.push(Group { key: key.clone(), made: made[i], facts: facts[i].clone() }) }
     out.sort_by { a, b => b.made.cmp(a.made).then(a.key.cmp(b.key)) }

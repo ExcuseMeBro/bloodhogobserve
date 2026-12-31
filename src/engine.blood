@@ -47,6 +47,8 @@ pub struct Plan {
     /// The values of the person properties that the question uses.
     traits: Vec<(str, Map<u32, Value>)> = []
     seed: u64 = 0
+    /// Of the events at this time, only those with a lower id. The next page of a list starts there.
+    below: Option<(i64, [u8; 16])> = .None
 }
 
 pub fn ask(sql: str, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
@@ -250,6 +252,16 @@ priv fn conditions(e: Expr, mut out: Vec<Expr>) {
 priv fn Plan.narrow(mut p: Plan, e: Expr) -> bool {
     let .Call { f, args } = e else { return false }
     if args.len() != 2 { return false }
+    // `timestamp < … OR uuid < …` next to `timestamp <= …` is where a page of a list starts.
+    if f == .Or && p.below is .None && args[0] is .Call { f: .Lt, args: a } && args[1] is .Call { f: .Lt, args: b } && a[0] is .Field(.Time) && b[0] is .Field(.Uuid) && is_constant(a[1]) && b[1] is .Lit(.Text(id)) {
+        let at = as_time(simple_value(a[1], p.world), p.world)
+        if at is .Some(t) && pack_uuid(id.ascii_lower_str()) is .Some(bytes) && p.to == t + 1 {
+            p.below = .Some((t, bytes))
+            p.extras.uuids = true
+            return true
+        }
+        return false
+    }
     let (op, other): (Func, Expr) = if args[0] is .Field(.Time) { (f, args[1].clone()) } else if args[1] is .Field(.Time) {
         (match f { .Lt => .Gt, .Le => .Ge, .Gt => .Lt, .Ge => .Le, x => x }, args[0].clone())
     } else { return false }
@@ -419,40 +431,51 @@ priv fn person_values(key: str, canon: [u32]) -> Map<u32, Value> needs { Store, 
     let look = Store.look(keys, Store.oldest(), std.i64.MAX, Extras {})
     let last: Map<u32, (i64, Value)> = Map.new()
     let first: Map<u32, (i64, Value)> = Map.new()
-    let parts: Vec<Part> = look.hot
+    // Files first and then memory, so that of two values from the same moment the newer one stays.
     for plan in look.plans {
         if plan.cols[1] is .None && plan.cols[2] is .None && plan.cols[3] is .None { continue }
-        parts.push(plan.load(Extras {}) catch { e => fail AskError.Disk(e) })
+        let part = plan.load(Extras {}) catch { e => fail AskError.Disk(e) }
+        values_in(part, key, canon, mut last, mut first)
     }
-    for part in parts {
-        for c in 1..4u64 {
-            let n = part.cols[c].values()
-            if n == 0 { continue }
-            // What each value says about this property. Taking it away and setting it to null both leave nothing.
-            let values: Vec<Option<Value>> = [.None]
-            for code in 1..n + 1 {
-                let json = part.cols[c].entry(code)[1..]
-                let v: Option<Value> = if c == 3 { if json_has(json, key) { .Some(.Null) } else { .None } } else { json_key(json, key) }
-                values.push(if c == 2 && v is .Some(x) && x.is_null() { .None } else { v })
-            }
-            for r in 0..part.rows {
-                let .Some(v) = values[part.cols[c].codes[r].to_u64()] else { continue }
-                if part.cols[0].codes[r] == 0 { continue }
-                let id = part.cols[0].numbers[part.cols[0].codes[r].to_u64() - 1]
-                let who = if id.to_u64() < canon.len() { canon[id.to_u64()] } else { id }
-                let at = part.time(r)
-                if c == 2 {
-                    if if first.get_view(who) is .Some(b) { at < b.0 } else { true } { first.insert(who, (at, v.clone())) }
-                } else if if last.get_view(who) is .Some(b) { at >= b.0 } else { true } {
-                    last.insert(who, (at, v.clone()))
-                }
-            }
-        }
-    }
+    for part in look.hot { values_in(part, key, canon, mut last, mut first) }
     let out: Map<u32, Value> = Map.new()
     for (who, (_, v)) in move first.into_entries() { out.insert(who, move v) }
     for (who, (_, v)) in move last.into_entries() { if v.is_null() { let _ = out.remove(who) } else { out.insert(who, move v) } }
     out
+}
+
+priv fn values_in(part: Part, key: str, canon: [u32], mut last: Map<u32, (i64, Value)>, mut first: Map<u32, (i64, Value)>) {
+    // What each value says about this property. Taking it away and setting it to null both leave nothing.
+    let says: Vec<Vec<Option<Value>>> = [[]]
+    let any = false
+    for c in 1..4u64 {
+        let values: Vec<Option<Value>> = [.None]
+        for code in 1..part.cols[c].values() + 1 {
+            let json = part.cols[c].entry(code)[1..]
+            let v: Option<Value> = if c == 3 { if json_has(json, key) { .Some(.Null) } else { .None } } else { json_key(json, key) }
+            if c == 2 && v is .Some(x) && x.is_null() { v = .None }
+            if v is .Some(_) { any = true }
+            values.push(v)
+        }
+        says.push(values)
+    }
+    if !any { return }
+    for r in 0..part.rows {
+        if part.cols[0].codes[r] == 0 { continue }
+        // Of one event, `$set` counts before `$unset`.
+        for c in 1..4u64 {
+            if part.cols[c].codes.len() == 0 { continue }
+            let .Some(v) = says[c][part.cols[c].codes[r].to_u64()] else { continue }
+            let id = part.cols[0].numbers[part.cols[0].codes[r].to_u64() - 1]
+            let who = if id.to_u64() < canon.len() { canon[id.to_u64()] } else { id }
+            let at = part.time(r)
+            if c == 2 {
+                if if first.get_view(who) is .Some(b) { at < b.0 } else { true } { first.insert(who, (at, v.clone())) }
+            } else if if last.get_view(who) is .Some(b) { at >= b.0 } else { true } {
+                last.insert(who, (at, v.clone()))
+            }
+        }
+    }
 }
 
 /// Whether a list of names in JSON has this one.
@@ -656,6 +679,13 @@ pub fn Plan.in_time(p: Plan, part: Part) -> Vec<u16> {
     let b = if part.max_ts < p.to { part.rows } else { part.row_at(p.to) }
     let sel: Vec<u16> = Vec.with_capacity(b - std.num.min(a, b))
     for r in a..b { sel.push(r.to_u16()) }
+    if p.below is .Some((time, id)) && sel.len() > 0 && part.time(b - 1) == time {
+        // They are at the end, because rows are in the order of their time.
+        let from = b
+        while from > a && part.time(from - 1) == time { from -= 1 }
+        sel.truncate(from - a)
+        for r in from..b { if std.bytes.cmp(part.uuids.view_range(r * 16, r * 16 + 16), id) == .Less { sel.push(r.to_u16()) } }
+    }
     sel
 }
 
@@ -1428,6 +1458,8 @@ priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Ans
     // same order, so a list can go on where it stopped.
     let by_id = p.order.len() == 2 && p.order[0].0 is .Field(.Time) && p.order[0].1 && p.order[1].0 is .Field(.Uuid) && p.order[1].1
     let newest_first = by_id || p.order.len() == 0 || (p.order.len() == 1 && p.order[0].0 is .Field(.Time) && p.order[0].1)
+    // The clock on the wall shows the same hour twice in autumn. Sorted by milliseconds, that hour is in order too.
+    for i in 0..p.order.len() { if p.order[i].0 is .Field(.Time) { p.order[i].0 = .Field(.Millis) } }
     let rows: Vec<(Vec<Value>, Vec<Value>)> = []
     let down: Vec<bool> = if newest_first && !by_id { [true] } else { [o.1 for o in p.order] }
     let hot: Vec<Part> = look.hot
@@ -1439,7 +1471,7 @@ priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Ans
         let is_hot = at < hot.len()
         let max_ts = if is_hot { hot[at].max_ts } else { plans[at - hot.len()].max_ts }
         // Older parts can't have anything newer than what is there already.
-        if newest_first && rows.len() > need && rows[need].1[0] is .Time(oldest) && !is_hot && p.world.zone.local(max_ts) < oldest { break }
+        if newest_first && rows.len() > need && rows[need].1[0] is .Num(oldest) && !is_hot && max_ts.to_f64() < oldest { break }
         let loaded: Vec<Part> = []
         if !is_hot { loaded.push(plans[at - hot.len()].load(Extras { times: true, uuids: p.extras.uuids }) catch { e => fail AskError.Disk(e) }) }
         if is_hot { p.pick_rows(hot[at], newest_first, by_id, need, own, mut rows) } else { p.pick_rows(loaded[0], newest_first, by_id, need, own, mut rows) }
@@ -1461,7 +1493,7 @@ priv fn Plan.pick_rows(p: Plan, part: Part, newest_first: bool, by_id: bool, nee
     if newest_first && sel.len() > need + 1 { sel = if by_id { newest_rows(part, sel, need + 1) } else { sel[sel.len() - need - 1..].to_vec() } }
     if sel.len() == 0 { return }
     let lanes: Vec<Lane> = [if it.expr is .Prop(_) { Lane {} } else { p.lane(part, it.expr, sel) } for it in p.items]
-    let by: Vec<Lane> = if newest_first && !by_id { [p.lane(part, .Field(.Time), sel)] } else { [p.lane(part, o.0, sel) for o in p.order] }
+    let by: Vec<Lane> = if newest_first && !by_id { [p.lane(part, .Field(.Millis), sel)] } else { [p.lane(part, o.0, sel) for o in p.order] }
     for r in sel {
         let row: Vec<Value> = []
         for i in 0..lanes.len() {

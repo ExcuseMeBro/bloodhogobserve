@@ -361,7 +361,7 @@ priv fn names_of(text: str) -> Vec<str> {
     let list: Option<Vec<str>> = try {
         let c = std.json.Cursor.new(text)
         let out: Vec<str> = []
-        while c.next_elem()? is .Some(e) { out.push(e.as_str()?) }
+        while c.next_elem()? is .Some(e) { out.push(json_value(e)?.show()) }
         out
     }
     list ?? [text.clone()]
@@ -707,7 +707,8 @@ priv fn sql_value(c: std.json.Cursor) -> str fails { std.json.Bad } {
         return "(${if all.len() == 0 { "NULL" } else { std.text.join(all, ", ") }})"
     }
     let v = json_value(c)?
-    if v is .Num(_) | .Bool(_) { v.show() } else if v.is_null() { "NULL" } else { quote(v.show()) }
+    // A minus sign behind another one would start a comment.
+    if v is .Num(x) && x < 0.0 { "(${v.show()})" } else if v is .Num(_) | .Bool(_) { v.show() } else if v.is_null() { "NULL" } else { quote(v.show()) }
 }
 
 /// Puts every value in the place of its name between braces. It reads the SQL only once, so a value can't bring in the

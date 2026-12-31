@@ -246,7 +246,12 @@ pub fn as_time(v: Value, w: World) -> Option<i64> {
     match v {
         .Time(t) | .Day(t) => .Some(w.zone.utc(t))
         .Num(x) => .Some(round_off(if x < 100_000_000_000.0 { x * 1000.0 } else { x }, FAR))
-        .Text(s) => if wall_time(s, w) is .Some(local) { .Some(w.zone.utc(local)) } else { .None }
+        // With a zone in it, a time is exact, also in the hour that the clock shows twice.
+        .Text(s) => match read_date(std.bytes.trim_ascii(std.bytes.of_str(s))) {
+            .Some((ms, true)) => .Some(ms)
+            .Some((ms, false)) => .Some(w.zone.utc(ms))
+            .None => .None
+        }
         _ => .None
     }
 }
