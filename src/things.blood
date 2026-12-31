@@ -248,7 +248,9 @@ pub fn cant_write() -> http.Response { problem(503, "server_error", "error", "Th
 
 /// Adds something, or says what is wrong with it.
 pub fn make_thing(mut s: Settings, kind: str, sent: Fields, now: i64) -> Result<u64, str> {
-    let f = sent.clone()
+    // Somebody can send what PostHog's API gave them. Its numbers and dates are of another place.
+    let f = Fields {}
+    for (k, v) in sent.all { if !is_one_of(SET_BY_US, k) { f.set(k, v) } }
     if check_thing(kind, mut f, s, 0) is .Some(why) { return .Err(why.clone()) }
     if kind == "experiment" { if make_flag_for(mut s, mut f, now) is .Some(why) { return .Err(why.clone()) } }
     let id = s.add_thing(kind, f, now)
@@ -369,4 +371,4 @@ pub fn action_answer(req: http.Request, ask: Ask, kind: str, id: str, what: str)
 }
 
 /// Fields that nobody else can change.
-const SET_BY_US: [str; 10] = ["id", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag", "targeting_flag"]
+const SET_BY_US: [str; 12] = ["id", "pk", "internal_targeting_flag", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag", "targeting_flag"]

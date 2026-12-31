@@ -135,11 +135,22 @@ test "agents" {
             n += 1
             assert t.field("inputSchema")?.str_or("type", "")? == "object"
         }
-        assert n == 5
+        assert n == 9
         let call_tool = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"sql\",\"arguments\":{\"query\":\"SELECT event, sum(properties.amount) AS s FROM events GROUP BY event\"}}}"
         assert body_of(http.call(.Post, "/mcp", me, call_tool)).contains("event | s\\npaid | 5\"}],\"isError\":false")
         assert body_of(http.call(.Post, "/mcp", me, call_tool.replace("SELECT", "SELEKT"))).contains("\"isError\":true")
-        for t in ["properties", "errors"] { assert body_of(http.call(.Post, "/mcp", me, "{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":{}}}")).contains("\"isError\":false") }
+        for t in ["properties", "errors", "flags", "experiments", "surveys"] { assert body_of(http.call(.Post, "/mcp", me, "{\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"$t\",\"arguments\":{}}}")).contains("\"isError\":false") }
+        for (args, wrong, says) in [
+            ("{\"key\":\"new-form\",\"share\":10,\"variants\":[\"a\",\"b\",\"c\"]}", false, "new-form is on. Who gets it: 10% of everybody.")
+            ("{\"key\":\"new-form\",\"on\":false,\"name\":\"Later\"}", false, "new-form is off.")
+            ("{\"key\":\"new-form\",\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\"}],\"rollout_percentage\":100}]}}", false, "Everybody whose plan is pro.")
+            ("{\"key\":\"not a key\"}", true, "A key has letters")
+            ("{}", true, "")
+        ] {
+            let r = body_of(http.call(.Post, "/mcp", me, "{\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"set_flag\",\"arguments\":$args}}"))
+            assert r.contains("\"isError\":$wrong") && r.contains(says)
+        }
+        assert Desk.read().of_kind("flag").len() == 1 && Desk.read().of_kind("flag")[0].1.text("name") == "Later"
         let add = "{\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"add_chart\",\"arguments\":{\"title\":\"T\",\"kind\":\"number\",\"query\":\"SELECT count() FROM events\"}}}"
         assert body_of(http.call(.Post, "/mcp", me, add)).contains("on the dashboard now") && Desk.read().charts.len() == 1
         let api = body_of(http.call(.Post, "/api/projects/1/query/", me, "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event, count() FROM events GROUP BY event\"}}"))

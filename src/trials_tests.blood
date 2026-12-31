@@ -28,14 +28,17 @@ test "flags, cohorts, experiments and surveys over the API" {
         assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p12\"}")).contains("\"flags\":{}")
         assert get_json("$api/feature_flags/?search=RED", s.key).contains("\"count\":1") && get_json("$api/feature_flags/?active=true", s.key).contains("\"count\":0")
         for bad in ["{\"key\":\"red\"}", "{\"key\":\"a b\"}", "{\"key\":\"v\",\"filters\":{\"groups\":[],\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":60},{\"key\":\"b\",\"rollout_percentage\":60}]}}}"] { assert http.call(.Post, "$api/feature_flags/", me, bad).status == 400 }
+        // What PostHog's API says about a flag can be sent as it is, and gets a number of our own.
+        let theirs = body_of(http.call(.Post, "$api/feature_flags/", me, "{\"id\":98765,\"key\":\"theirs\",\"name\":\"\",\"version\":7,\"created_by\":{\"id\":3,\"first_name\":\"Mina\"},\"created_at\":\"2025-01-01T00:00:00Z\",\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":30,\"aggregation_group_type_index\":null}],\"payloads\":{},\"multivariate\":null},\"experiment_set\":[5],\"status\":\"STALE\"}"))
+        assert theirs.contains("\"id\":3,") && !theirs.contains("98765") && theirs.contains("\"created_by\":null") && theirs.contains("\"version\":1") && theirs.contains("\"experiment_set\":[]") && http.call(.Delete, "$api/feature_flags/3/", me).status == 204
         assert http.call(.Delete, "$api/feature_flags/2/", me).status == 204 && http.call(.Get, "$api/feature_flags/2/", me).status == 404 && http.call(.Delete, "$api/feature_flags/2/", me).status == 404
 
         // An experiment: draft, running, and what people did after they saw a variant.
         let made = body_of(http.call(.Post, "$api/experiments/", me, "{\"name\":\"Short\",\"feature_flag_key\":\"short\",\"metrics\":[{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\"}]}]}"))
-        assert made.contains("\"id\":4,") && made.contains("\"status\":\"draft\"") && made.contains("\"key\":\"short\"")
+        assert made.contains("\"id\":5,") && made.contains("\"status\":\"draft\"") && made.contains("\"key\":\"short\"")
         assert !body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p1\"}")).contains("\"short\":{\"key\":\"short\",\"enabled\":true")
-        assert http.call(.Post, "$api/experiments/4/end/", me, "{}").status == 400
-        assert body_of(http.call(.Post, "$api/experiments/4/launch/", me, "{}")).contains("\"status\":\"running\"") && http.call(.Post, "$api/experiments/4/launch/", me, "{}").status == 400
+        assert http.call(.Post, "$api/experiments/5/end/", me, "{}").status == 400
+        assert body_of(http.call(.Post, "$api/experiments/5/launch/", me, "{}")).contains("\"status\":\"running\"") && http.call(.Post, "$api/experiments/5/launch/", me, "{}").status == 400
         assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p1\"}")).contains("\"short\":{\"key\":\"short\",\"enabled\":true")
         std.sys.Clock.Test.advance(std.time.seconds(60))
         for i in 0..200u64 {
@@ -48,12 +51,12 @@ test "flags, cohorts, experiments and surveys over the API" {
         }
         assert http.call(.Post, "/e/", "", sent(s.token, "$$feature_flag_called", "q5", "\"$$feature_flag\":\"short\",\"$$feature_flag_response\":\"control\"")).status == 200
         std.sys.Clock.Test.advance(std.time.seconds(5))
-        let r = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"ExperimentQuery\",\"experiment_id\":4,\"metric\":{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\"}]}}}"))
+        let r = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"ExperimentQuery\",\"experiment_id\":5,\"metric\":{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\"}]}}}"))
         assert r.contains("\"baseline\":{\"key\":\"control\",\"number_of_samples\":100,\"sum\":19,") && r.contains("\"key\":\"test\",\"number_of_samples\":99,\"sum\":33,") && r.contains("\"excluded_multiple_variants\":1") && r.contains("\"significant\":true")
-        let sums = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"ExperimentQuery\",\"experiment_id\":4,\"metric\":{\"kind\":\"ExperimentMetric\",\"metric_type\":\"mean\",\"source\":{\"kind\":\"EventsNode\",\"event\":\"paid\",\"math\":\"sum\",\"math_property\":\"amount\"}}}}"))
+        let sums = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"ExperimentQuery\",\"experiment_id\":5,\"metric\":{\"kind\":\"ExperimentMetric\",\"metric_type\":\"mean\",\"source\":{\"kind\":\"EventsNode\",\"event\":\"paid\",\"math\":\"sum\",\"math_property\":\"amount\"}}}}"))
         assert sums.contains("\"key\":\"control\",\"number_of_samples\":100,\"sum\":38,\"sum_squares\":76") && sums.contains("\"sum\":66,\"sum_squares\":132")
-        assert body_of(http.call(.Post, "$api/experiments/4/ship_variant/", me, "{\"variant_key\":\"test\",\"conclusion\":\"won\"}")).contains("\"conclusion\":\"won\"")
-        assert get_json("$api/experiments/4/", s.key).contains("\"status\":\"stopped\"") && get_json("$api/feature_flags/3/", s.key).contains("\"key\":\"test\",\"name\":\"\",\"rollout_percentage\":100")
+        assert body_of(http.call(.Post, "$api/experiments/5/ship_variant/", me, "{\"variant_key\":\"test\",\"conclusion\":\"won\"}")).contains("\"conclusion\":\"won\"")
+        assert get_json("$api/experiments/5/", s.key).contains("\"status\":\"stopped\"") && get_json("$api/feature_flags/4/", s.key).contains("\"key\":\"test\",\"name\":\"\",\"rollout_percentage\":100")
         for bad in ["{\"name\":\"x\"}", "{\"name\":\"x\",\"feature_flag_key\":\"short\"}", "{\"name\":\"x\",\"feature_flag_key\":\"y\",\"metrics\":[{\"metric_type\":\"ratio\",\"series\":[{\"event\":\"a\"}]}]}", "{\"name\":\"x\",\"feature_flag_key\":\"not a key\"}"] { assert http.call(.Post, "$api/experiments/", me, bad).status == 400 }
 
         // A survey: posthog-js gets it while it runs, and the answers are counted once, however often they are sent.
@@ -63,7 +66,7 @@ test "flags, cohorts, experiments and surveys over the API" {
         assert id.len() == 36 && body_of(http.call(.Get, sdk)) == "{\"surveys\":[]}" && http.call(.Get, "/api/surveys/?token=phc_wrong").status == 401
         assert http.call(.Post, "$api/surveys/$id/launch/", me, "{}").status == 200
         let shown = body_of(http.call(.Get, sdk))
-        assert shown.contains("\"id\":\"$id\"") && shown.contains("\"targeting_flag_key\":\"survey-targeting-5\"") && !shown.contains("created_at")
+        assert shown.contains("\"id\":\"$id\"") && shown.contains("\"targeting_flag_key\":\"survey-targeting-6\"") && !shown.contains("created_at")
         let ids = [(Fields.read(q) ?? Fields {}).text("id") for q in list_of((Fields.read(survey) ?? Fields {}).raw("questions"))]
         let base = "\"$$survey_id\":\"$id\""
         for i in 0..4u64 { assert http.call(.Post, "/e/", "", sent(s.token, "survey shown", "a$i", base)).status == 200 }

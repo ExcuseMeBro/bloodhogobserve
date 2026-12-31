@@ -138,9 +138,14 @@ priv fn say_who(filters: Fields, s: Settings) -> str {
     for raw in list_of(filters.raw("groups")) {
         let g = Fields.read(raw) ?? Fields {}
         let share = g.num("rollout_percentage") ?? 100.0
-        let all = [say_condition(Fields.read(p) ?? Fields {}, s) for p in list_of(g.raw("properties"))]
+        let where_in: Vec<str> = []
+        let traits: Vec<str> = []
+        for raw in list_of(g.raw("properties")) {
+            let p = Fields.read(raw) ?? Fields {}
+            if p.text("type") == "cohort" { where_in.push(say_condition(p, s)) } else if p.text("type") == "flag" { traits.push("flag ${plain(p.raw("key"))} is ${plain(p.raw("value"))}") } else { traits.push(say_condition(p, s)) }
+        }
         let people = if filters.num("aggregation_group_type_index") is .Some(i) { "every ${s.groups.get_cloned(round_off(i, FAR).to_u64()) ?? "group"}" } else { "everybody" }
-        out.push("${if share >= 100.0 { "" } else { "${show_num(share)}% of " }}$people${if all.len() > 0 { " with ${std.text.join(all, " and ")}" } else { "" }}")
+        out.push("${if share >= 100.0 { "" } else { "${show_num(share)}% of " }}$people${if where_in.len() > 0 { " ${std.text.join(where_in, " and ")}" } else { "" }}${if traits.len() > 0 { " whose ${std.text.join(traits, " and ")}" } else { "" }}")
     }
     if out.len() == 0 { return "Nobody" }
     capital(std.text.join(out, ", or "))
@@ -213,7 +218,7 @@ pub fn flag_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response need
             let (key, share): (str, f64) = if i < variants.len() { variants[i].clone() } else { ("", 0.0) }
             rows.push("<div class=\"cond\"><input name=\"v_key\" value=\"${esc(key)}\" placeholder=\"${if i == 0 { "control" } else { "Variant" }}\" aria-label=\"Variant\"><input name=\"v_share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${if key.len() > 0 { show_num(share) } else { "" }}\" placeholder=\"%\" aria-label=\"Percent\"><input name=\"v_payload\" value=\"${esc(payload_text(payloads.raw(key)))}\" placeholder=\"Value as JSON\" aria-label=\"Value as JSON\"></div>")
         }
-        body = "<fieldset><legend>Who gets it</legend><div class=\"line\"><input name=\"share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${show_num(g.num("rollout_percentage") ?? 100.0)}\" aria-label=\"Percent\" size=\"5\"> % of <select name=\"cohort\" aria-label=\"Cohort\">${choices(cohorts, cohort)}</select> with</div>${trait_rows(traits)}</fieldset><fieldset><legend>Variants</legend><p class=\"soft\">Leave this empty for a flag that is on or off.</p>$rows</fieldset>${if variants.len() == 0 { "<label class=\"field\">A value for the app, as JSON<input name=\"payload\" value=\"${esc(payload_text(payloads.raw("true")))}\" placeholder=\"{&quot;color&quot;: &quot;red&quot;}\"></label>" } else { "" }}<input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}"
+        body = "<fieldset><legend>Who gets it</legend><div class=\"line\"><input name=\"share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${show_num(g.num("rollout_percentage") ?? 100.0)}\" aria-label=\"Percent\" size=\"5\"> % of <select name=\"cohort\" aria-label=\"Cohort\">${choices(cohorts, cohort)}</select> whose</div>${trait_rows(traits)}</fieldset><fieldset><legend>Variants</legend><p class=\"soft\">Leave this empty for a flag that is on or off.</p>$rows</fieldset>${if variants.len() == 0 { "<label class=\"field\">A value for the app, as JSON<input name=\"payload\" value=\"${esc(payload_text(payloads.raw("true")))}\" placeholder=\"{&quot;color&quot;: &quot;red&quot;}\"></label>" } else { "" }}<input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}"
     } else {
         body = "<label class=\"field\">Who gets it, as PostHog writes it<textarea name=\"filters\" spellcheck=\"false\">${esc(spread_json(filters.json(), 0))}</textarea></label>"
     }

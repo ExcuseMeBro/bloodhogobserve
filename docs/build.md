@@ -14,6 +14,10 @@ sh bench/try.sh ./bloodstat          # start, count, stop, start again
 python3 bench/odd.py ./bloodstat     # requests that no SDK would send
 python3 bench/crash.py ./bloodstat 4 # kill it while events pour in, and count them
 node bench/parity.mjs ./bloodstat    # the table in the README, with PostHog's own SDKs. Needs Chrome
+node bench/flags.mjs ./bloodstat     # who gets a flag, against posthog-node
+node bench/costs.mjs ./bloodstat     # what AI calls cost, against PostHog's own code
+python3 bench/chances.py ./bloodstat  # experiments, against PostHog's own statistics
+python3 bench/insights.py ./bloodstat # trends, funnels and retention, against plain Python
 ```
 
 All of this also runs after every change, on Linux and on a Mac.
@@ -26,7 +30,7 @@ The style, the scripts and the player are in [`web`](../web). After a change, pu
 cd tools && npm install && node assets.mjs
 ```
 
-That is also how a new version of posthog-js gets in.
+That is also how a new version of posthog-js gets in. `node prices.mjs` before it fetches the prices of AI models, and `node pictures.mjs ../bloodstat` takes the pictures for these docs.
 
 ## The film
 

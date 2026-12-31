@@ -74,6 +74,7 @@ You can break an import off and start it again, and files can overlap: events th
 
 ## Things to know
 
-- **What Bloodstat doesn't have** stops working when you switch, such as feature flags and surveys. Apps that ask for flags get an empty list. [All differences](api.md#differences-from-posthog)
+- **Flags, cohorts, experiments and surveys** don't come along by themselves. Make them before you switch, or apps get no flags. You can send what PostHog's API gives you for one to the same address of Bloodstat. A flag with the same key and the same rules then goes to the same people.
+- **What Bloodstat doesn't have** stops working when you switch. [All differences](api.md#differences-from-posthog)
 - **Settings from PostHog's website** don't come along. What people type is hidden in recordings, unless you change that in the SDK.
 - **Places** come from the time zone of the browser, because Bloodstat doesn't look up IP addresses.

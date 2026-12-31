@@ -33,7 +33,7 @@ pub fn ai_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.F
     }
     let top = "<div class=\"top\"><h1>AI</h1><div class=\"chips\">$chips</div>${range_tabs("/ai", s.name, rest)}</div>"
     if calls == 0.0 {
-        let none = if rest.len() > 0 || s.name != "all" && count_in(table("SELECT count() FROM events WHERE $AI_CALL", ask.now), 0, 0) > 0.0 { "<p class=\"soft\">No calls in this period</p>" } else { "<div class=\"stack\" style=\"max-width:640px\"><p>Here you see what your app's calls to AI models cost. Let PostHog's library wrap the client that you use, with your token and address from Set up:</p><pre>import { OpenAI } from '@posthog/ai'\nimport { PostHog } from 'posthog-node'\n\nconst posthog = new PostHog('${esc(Desk.read().token)}', { host: '${esc(ask.home)}' })\nconst openai = new OpenAI({ apiKey, posthog })</pre><p class=\"soft\">It does the same for Anthropic, Gemini, LangChain and the Vercel AI SDK, and in Python.</p></div>" }
+        let none = if rest.len() > 0 || s.name != "all" && count_in(table("SELECT count() FROM events WHERE $AI_CALL", ask.now), 0, 0) > 0.0 { "<p class=\"soft\">No calls in this period</p>" } else { "<div class=\"stack\" style=\"max-width:640px\"><p>Here you see what your app's calls to AI models cost. Let PostHog's library wrap the client that you use:</p><pre>import OpenAI from 'openai'\nimport { PostHog } from 'posthog-node'\nimport { wrapOpenAI } from '@posthog/ai/openai'\n\nconst posthog = new PostHog('${esc(Desk.read().token)}', { host: '${esc(ask.home)}' })\nconst openai = wrapOpenAI(new OpenAI({ apiKey }), { posthog })</pre><p class=\"soft\">There is one for Anthropic, Gemini, LangChain and the Vercel AI SDK too, and for Python.</p></div>" }
         return page("AI", "/ai", "$top$none")
     }
     let unknown = count_in(sum, 0, 6)
@@ -88,6 +88,12 @@ priv fn words_of(raw: str) -> str {
     raw.clone()
 }
 
+/// What an error says. PostHog's library sends it as text with JSON in it, and the whole stack.
+priv fn error_of(raw: str) -> str {
+    let inside = Fields.read(plain(raw)) ?? Fields.read(raw) ?? return words_of(raw)
+    if inside.text("message").len() > 0 { inside.text("message") } else { words_of(raw) }
+}
+
 /// What went in and what came out, as people and models take turns.
 priv fn turns(raw: str, who: str) -> str {
     if raw.len() == 0 || raw == "null" { return "" }
@@ -131,7 +137,7 @@ pub fn trace_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replay
         let failed = plain(f.raw("$$ai_is_error")) == "true"
         let input = f.raw(if f.has("$$ai_input") { "$$ai_input" } else { "$$ai_input_state" })
         let output = f.raw(if f.has("$$ai_output_choices") { "$$ai_output_choices" } else { "$$ai_output_state" })
-        out.push("<section><header><h2>${esc(name)}</h2><span class=\"soft\">${std.text.join(facts, ", ")} &nbsp;<a href=\"/event?id=${cell(a, i, 6).show()}&at=${show_num((count_in(a, i, 5) / 1000.0).trunc())}\">All of it</a></span></header>${turns(input, "user")}${turns(output, "assistant")}${if failed { "<p class=\"wrong\">${esc(clip(words_of(f.raw("$$ai_error")), 2000))}</p>" } else { "" }}</section>")
+        out.push("<section><header><h2>${esc(name)}</h2><span class=\"soft\">${std.text.join(facts, ", ")} &nbsp;<a href=\"/event?id=${cell(a, i, 6).show()}&at=${show_num((count_in(a, i, 5) / 1000.0).trunc())}\">All of it</a></span></header>${turns(input, "user")}${turns(output, "assistant")}${if failed { "<p class=\"wrong\">${esc(clip(error_of(f.raw("$$ai_error")), 2000))}</p>" } else { "" }}</section>")
     }
     let who = cell(a, 0, 3).show()
     let session = cell(a, 0, 4).show()

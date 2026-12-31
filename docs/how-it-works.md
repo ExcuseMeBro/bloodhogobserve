@@ -19,7 +19,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 | `replays` | Recordings, one file for each visit |
 | `heat` | Where people clicked, moved and scrolled, one file for each day |
 | `maps` | Source maps, one file for each script |
-| `settings.json` | Your token, your key, your charts, and which errors are dealt with |
+| `settings.json` | Your token, your key, your charts, flags, cohorts, experiments and surveys, and which errors are dealt with |
 | `seed`, `lock` | For Bloodstat itself: how it numbers people, and that the folder is in use |
 
 ## Where to start in the code
@@ -31,6 +31,9 @@ The code is in [`src`](../src), about 13,000 lines with its tests.
 - [`engine.blood`](../src/engine.blood) answers questions.
 - [`heat.blood`](../src/heat.blood) keeps where people click, and [`heat.js`](../web/heat.js) draws it.
 - [`maps.blood`](../src/maps.blood) and [`sourcemap.blood`](../src/sourcemap.blood) give errors the developer's own names.
+- [`insights.blood`](../src/insights.blood) works out trends, funnels and retention.
+- [`flags.blood`](../src/flags.blood) decides who gets a flag, and [`experiments.blood`](../src/experiments.blood) what came of it.
+- [`prices.blood`](../src/prices.blood) works out what calls to AI models cost.
 - [`told.blood`](../src/told.blood) knows what your app told about people and groups.
 - [`api.blood`](../src/api.blood) speaks PostHog's API.
 - [`pages.blood`](../src/pages.blood) draws the dashboard.

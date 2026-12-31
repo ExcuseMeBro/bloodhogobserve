@@ -28,7 +28,8 @@ The SQL is the part of PostHog's HogQL that questions about events need:
 
 - **Tables:** `events`, `sessions` and `persons`. A question can also read from another one: `FROM (SELECT …)`.
 - **Properties:** `properties.$browser`, `properties.basket.size`, and `person.properties.plan`.
-- **Functions:** about a hundred, such as `countIf`, `uniq`, `argMax`, `quantile(0.9)(x)`, `toStartOfDay`, `dateDiff` and `now() - INTERVAL 7 DAY`.
+- **Functions:** about a hundred, such as `countIf`, `uniq`, `argMax`, `quantile(0.9)(x)`, `windowFunnel(3600)(timestamp, …)`, `toStartOfDay`, `dateDiff` and `now() - INTERVAL 7 DAY`.
+- **People:** `person_id IN COHORT 'Regulars'`, and `person_id IN (SELECT person_id FROM events WHERE …)`.
 - **Values:** `{"query": "… WHERE event = {name}", "values": {"name": "order paid"}}` puts a value in safely. A list goes with `IN {names}`.
 
 ## Addresses
@@ -37,7 +38,7 @@ All of them start with `/api/projects/1/`.
 
 | Address | What you can do | What you can ask with |
 | --- | --- | --- |
-| `query/` | Ask in SQL (`POST`) | |
+| `query/` | Ask (`POST`) with a `HogQLQuery`, `TrendsQuery`, `FunnelsQuery`, `RetentionQuery` or `ExperimentQuery` | |
 | `events/`, `events/{id}/` | Read | `event`, `distinct_id`, `person_id`, `after`, `before`, `properties`, `where`, `include_person` |
 | `persons/`, `persons/{id}/` | Read | `distinct_id`, `email`, `search`, `properties` |
 | `groups/`, `groups/find`, `groups_types/` | Read | `group_type_index`, `group_key`, `search` |
@@ -45,6 +46,12 @@ All of them start with `/api/projects/1/`.
 | `heatmaps/`, and `/api/heatmap/` | Read [where people click](heatmaps.md#the-api) | `type`, `url_exact`, `url_pattern`, `date_from`, `date_to`, `viewport_width_min`, `viewport_width_max`, `aggregation` |
 | `error_tracking/issues/`, `error_tracking/issues/{id}/` | Read, and change the `status` to `active`, `resolved` or `suppressed` (`PATCH`) | |
 | `error_tracking/symbol_sets/bulk_check_upload` and what else PostHog's tools need | [Send source maps](source-maps.md) (`POST`) | |
+| `feature_flags/`, `feature_flags/{id}/` | Read, make (`POST`), change (`PATCH`), delete (`DELETE`) | `search`, `key`, `active` |
+| `feature_flags/{key}/remote_config/`, `feature_flags/local_evaluation/` | Read, as server SDKs do | |
+| `cohorts/`, `cohorts/{id}/`, `cohorts/{id}/persons/` | The same as flags, and read who is in one | `search` |
+| `experiments/`, `experiments/{id}/` | The same as flags. `launch/`, `pause/`, `resume/`, `end/`, `ship_variant/`, `archive/`, `unarchive/` and `reset/` behind it do what they say (`POST`) | `search` |
+| `surveys/`, `surveys/{id}/` | The same as flags. `launch/` and `stop/` behind it do what they say (`POST`) | `search` |
+| `surveys/{id}/stats/`, `surveys/{id}/responses/`, `surveys/responses_count/` | Read what people answered | `date_from`, `date_to`, `include_per_question_stats`, `since`, `until` |
 | `insights/`, `insights/{id}/` | Read, make (`POST`), change (`PATCH`), delete (`DELETE`) | `search` |
 | `dashboards/`, `dashboards/1/` | Read, with the numbers of every chart | |
 | `event_definitions/`, `property_definitions/` | Read | `search` |
@@ -59,11 +66,12 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 
 ## Differences from PostHog
 
-- **Not in Bloodstat:** feature flags (apps that ask get an empty list), experiments, surveys, funnels, retention, cohorts, actions, logs, alerts and the data warehouse.
+- **Not in Bloodstat:** actions, logs, alerts, workflows and the data warehouse.
 - **Not yet:** deleting one person. With `--keep`, everything older than some days is deleted.
-- **One of each:** one project, one key and one dashboard. The key reads everything, and has no scopes.
-- **Charts are SQL.** `query/` and `insights/` take `HogQLQuery`, also inside a `DataVisualizationNode`. Other kinds, such as `TrendsQuery`, are refused with a reason.
-- **Less SQL:** there are no joins, no `WITH`, and no `IN (SELECT …)`.
-- **AI events** are kept with everything your app sends. The costs are only there if your app sends them, because Bloodstat has no price list.
+- **One of each:** one project, one key and one dashboard. The key reads and changes everything, and has no scopes.
+- **Less SQL:** there are no joins and no `WITH`.
+- **Fewer kinds of questions.** A `TrendsQuery` splits by one property, a `FunnelsQuery` counts steps in their order, and an `ExperimentQuery` compares funnels and means. What Bloodstat can't answer, it refuses with a reason.
+- **Flags, cohorts, experiments and surveys** keep every field that you send. Fields that Bloodstat doesn't know do nothing. [What isn't there](flags.md#things-to-know)
+- **The costs of AI calls** come from PostHog's price list, but sound and pictures count [at the price of text](ai-costs.md#things-to-know).
 - **No IP addresses.** Bloodstat doesn't note them or look them up. `$ip` and `$geoip_country_code` are only there if your app or an import sends them. `$timezone` says roughly where somebody is.
 - **What Bloodstat doesn't know is `null`,** such as `active_seconds` of a recording and `assignee` of an error.
