@@ -10,7 +10,7 @@
 
 [![Watch the film: Bloodstat, in blood](docs/play.jpg)](https://ogentoai.github.io/bloodstat/)
 
-> Find out where it bleeds, and stop it. [Connect your agent](docs/agents.md) and ask:
+> Find out where it bleeds, and stop it. [Connect your agent](docs/ai-agents.md) and ask:
 
 - "Which error hits the most people this week? Fix it."
 - "Where do people leave before they pay, and why?"
@@ -72,31 +72,31 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 
 | PostHog feature | Bloodstat |
 | --- | --- |
-| Custom events | 🩸 Supported |
-| Pageviews | 🩸 Supported |
-| Autocapture (clicks, link clicks, input changes, form submits, rage clicks) | 🩸 Supported |
-| Identifying people | 🩸 Supported |
-| Aliases | 🩸 Supported |
-| Person profiles | 🩸 Supported |
-| Groups | 🩸 Supported |
-| Session replay | 🩸 Supported |
-| Console logs in replays | 🩸 Supported |
-| Error tracking | 🩸 Supported |
-| Exception autocapture | 🩸 Supported |
-| Web vitals | 🩸 Supported |
-| AI events | 🩸 Supported |
-| Dashboards | 🩸 Supported |
-| HogQL on events | 🩸 Supported |
-| HogQL on sessions | 🩸 Supported |
-| Agent tools (MCP) | 🩸 Supported |
-| Query API | 🩸 Supported |
-| Events API | 🩸 Supported |
-| Persons API | 🩸 Supported |
-| Groups API | 🩸 Supported |
-| Error tracking API | 🩸 Supported |
-| Session recordings API | 🩸 Supported |
-| Dashboards and insights API | 🩸 Supported |
-| Personal API keys | 🩸 Supported |
+| Custom events | 🩸&nbsp;Supported |
+| Pageviews | 🩸&nbsp;Supported |
+| Autocapture (clicks, link clicks, input changes, form submits, rage clicks) | 🩸&nbsp;Supported |
+| Identifying people | 🩸&nbsp;Supported |
+| Aliases | 🩸&nbsp;Supported |
+| Person profiles | 🩸&nbsp;Supported |
+| Groups | 🩸&nbsp;Supported |
+| Session replay | 🩸&nbsp;Supported |
+| Console logs in replays | 🩸&nbsp;Supported |
+| Error tracking | 🩸&nbsp;Supported |
+| Exception autocapture | 🩸&nbsp;Supported |
+| Web vitals | 🩸&nbsp;Supported |
+| AI events | 🩸&nbsp;Supported |
+| Dashboards | 🩸&nbsp;Supported |
+| HogQL on events | 🩸&nbsp;Supported |
+| HogQL on sessions | 🩸&nbsp;Supported |
+| Agent tools (MCP) | 🩸&nbsp;Supported |
+| Query API | 🩸&nbsp;Supported |
+| Events API | 🩸&nbsp;Supported |
+| Persons API | 🩸&nbsp;Supported |
+| Groups API | 🩸&nbsp;Supported |
+| Error tracking API | 🩸&nbsp;Supported |
+| Session recordings API | 🩸&nbsp;Supported |
+| Dashboards and insights API | 🩸&nbsp;Supported |
+| Personal API keys | 🩸&nbsp;Supported |
 | Source maps | Not yet |
 | Feature flags, experiments, surveys, funnels, cohorts, heatmaps | Not in Bloodstat |
 
@@ -104,9 +104,10 @@ Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API ref
 
 ## Docs
 
+- [Look around](docs/tour.md)
 - [Run Bloodstat on a server](docs/server.md)
 - [Switch from PostHog step by step](docs/switch.md)
-- [Connect an AI agent](docs/agents.md)
+- [Connect an AI agent](docs/ai-agents.md)
 - [Use SQL and the API](docs/api.md)
 - [See how Bloodstat works](docs/how-it-works.md)
 - [Build Bloodstat yourself](docs/build.md)

@@ -27,10 +27,12 @@ const clock = ms => { const s = Math.max(0, Math.round(ms / 1000)); return Math.
 
 const events = await load(stage.dataset.file);
 // What the page wrote to its console stands between the other moments.
-const list = document.querySelector('.moments'), plain = s => { try { const v = JSON.parse(s); return typeof v === 'string' ? v : s; } catch { return String(s); } };
+const list = document.querySelector('.moments'), errors = [...list.querySelectorAll('[data-bad] .soft')].map(e => e.textContent).filter(Boolean), plain = s => { try { const v = JSON.parse(s); return typeof v === 'string' ? v : s; } catch { return String(s); } };
 for (const e of events.filter(e => e.type === 6 && e.data?.plugin === 'rrweb/console@1').slice(0, 500)) {
   const { level, payload } = e.data.payload ?? {}, b = document.createElement('button'), code = document.createElement('code');
   b.dataset.at = e.timestamp; code.textContent = [payload ?? []].flat().map(plain).join(' ').slice(0, 400);
+  // The browser also writes down an error that nobody caught. That one is in the list already.
+  if (code.textContent.startsWith('Uncaught ') && errors.some(e => code.textContent.includes(e))) continue;
   if (level === 'error') { b.dataset.bad = 1; code.className = 'bad'; }
   b.append(document.createElement('time'), code);
   list.insertBefore(b, [...list.children].find(x => +x.dataset.at > e.timestamp) ?? null);
