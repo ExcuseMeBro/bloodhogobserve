@@ -14,7 +14,7 @@ if (posthog.isFeatureEnabled("new-checkout")) showNewCheckout();
 - **Variants:** a flag can have several answers, which you read with `posthog.getFeatureFlag("button")`.
 - **Values:** each answer can bring JSON along, for `posthog.getFeatureFlagPayload("button")`.
 - **Always the same answer:** somebody who gets a flag today also gets it tomorrow. It is the answer that PostHog would give for the same key and the same rules.
-- **From PostHog's API:** `ensure_experience_continuity` keeps the answer when somebody signs in, `evaluation_runtime` keeps a flag to browsers or to servers, and `bucketing_identifier` can choose by device instead of by person.
+- **From PostHog's API:** `ensure_experience_continuity` keeps the answer when somebody signs in, `evaluation_runtime` keeps a flag to browsers or to servers, `evaluation_contexts` to parts of your app, and `bucketing_identifier` can choose by device instead of by person. A flag can also need another flag.
 
 What the form can't show, such as two groups of conditions, you can write there as PostHog's JSON.
 
@@ -48,7 +48,7 @@ Each answer leads to the person who gave it and, if there is one, to the recordi
 
 ## How we know that it's the same as PostHog
 
-- [`flags.mjs`](../bench/flags.mjs) lets PostHog's own server SDK decide 172,000 times by itself, for 86 flags with every kind of condition that it knows. Bloodstat gave the same answer each time.
+- [`flags.mjs`](../bench/flags.mjs) lets PostHog's own server SDK decide 200,000 times by itself, for 100 flags with every kind of condition that it knows. Bloodstat gave the same answer each time.
 - [`chances.py`](../bench/chances.py) makes 60 experiments. Bloodstat and PostHog's own statistics came to the same numbers for all of them.
 - [`parity.mjs`](../bench/parity.mjs) makes a flag, an experiment and a survey, uses them in a real browser, and checks what came of it.
 

@@ -44,6 +44,8 @@ pub struct Settings {
     pub solved: Vec<Solved> = []
     /// Issues that nobody wants to hear about.
     pub ignored: Vec<str> = []
+    /// The time zone of this server, as in `Europe/Amsterdam`, or nothing if it has no name.
+    pub zone: str = ""
     /// The types of groups, such as `company`. Their places here are their numbers in the API.
     pub groups: Vec<str> = []
     /// Flags, cohorts, experiments and surveys, and the highest number that one of them ever had.
@@ -57,6 +59,10 @@ pub shareable service Desk {
     fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError }
     /// The id that counts for a person and a flag: the one from before, or this one from now on.
     fn keep(flag: str, person: str, id: str) -> str
+    /// Who is on the list of a fixed cohort: one id of everybody.
+    fn list(cohort: u64) -> Vec<str>
+    /// Takes people off such a list, and puts others on it.
+    fn change_list(cohort: u64, off: Vec<str>, on: Vec<str>) fails { std.sys.IoError }
 }
 
 /// Changes the settings. If somebody else was faster, `f` gets what they made of it, so nothing gets lost.
@@ -151,9 +157,17 @@ priv fn read_kept(dir: str) -> Shared<Mutex<Remembered>> needs { std.sys.Fs } fa
     std.sync.Shared.new_mutex<Remembered>(move k)
 }
 
+/// Fixed lists can be long, so each has a file of its own, with an id on every line.
+priv fn fixed_list(dir: str, cohort: u64) -> Vec<str> needs { std.sys.Fs } {
+    let path = "$dir/lists/$cohort"
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    [plain(line) for line in std.text.from_utf8_lossy(bytes ?? []).lines() if line.len() > 0]
+}
+
 pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let settings: Shared<Mutex<Settings>> = open_desk(dir)?
     let kept: Shared<Mutex<Remembered>> = read_kept(dir)?
+    let lists: Shared<Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
 
     fn read() -> Settings { std.sync.Shared.with_mutex(settings, { s => s.clone() }) }
     fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError } {
@@ -164,6 +178,29 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
                 mine
             }
             if r == .Ok(true) { now = s.clone() }
+            r
+        })
+        // With a cohort goes its list.
+        if done == .Ok(true) { for t in was.things { if t.kind == "cohort" && !s.things.any({ x => x.id == t.id }) { std.sys.Fs.remove("$dir/lists/${t.id}") ?? () } } }
+        done?
+    }
+    fn list(cohort: u64) -> Vec<str> { fixed_list(dir, cohort) }
+    fn change_list(cohort: u64, off: Vec<str>, on: Vec<str>) fails { std.sys.IoError } {
+        let done = std.sync.Shared.with_mutex(lists, { mut n =>
+            n += 1
+            let r: Result<(), std.sys.IoError> = try {
+                let gone: Set<str> = Set.new()
+                for x in off { let _ = gone.insert(x.clone()) }
+                let out = std.bytes.Bytes.new()
+                let have: Set<str> = Set.new()
+                for list in [fixed_list(dir, cohort), on.clone()] {
+                    for x in list { if !gone.contains(x) && have.insert(x.clone()) { out.push_str("${std.json.encode(x)}\n") } }
+                    // Somebody who is taken off can be put on again under another id.
+                    gone = Set.new()
+                }
+                std.sys.Fs.make_dir_all("$dir/lists")?
+                std.sys.Fs.write_atomic("$dir/lists/$cohort", std.bytes.Bytes.into_str_lossy(move out))?
+            }
             r
         })
         done?
@@ -187,6 +224,8 @@ pub layer Desk.Look(move dir: str): Desk needs { std.sys.Fs } fails { std.sys.Io
     fn read() -> Settings { settings.clone() }
     fn swap(_was: Settings, _s: Settings) -> bool fails { std.sys.IoError } { fail std.sys.IoError { path: "settings.json", kind: .Invalid } }
     fn keep(_flag: str, _person: str, id: str) -> str { id.clone() }
+    fn list(cohort: u64) -> Vec<str> { fixed_list(dir, cohort) }
+    fn change_list(_cohort: u64, _off: Vec<str>, _on: Vec<str>) fails { std.sys.IoError } { fail std.sys.IoError { path: "lists", kind: .Invalid } }
 }
 
 priv fn look_at_desk(dir: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {

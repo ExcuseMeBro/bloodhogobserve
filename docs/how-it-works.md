@@ -21,6 +21,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 | `maps` | Source maps, one file for each script |
 | `settings.json` | Your token, your key, your charts, and which errors are dealt with |
 | `things.json` | Your flags, cohorts, experiments and surveys |
+| `lists` | Who is in a fixed cohort, one file for each |
 | `flags.kept` | What somebody was called before they signed in, for flags that stay the same |
 | `seed`, `lock` | For Bloodstat itself: how it numbers people, and that the folder is in use |
 

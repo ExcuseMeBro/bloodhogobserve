@@ -32,11 +32,15 @@ flags['two-steps'] = { groups: [{ properties: [{ key: 'three-ways', type: 'flag'
 await fetch(home + '/batch/', { method: 'POST', body: JSON.stringify({ api_key: token, batch: [{ event: '$groupidentify', distinct_id: 'x', properties: { $group_type: 'company', $group_key: 'c1', $group_set: { size: 10 } } }] }) }); await api('groups_types/');
 flags['company-50'] = { aggregation_group_type_index: 0, groups: [{ properties: [], rollout_percentage: 50 }], multivariate: { variants: [{ key: 'x', rollout_percentage: 50 }, { key: 'y', rollout_percentage: 50 }] } };
 flags['company-big'] = { aggregation_group_type_index: 0, groups: [{ properties: [{ key: 'size', type: 'group', group_type_index: 0, operator: 'gt', value: 5 }], rollout_percentage: 100 }] };
+// A condition for people in a flag for companies, a long row of flags that need each other, and days that begin where the server is.
+flags['company-or-person'] = { aggregation_group_type_index: 0, groups: [{ properties: [], rollout_percentage: 20 }, { properties: [person('plan', 'exact', 'pro')], rollout_percentage: 60, aggregation_group_type_index: null }], multivariate: { variants: [{ key: 'x', rollout_percentage: 50 }, { key: 'y', rollout_percentage: 50 }] } };
+for (let i = 0; i < 9; i++) flags['row-' + i] = { groups: [{ properties: i ? [{ key: 'row-' + (i - 1), type: 'flag', operator: 'flag_evaluates_to', value: true }] : [], rollout_percentage: 95 }] };
+for (const [i, [op, v]] of [['is_date_after', '2026-06-01'], ['is_date_before', '2026-06-01 03:30:00'], ['is_date_after', '2026-06-01T02:00:00Z'], ['is_date_before', '2026-01-15']].entries()) flags['moment-' + i] = { groups: [{ properties: [person('moment', op, v)], rollout_percentage: 100 }] };
 flags['early'] = { early_exit: true, groups: [{ properties: [person('plan', 'exact', 'pro')], rollout_percentage: 30 }, { properties: [], rollout_percentage: 100 }] };
 for (const [key, filters] of Object.entries(flags).sort(([a], [b]) => (a === 'three-steps') - (b === 'three-steps'))) { const r = await api('feature_flags/', { key, name: '', filters }); if (r.id) continue; if (JSON.stringify(filters).includes('([')) delete flags[key]; else console.log('NOT MADE', key, r); }
 const node = new PostHog(token, { host: home, personalApiKey: 'k', featureFlagsPollingInterval: 1e6 }); node.on('error', e => console.log('error', String(e))); await node.reloadFeatureFlags();
 let same = 0, bad = []; const plans = ['pro', 'free', 'team', 'Premium', ''], cities = ['München', 'MÜNCHEN', 'łódź', 'Hoorn', 'ŁÓDŹ', 'Unna'], started = Date.now();
-const props_of = i => ({ plan: plans[i % 5], n: i % 9, since: `${2025 + (i % 5 > 0)}-${String(i % 12 + 1).padStart(2, '0')}-10`, vip: i % 2 === 0, city: cities[i % 6], version: `${i % 7 === 3 ? 'v' : ''}${i % 3}.${i % 5}.${i % 4}` });
+const props_of = i => ({ plan: plans[i % 5], n: i % 9, since: `${2025 + (i % 5 > 0)}-${String(i % 12 + 1).padStart(2, '0')}-10`, vip: i % 2 === 0, moment: `2026-0${i % 2 ? 6 : 1}-${i % 2 ? '01' : '15'}T0${i % 8}:00:00${i % 3 ? 'Z' : ''}`, city: cities[i % 6], version: `${i % 7 === 3 ? 'v' : ''}${i % 3}.${i % 5}.${i % 4}` });
 // Of every fifth person the server knows the properties already, and the app doesn't say them again.
 const known = Array.from({ length: 400 }, (_, i) => i * 5); await fetch(home + '/batch/', { method: 'POST', body: JSON.stringify({ api_key: token, batch: known.map(i => ({ event: '$identify', distinct_id: `person_${i}`, properties: { $set: props_of(i) } })) }) }); await wait(4500);
 await Promise.all(Array.from({ length: 8 }, async (_, w) => { for (let i = w; i < 2000; i += 8) {
@@ -46,5 +50,12 @@ await Promise.all(Array.from({ length: 8 }, async (_, w) => { for (let i = w; i 
   for (const key of Object.keys(flags)) { const f = mine.flags[key], a = f.enabled ? f.variant ?? true : false, b = theirs[key] ?? '?'; if (hard.has(key) && b === '?') continue; if (a === b) same++; else bad.push([key, id, a, b, JSON.stringify(props)]); }
 } }));
 console.log(`${same} the same, ${bad.length} different, in ${Date.now() - started} ms`); for (const b of bad.slice(0, 12)) console.log('FAIL ' + b.join(' | '));
+// Flags for some parts of an app only.
+const made = await api('feature_flags/', { key: 'docs-only', filters: { groups: [{ properties: [], rollout_percentage: 100 }] }, evaluation_contexts: ['docs'] });
+for (const parts of [undefined, ['docs', 'x'], ['app']]) {
+  const part = new PostHog(token, { host: home, personalApiKey: 'k', featureFlagsPollingInterval: 1e6, evaluationContexts: parts }); await part.reloadFeatureFlags();
+  const mine = (await (await fetch(home + '/flags/?v=2', { method: 'POST', body: JSON.stringify({ token, distinct_id: 'x', evaluation_contexts: parts }) })).json()).flags['docs-only']?.enabled, theirs = (await part.getAllFlags('x', { onlyEvaluateLocally: true }))['docs-only'];
+  if (!made.id || mine !== theirs) { bad.push('parts'); console.log('FAIL', parts, mine, theirs); } await part.shutdown();
+}
 const payload = await node.getFeatureFlagPayload('three-ways', 'person_1', 'red'); if (payload?.color !== 'red') bad.push(['payload', payload]);
 await node.shutdown(); server.kill(); await wait(300); fs.rmSync(dir, { recursive: true }); process.exit(bad.length ? 1 : 0);

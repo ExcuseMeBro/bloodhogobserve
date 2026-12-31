@@ -6,6 +6,19 @@ const SIGNS: [str; 23] = [
     "gt", "gte", "lt", "lte", "between", "not_between", "is_set", "is_not_set", "is_date_before", "is_date_after", "is_date_exact",
 ]
 
+/// What a condition can have in it, in PostHog's words. Another name is a typing mistake, and leaving it out would answer
+/// another question.
+pub const IN_A_CONDITION: str = "key value operator type negation label cohort_name group_type_index group_key_names dependency_chain bytecode bytecode_error conditionHash"
+const IN_A_DEED: str = "key value type event_type time_value time_interval negation operator operator_value seq_time_interval seq_time_value seq_event seq_event_type total_periods min_periods event_filters explicit_datetime explicit_datetime_to label bytecode bytecode_error conditionHash"
+pub const IN_AN_EVENT: str = "kind event name custom_name math math_property math_property_type math_property_revenue_currency math_hogql math_group_type_index math_multiplier properties fixedProperties limit orderBy optionalInFunnel response version id type order uuid index"
+
+/// The first field that has a name which isn't in the list, or nothing.
+pub fn unknown_in(f: Fields, names: str) -> str {
+    let all = names.split(" ")
+    for (k, v) in f.all { if v != "null" && !all.any({ x => x == k }) { return k.clone() } }
+    ""
+}
+
 /// One condition, a list of them, or a group such as `{"type": "OR", "values": […]}`. `kind` is what a condition is about if
 /// it doesn't say so: the event or the person. `inside` is the cohort that this belongs to, or 0.
 pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
@@ -20,6 +33,8 @@ pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> 
     }
     if text == "{}" { return .Ok("1 = 1") }
     let of = if f.text("type").len() > 0 { f.text("type") } else { kind.clone() }
+    let odd = unknown_in(f, if of == "behavioral" { IN_A_DEED } else { IN_A_CONDITION })
+    if odd.len() > 0 { return .Err("I don't know $odd in a condition.") }
     let sql = match of {
         "event" | "person" => match property_sql(f, of) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
         "behavioral" => match behavior_sql(f, s, inside, depth) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
@@ -28,7 +43,7 @@ pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> 
             if id == "$inside" { return .Err("A cohort can't be inside itself.") }
             for (t, other) in s.of_kind("cohort") {
                 if "${t.id}" != id { continue }
-                return match cohort_sql(other, s, if inside == 0 { t.id } else { inside }, depth + 1) {
+                return match cohort_sql(other, s, t.id, if inside == 0 { t.id } else { inside }, depth + 1) {
                     .Ok(sql) => .Ok(if f.text("operator") == "not_in" || f.yes("negation") { "NOT ($sql)" } else { sql.clone() })
                     .Err(why) => .Err(why.clone())
                 }
@@ -100,42 +115,107 @@ priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
 }
 
 /// A date, or how long ago: `-7d`, `7d`.
-pub fn ago_sql(text: str) -> Option<str> {
+pub fn ago_sql(text: str) -> Option<str> { if When.read(text) is .Some(w) { .Some(w.exact) } else { .None } }
+
+/// A moment in SQL. PostHog begins some questions with the start of its day, and ends them with the end of that day.
+priv struct When { exact: str, start: str, next: str }
+
+priv fn When.of(exact: str, unit: str) -> When { When { exact: exact.clone(), start: match unit { "MINUTE" | "" => exact.clone(), "HOUR" => "toStartOfHour($exact)", _ => "toStartOfDay($exact)" }, next: "(toStartOfDay($exact) + INTERVAL 1 DAY)" } }
+
+priv fn When.ago(n: i64, unit: str) -> When { When.of("(now() - INTERVAL ${if unit == "QUARTER" { n * 3 } else { n }} ${if unit == "QUARTER" { "MONTH" } else { unit }})", unit) }
+
+/// Reads `2026-12-31`, `-7d`, `7d`, `dStart`, `-1mStart` and `mEnd`.
+priv fn When.read(text: str) -> Option<When> {
     let t = text.trim()
-    if read_date(std.bytes.of_str(t)) is .Some(_) { return .Some("toDateTime(${quote(t)})") }
-    let bare = if t.starts_with("-") { t[1..].clone() } else { t.clone() }
-    if bare.len() < 2 { return .None }
-    let unit = match bare.byte(bare.len() - 1) { 'h' => "HOUR", 'd' => "DAY", 'w' => "WEEK", 'm' => "MONTH", 'q' => "QUARTER", 'y' => "YEAR", _ => return .None }
-    let n: Option<u64> = try std.num.parse_u64(bare[0..bare.len() - 1])
-    if n is .Some(x) && x < 100_000 { .Some("(now() - INTERVAL ${if unit == "QUARTER" { x * 3 } else { x }} ${if unit == "QUARTER" { "MONTH" } else { unit }})") } else { .None }
+    if read_date(std.bytes.of_str(t)) is .Some(_) { return .Some(When.of("toDateTime(${quote(t)})", "")) }
+    let edge = if t.ends_with("Start") { 5u64 } else if t.ends_with("End") { 3 } else { 0 }
+    let bare = t[0..t.len() - edge].clone()
+    if bare.starts_with("-") { bare = bare[1..].clone() }
+    if bare.len() == 0 { return .None }
+    let (unit, of): (str, str) = match bare.byte(bare.len() - 1) { 'M' => ("MINUTE", "Minute"), 'h' => ("HOUR", "Hour"), 'd' => ("DAY", "Day"), 'w' => ("WEEK", "Week"), 'm' => ("MONTH", "Month"), 'q' => ("QUARTER", "Quarter"), 'y' => ("YEAR", "Year"), _ => return .None }
+    let n: Option<i64> = if bare.len() == 1 { if edge > 0 { .Some(0) } else { .None } } else { try std.num.parse_i64(bare[0..bare.len() - 1]) }
+    let x = n ?? return .None
+    if x < 0 || x >= 100_000 { return .None }
+    let w = When.ago(x, unit)
+    if edge == 0 { return .Some(w) }
+    let start = "toStartOf$of(${w.exact})"
+    .Some(if edge == 5 { When.of(start, "") } else { When.of("($start + INTERVAL ${if unit == "QUARTER" { "3 MONTH" } else { "1 $unit" }})", "") })
 }
 
-/// People who did something, as in `{"type": "behavioral", "value": "performed_event", "key": "paid", "time_value": 30, "time_interval": "day"}`.
+/// A whole number from 1, which such a condition can't do without.
+priv fn count_in_it(f: Fields, key: str) -> Result<i64, str> {
+    let n = f.num(key) ?? return .Err("Say how many in $key: a whole number from 1.")
+    if n < 1.0 || n != n.round() || n > 100_000.0 { .Err("Say how many in $key: a whole number from 1.") } else { .Ok(n.to_i64()) }
+}
+
+priv fn unit_in_it(f: Fields, key: str) -> Result<str, str> {
+    let unit = f.text(key).ascii_upper_str()
+    if is_one_of(["MINUTE", "HOUR", "DAY", "WEEK", "MONTH", "YEAR"], unit) { .Ok(unit) } else { .Err("Say in $key whether that are days, weeks, months or years.") }
+}
+
+/// How long ago something in a condition is, such as `time_value` with `time_interval`.
+priv fn ago_in_it(f: Fields, value: str, unit: str) -> Result<When, str> {
+    let n = match count_in_it(f, value) { .Ok(n) => n, .Err(why) => return .Err(why.clone()) }
+    match unit_in_it(f, unit) { .Ok(u) => .Ok(When.ago(n, u)), .Err(why) => .Err(why.clone()) }
+}
+
+/// People by what they did, as in `{"type": "behavioral", "value": "performed_event", "key": "paid", "time_value": 30, "time_interval": "day"}`.
 priv fn behavior_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
     let event = plain(f.raw("key"))
+    let what = f.text("value")
     if event.len() == 0 { return .Err("Say which event they did.") }
-    if f.text("event_type") == "actions" { return .Err("There are no actions here. Name the event.") }
-    let when = f.text("explicit_datetime")
-    let since = if when.len() > 0 { ago_sql(when) ?? return .Err("I can't read '$when' as a time.") } else {
-        let n = round_off(f.num("time_value") ?? 30.0, 100_000.0)
-        let unit = if f.text("time_interval").len() > 0 { f.text("time_interval") } else { "day" }
-        if !is_one_of(["minute", "hour", "day", "week", "month", "year"], unit) { return .Err("I don't know the time $unit.") }
-        "(now() - INTERVAL ${std.num.max(n, 0)} ${unit.ascii_upper_str()})"
+    if f.text("event_type") == "actions" || f.text("seq_event_type") == "actions" { return .Err("There are no actions here. Name the event.") }
+    let of = "event = ${quote(event)}"
+    let more = ""
+    if f.raw("event_filters").len() > 2 && f.raw("event_filters") != "null" {
+        if is_one_of(["performed_event_sequence", "restarted_performing_event", "performed_event_regularly"], what) { return .Err("I can't put conditions on the event when it is about ${what.replace("_", " ")}.") }
+        match filter_sql(f.raw("event_filters"), "event", s, inside, depth + 1) { .Ok(x) => if x != "1 = 1" { more = x }, .Err(why) => return .Err(why.clone()) }
     }
-    let more = "1 = 1"
-    if f.raw("event_filters").starts_with("[") {
-        match joined(list_of(f.raw("event_filters")), "AND", "event", s, inside, depth) { .Ok(x) => more = x, .Err(why) => return .Err(why.clone()) }
+    let with = if more.len() == 0 { of.clone() } else { "$of AND $more" }
+    let dated = f.text("explicit_datetime").len() > 0
+    if what == "performed_event_regularly" { return regular_sql(f, of) }
+    if dated && is_one_of(["restarted_performing_event", "stopped_performing_event"], what) { return .Err("Say with time_value and time_interval since when they ${what.replace("_", " ")}.") }
+    let since = if dated { When.read(f.text("explicit_datetime")) ?? return .Err("I can't read '${f.text("explicit_datetime")}' as a time.") } else { match ago_in_it(f, "time_value", "time_interval") { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) } }
+    // Whole days, as PostHog counts them. For more than once it counts from the minute.
+    let days = "timestamp >= ${since.start}"
+    let exact = "timestamp > ${since.exact}"
+    let end = ""
+    if f.text("explicit_datetime_to").len() > 0 {
+        let until = When.read(f.text("explicit_datetime_to")) ?? return .Err("I can't read '${f.text("explicit_datetime_to")}' as a time.")
+        end = " AND timestamp < ${until.next}"
+        days.push(end)
+        exact.push(" AND timestamp < ${until.exact}")
     }
-    let of = "SELECT person_id FROM events WHERE event = ${quote(event)}${if more == "1 = 1" { "" } else { " AND $more" }}"
-    .Ok(match f.text("value") {
-        "performed_event" => "person_id IN ($of AND timestamp > $since GROUP BY person_id)"
+    let who = "SELECT person_id FROM events WHERE"
+    match what {
+        "performed_event" => return .Ok("person_id IN ($who $with AND $days GROUP BY person_id)")
         "performed_event_multiple" => {
-            let n = (f.num("operator_value") ?? 1.0).to_u64()
-            let sign = match f.text("operator") { "" | "gte" => ">=", "gt" => ">", "lt" => "<", "lte" => "<=", "exact" | "eq" => "=", x => return .Err("I don't know the operator $x.") }
-            "person_id IN ($of AND timestamp > $since GROUP BY person_id HAVING count() $sign $n)"
+            let n = match count_in_it(f, "operator_value") { .Ok(n) => n, .Err(why) => return .Err(why.clone()) }
+            let sign = match f.text("operator") { "" | "exact" | "eq" => "=", "gte" => ">=", "gt" => ">", "lt" => "<", "lte" => "<=", x => return .Err("I don't know the operator $x.") }
+            return .Ok("person_id IN ($who $with AND $exact GROUP BY person_id HAVING count() $sign $n)")
         }
-        "performed_event_first_time" => "person_id IN ($of GROUP BY person_id HAVING min(timestamp) > $since)"
-        "stopped_performing_event" => "person_id IN ($of GROUP BY person_id HAVING max(timestamp) <= $since)"
-        x => return .Err("I don't know the behavior $x.")
-    })
+        "performed_event_first_time" => return .Ok("person_id IN ($who $of$end GROUP BY person_id HAVING min(timestamp) >= ${since.start}${if more.len() == 0 { "" } else { " AND min(timestamp) = minIf(timestamp, $more)" }})")
+        _ => {}
+    }
+    if !is_one_of(["performed_event_sequence", "stopped_performing_event", "restarted_performing_event"], what) { return .Err("I don't know the behavior $what.") }
+    let lately = match ago_in_it(f, "seq_time_value", "seq_time_interval") { .Ok(w) => w.clone(), .Err(why) => return .Err(why.clone()) }
+    if what == "stopped_performing_event" { return .Ok("(person_id IN ($who $with AND $days GROUP BY person_id) AND person_id NOT IN ($who $with AND timestamp >= ${lately.start} GROUP BY person_id))") }
+    // Lately again, not for the first time, and not in the time before that.
+    if what == "restarted_performing_event" { return .Ok("person_id IN ($who $of GROUP BY person_id HAVING max(timestamp) >= ${lately.start} AND min(timestamp) < ${lately.start} AND countIf(timestamp >= ${since.start} AND timestamp < ${lately.next}) = 0)") }
+    let then = plain(f.raw("seq_event"))
+    if then.len() == 0 { return .Err("Say in seq_event what they did after that.") }
+    let seconds: i64 = match f.text("seq_time_interval") { "minute" => 60, "hour" => 3600, "day" => 86_400, "week" => 604_800, "month" => 2_592_000, _ => 31_536_000 }
+    .Ok("person_id IN ($who ($of OR event = ${quote(then)}) AND $days GROUP BY person_id HAVING windowFunnel(${(f.num("seq_time_value") ?? 1.0).to_i64() * seconds})(timestamp, $of, event = ${quote(then)}) = 2)")
+}
+
+/// People who did something in most of the last days, weeks or months: so often in each, in at least `min_periods` of the last
+/// `total_periods`. The day that isn't over doesn't count.
+priv fn regular_sql(f: Fields, of: str) -> Result<str, str> {
+    let numbers: Vec<i64> = []
+    for key in ["operator_value", "min_periods", "total_periods", "time_value"] { match count_in_it(f, key) { .Ok(n) => numbers.push(n), .Err(why) => return .Err(why.clone()) } }
+    if numbers[1] > numbers[2] { return .Err("min_periods can't be more than total_periods.") }
+    let unit = match unit_in_it(f, "time_interval") { .Ok(u) => u.clone(), .Err(why) => return .Err(why.clone()) }
+    if numbers[3] != 1 || !is_one_of(["DAY", "WEEK", "MONTH"], unit) { return .Err("Something regular can be every day, every week or every month here.") }
+    let sign = match f.text("operator") { "gte" => ">=", "lte" => "<=", "exact" => "=", x => return .Err("I don't know the operator $x.") }
+    .Ok("person_id IN (SELECT person_id FROM (SELECT person_id, toStartOf${capital(unit.ascii_lower_str())}(timestamp) AS period, count() AS n FROM events WHERE $of AND timestamp >= ${When.ago(numbers[2], unit).start} AND timestamp < toStartOfDay(now()) GROUP BY person_id, period HAVING count() $sign ${numbers[0]}) GROUP BY person_id HAVING count() >= ${numbers[1]})")
 }

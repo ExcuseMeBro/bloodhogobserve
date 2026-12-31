@@ -20,7 +20,11 @@ You can also look at days or months, and choose what counts as coming, and as co
 
 ## Cohorts
 
-A cohort is a group of people who have something in common, such as everybody who paid twice in the last 30 days. It keeps itself up to date. Use one:
+A cohort is a group of people who have something in common, such as everybody who paid twice in the last 30 days. It keeps itself up to date.
+
+Over the [API](api.md) a cohort can say more: who did something for the first time, stopped, or started again, who did one thing after another, and who does something in most weeks. With `is_static` it is a fixed list, of the people that you name or of everybody who fits now.
+
+Use a cohort:
 
 - for a [flag](flags.md), and through a flag for a survey,
 - in SQL: `WHERE person_id IN COHORT 'Regulars'`,

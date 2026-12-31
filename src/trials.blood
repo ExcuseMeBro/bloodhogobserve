@@ -77,6 +77,14 @@ priv fn capital(text: str) -> str {
     "${first.ascii_upper_str()}$rest"
 }
 
+/// Something that people did, in words.
+priv fn say_deed(f: Fields) -> str {
+    let times = f.num("operator_value") ?? 1.0
+    let sign = f.text("operator")
+    let how = if f.text("value") != "performed_event_multiple" || (sign == "gte" && times <= 1.0) { "" } else { " ${match sign { "gte" => "${show_num(times)} times or more", "gt" => "more than ${show_num(times)} times", "lt" => "less than ${show_num(times)} times", "lte" => "at most ${show_num(times)} times", _ => "exactly ${show_num(times)} times" }}" }
+    "${if f.yes("negation") { "didn't do" } else { "did" }} ${event_name(plain(f.raw("key")))}$how${if f.num("time_value") is .Some(n) { " in ${show_num(n)} ${f.text("time_interval")}${if n == 1.0 { "" } else { "s" }}" } else { "" }}"
+}
+
 /// A condition in words.
 priv fn say_condition(f: Fields, s: Settings) -> str {
     match f.text("type") {
@@ -86,9 +94,9 @@ priv fn say_condition(f: Fields, s: Settings) -> str {
             "${if f.text("operator") == "not_in" || f.yes("negation") { "not in" } else { "in" }} $name"
         }
         "behavioral" => {
-            let times = f.num("operator_value") ?? 1.0
-            let many = f.text("value") == "performed_event_multiple" && times > 1.0
-            "${if f.yes("negation") { "didn't do" } else { "did" }} ${event_name(f.text("key"))}${if many { " ${show_num(times)} times or more" } else { "" }}${if f.num("time_value") is .Some(n) { " in ${show_num(n)} ${f.text("time_interval")}${if n == 1.0 { "" } else { "s" }}" } else { "" }}"
+            let what = event_name(plain(f.raw("key")))
+            let said = match f.text("value") { "performed_event" | "performed_event_multiple" => return say_deed(f), "performed_event_first_time" => "did $what for the first time", "performed_event_sequence" => "did $what and then ${event_name(plain(f.raw("seq_event")))}", "performed_event_regularly" => "did $what in ${plain(f.raw("min_periods"))} of the last ${plain(f.raw("total_periods"))} ${f.text("time_interval")}s", "stopped_performing_event" => "stopped with $what", _ => "started again with $what" }
+            if f.yes("negation") { "not somebody who $said" } else { said }
         }
         _ => {
             let how = f.text("operator")
@@ -156,9 +164,10 @@ priv fn say_who(filters: Fields, s: Settings) -> str {
         let traits: Vec<str> = []
         for raw in list_of(g.raw("properties")) {
             let p = Fields.read(raw) ?? Fields {}
-            if p.text("type") == "cohort" { where_in.push(say_condition(p, s)) } else if p.text("type") == "flag" { traits.push("flag ${plain(p.raw("key"))} is ${plain(p.raw("value"))}") } else { traits.push(say_condition(p, s)) }
+            if p.text("type") == "cohort" { where_in.push(say_condition(p, s)) } else if p.text("type") == "flag" { traits.push("flag ${if s.find_flag(plain(p.raw("key"))) is .Some(i) { s.things[i].fields().text("key") } else { plain(p.raw("key")) }} is ${plain(p.raw("value"))}") } else { traits.push(say_condition(p, s)) }
         }
-        let people = if filters.num("aggregation_group_type_index") is .Some(i) { "every ${s.groups.get_cloned(round_off(i, FAR).to_u64()) ?? "group"}" } else { "everybody" }
+        let kind = kind_of_condition(g, filters, s)
+        let people = if kind.len() > 0 { "every $kind" } else { "everybody" }
         out.push("${if share >= 100.0 { "" } else { "${show_num(share)}% of " }}$people${if where_in.len() > 0 { " ${std.text.join(where_in, " and ")}" } else { "" }}${if traits.len() > 0 { " whose ${std.text.join(traits, " and ")}" } else { "" }}")
     }
     if out.len() == 0 { return "Nobody" }
@@ -380,7 +389,10 @@ pub fn cohort_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
         every = all_of_it
         for p in all {
             let is_trait = fits_a_row(p)
-            let is_deed = p.text("type") == "behavioral" && is_one_of(["performed_event", "performed_event_multiple"], p.text("value")) && !p.has("event_filters") && !p.has("explicit_datetime") && is_one_of(["", "gte"], p.text("operator")) && is_one_of(["", "day"], p.text("time_interval")) && (p.num("time_value") ?? 30.0) <= 3650.0
+            // The form gives back the same condition, or it isn't one for the form.
+            let times = p.num("operator_value") ?? 0.0
+            let days = p.num("time_value") ?? 0.0
+            let is_deed = p.text("type") == "behavioral" && (p.text("value") == "performed_event" || (p.text("value") == "performed_event_multiple" && p.text("operator") == "gte" && times >= 2.0 && times == times.round())) && p.text("event_type") != "actions" && !says(p, "event_filters") && !says(p, "explicit_datetime") && p.text("time_interval") == "day" && days >= 1.0 && days <= 3650.0 && days == days.round()
             if is_trait { traits.push(p.clone()) } else if is_deed { deeds.push(p.clone()) } else { simple = false }
         }
     } else { simple = false }
@@ -389,7 +401,7 @@ pub fn cohort_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
         let rows = ""
         for i in 0..deeds.len() + 2 {
             let d = if i < deeds.len() { deeds[i].clone() } else { Fields {} }
-            rows.push("<div class=\"deed\"><select name=\"d_did\" aria-label=\"Did or didn't\">${choices([("yes", "Did"), ("no", "Didn't do")], if d.yes("negation") { "no" } else { "yes" })}</select><input name=\"d_event\" list=\"events\" value=\"${esc(d.text("key"))}\" placeholder=\"An event\" aria-label=\"Event\"><input name=\"d_times\" type=\"number\" min=\"1\" value=\"${show_num(d.num("operator_value") ?? 1.0)}\" aria-label=\"Times\"><span>× in</span><input name=\"d_days\" type=\"number\" min=\"1\" value=\"${show_num(d.num("time_value") ?? 30.0)}\" aria-label=\"Days\"><span>days</span></div>")
+            rows.push("<div class=\"deed\"><select name=\"d_did\" aria-label=\"Did or didn't\">${choices([("yes", "Did"), ("no", "Didn't do")], if d.yes("negation") { "no" } else { "yes" })}</select><input name=\"d_event\" list=\"events\" value=\"${esc(d.text("key"))}\" placeholder=\"An event\" aria-label=\"Event\"><input name=\"d_times\" type=\"number\" min=\"1\" value=\"${show_num(if d.text("value") == "performed_event_multiple" { d.num("operator_value") ?? 1.0 } else { 1.0 })}\" aria-label=\"Times\"><span>× in</span><input name=\"d_days\" type=\"number\" min=\"1\" value=\"${show_num(d.num("time_value") ?? 30.0)}\" aria-label=\"Days\"><span>days</span></div>")
         }
         body = "<fieldset><legend>Who is in it</legend><div class=\"line\">People for whom <select name=\"every\" aria-label=\"All or any\">${choices([("all", "all"), ("any", "any")], if every { "all" } else { "any" })}</select> of this is true</div>$rows${trait_rows(traits)}</fieldset><input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}${event_choices(ask.now)}"
     } else if fixed {

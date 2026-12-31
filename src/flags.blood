@@ -14,6 +14,8 @@ pub struct Asker {
     pub group_said: Fields = Fields {}
     /// `client` for a browser or a phone, `server`, or nothing if nobody can tell.
     pub runtime: str = ""
+    /// The parts of an app that it asks for. Flags that are only for others stay out.
+    pub contexts: Vec<str> = []
 }
 
 pub struct Verdict {
@@ -32,7 +34,22 @@ pub fn variants_of(filters: Fields) -> Vec<(str, f64)> {
     out
 }
 
-pub fn decide(f: Fields, who: Asker, s: Settings, depth: u64) -> Verdict needs { Desk, Crowd, std.sys.Clock } {
+/// What was decided for one request already, by the number of each flag, and which ones are being decided now.
+pub struct Decided { pub all: Map<u64, Verdict> = Map.new(), pub now: Vec<u64> = [] }
+
+/// Decides a flag, once for every request. If it needs itself in the end, nobody can say.
+pub fn decide(t: Thing, f: Fields, who: Asker, s: Settings, mut d: Decided) -> Option<Verdict> needs { Desk, Crowd, std.sys.Clock } {
+    if d.all.get_cloned(t.id) is .Some(v) { return .Some(v) }
+    if d.now.contains(t.id) || d.now.len() > 200 { return .None }
+    d.now.push(t.id)
+    // A flag that this app doesn't hear about is off for the others that need it.
+    let v = if is_for(f, who) { decide_one(f, who, s, mut d) } else { Verdict { why: "disabled" } }
+    d.now.truncate(d.now.len() - 1)
+    d.all.insert(t.id, v.clone())
+    .Some(v)
+}
+
+priv fn decide_one(f: Fields, who: Asker, s: Settings, mut d: Decided) -> Verdict needs { Desk, Crowd, std.sys.Clock } {
     if f.raw("active") == "false" { return Verdict { why: "disabled" } }
     let filters = Fields.read(f.raw("filters")) ?? Fields {}
     let key = f.text("key")
@@ -62,8 +79,10 @@ pub fn decide(f: Fields, who: Asker, s: Settings, depth: u64) -> Verdict needs {
     for i in 0..conditions.len() {
         let c = Fields.read(conditions[i]) ?? Fields {}
         // A condition for companies is the same for everybody in one.
-        let kind = group_kind(if c.num("aggregation_group_type_index") is .Some(_) { c } else { filters }, "aggregation_group_type_index", s)
+        let kind = kind_of_condition(c, filters, s)
         let named = variants.any({ v => v.0 == c.text("variant") })
+        // What can't be read is for nobody.
+        if !is_a(c, "rollout_percentage", "number") || !is_a(c, "properties", "list") { continue }
         let share = c.num("rollout_percentage") ?? 100.0
         let bucket = if kind.len() > 0 { plain(who.groups.raw(kind)) } else if by_device { who.device.clone() } else { own.clone() }
         if bucket.len() == 0 && (kind.len() > 0 || (by_device && (share < 100.0 || (variants.len() > 0 && !named)))) {
@@ -71,7 +90,7 @@ pub fn decide(f: Fields, who: Asker, s: Settings, depth: u64) -> Verdict needs {
             continue
         }
         let ok = true
-        for p in list_of(c.raw("properties")) { if ok && !holds(p, who, kind, s, depth) { ok = false } }
+        for p in list_of(c.raw("properties")) { if ok && !(is_true(p, who, kind, s, 0, mut d) ?? false) { ok = false } }
         if !ok {
             if verdict.why != "out_of_rollout_bound" { verdict = Verdict { index: .Some(i) } }
             continue
@@ -85,6 +104,9 @@ pub fn decide(f: Fields, who: Asker, s: Settings, depth: u64) -> Verdict needs {
     }
     verdict
 }
+
+/// The type of group that a condition of a flag is about, or nothing. It can say so itself, also that it is about a person.
+pub fn kind_of_condition(c: Fields, filters: Fields, s: Settings) -> str { group_kind(if c.has("aggregation_group_type_index") { c } else { filters }, "aggregation_group_type_index", s) }
 
 /// The type of group that a number in PostHog's conditions stands for, or nothing.
 priv fn group_kind(f: Fields, key: str, s: Settings) -> str {
@@ -103,25 +125,19 @@ priv fn variant_at(variants: Vec<(str, f64)>, at: f64) -> str {
 }
 
 /// Whether a condition is true for somebody. `kind` is the type of group that it is about, if it doesn't say so itself.
-/// What nobody can know, such as who is in a cohort that is gone, isn't true, whichever way it is asked.
-priv fn holds(raw: str, who: Asker, kind: str, s: Settings, depth: u64) -> bool needs { Desk, Crowd, std.sys.Clock } { is_true(raw, who, kind, s, depth) ?? false }
-
-priv fn is_true(raw: str, who: Asker, kind: str, s: Settings, depth: u64) -> Option<bool> needs { Desk, Crowd, std.sys.Clock } {
+/// Nothing if nobody can know, such as who is in a cohort that is gone. Then it isn't true, whichever way it is asked.
+priv fn is_true(raw: str, who: Asker, kind: str, s: Settings, depth: u64, mut d: Decided) -> Option<bool> needs { Desk, Crowd, std.sys.Clock } {
     let f = Fields.read(raw)?
     let not = f.yes("negation") || f.text("operator") == "not_in"
     if f.text("type") == "cohort" {
         let id: u64 = std.num.parse_u64(plain(f.raw("value"))) ?? 0
-        return .Some(in_cohort(id, who, s, depth)? != not)
+        return .Some(in_cohort(id, who, s, depth, mut d)? != not)
     }
     if f.text("type") == "flag" {
-        if depth > 4 { return .None }
-        for (t, other) in s.of_kind("flag") {
-            if "${t.id}" != plain(f.raw("key")) && other.text("key") != plain(f.raw("key")) { continue }
-            let v = decide(other, who, s, depth + 1)
-            let want = plain(f.raw("value"))
-            return .Some(match want { "true" => v.on, "false" => !v.on, _ => v.on && v.variant == want })
-        }
-        return .None
+        let i = s.find_flag(plain(f.raw("key")))?
+        let v = decide(s.things[i], s.things[i].fields(), who, s, mut d)?
+        let want = plain(f.raw("value"))
+        return .Some(match want { "true" => v.on, "false" => !v.on, _ => v.on && v.variant == want })
     }
     let key = f.text("key")
     let about = about_group(f, kind, s)
@@ -136,7 +152,7 @@ priv fn is_true(raw: str, who: Asker, kind: str, s: Settings, depth: u64) -> Opt
         v = trait_said("$$$now_key", who)
         if v.is_null() { v = trait_said(now_key, who) }
     }
-    .Some(fits(v, f, now_ms()) != f.yes("negation"))
+    .Some(fits(v, f) != f.yes("negation"))
 }
 
 priv fn value_in(raw: str) -> Value {
@@ -157,13 +173,13 @@ pub fn about_group(f: Fields, kind: str, s: Settings) -> str { if f.text("type")
 
 /// Whether somebody is in a cohort, or nothing if there is no such cohort. If it is only about properties, what the request
 /// says counts too.
-priv fn in_cohort(id: u64, who: Asker, s: Settings, depth: u64) -> Option<bool> needs { Desk, Crowd, std.sys.Clock } {
+priv fn in_cohort(id: u64, who: Asker, s: Settings, depth: u64, mut d: Decided) -> Option<bool> needs { Desk, Crowd, std.sys.Clock } {
     if depth > 4 { return .None }
     let i = s.find_thing("cohort", "$id")?
     let f = s.things[i].fields()
     if f.yes("deleted") { return .None }
     let group = (Fields.read(f.raw("filters")) ?? Fields {}).raw("properties")
-    if is_plain_cohort(f) { return holds_group(group, who, s, depth + 1) }
+    if is_plain_cohort(f) { return holds_group(group, who, s, depth + 1, mut d) }
     .Some(if who.person is .Some(n) { Crowd.is_in(id, n) } else { false })
 }
 
@@ -177,12 +193,12 @@ priv fn only_properties(raw: str) -> bool {
     all.len() > 0 && all.all({ x => only_properties(x) })
 }
 
-priv fn holds_group(raw: str, who: Asker, s: Settings, depth: u64) -> Option<bool> needs { Desk, Crowd, std.sys.Clock } {
+priv fn holds_group(raw: str, who: Asker, s: Settings, depth: u64, mut d: Decided) -> Option<bool> needs { Desk, Crowd, std.sys.Clock } {
     let f = Fields.read(raw)?
-    if !f.has("values") { return is_true(raw, who, "", s, depth) }
+    if !f.has("values") { return is_true(raw, who, "", s, depth, mut d) }
     let any = f.text("type").ascii_upper_str() == "OR"
     let out = !any
-    for x in list_of(f.raw("values")) { if holds_group(x, who, s, depth)? == any { out = any } }
+    for x in list_of(f.raw("values")) { if holds_group(x, who, s, depth, mut d)? == any { out = any } }
     .Some(out)
 }
 
@@ -198,7 +214,7 @@ priv fn says_yes(raw: str) -> bool {
 }
 
 /// Whether a value fits a condition, by the rules of PostHog's server for flags.
-pub fn fits(v: Value, f: Fields, now: i64) -> bool {
+pub fn fits(v: Value, f: Fields) -> bool needs { std.sys.Clock } {
     let sign = if f.text("operator").len() > 0 { f.text("operator") } else { "exact" }
     if sign == "is_set" { return !v.is_null() }
     if sign == "is_not_set" { return v.is_null() }
@@ -234,13 +250,25 @@ pub fn fits(v: Value, f: Fields, now: i64) -> bool {
         }
         "gt" | "gte" | "lt" | "lte" => if number is .Some(x) && first is .Some(y) { match sign { "gt" => x > y, "gte" => x >= y, "lt" => x < y, _ => x <= y } } else { false }
         "is_date_before" | "is_date_after" | "is_date_exact" => {
-            let at = moment(if number is .Some(x) { iso(round_off(if x.abs() < 100_000_000_000.0 { x * 1000.0 } else { x }, FAR)) } else { text }, now)
-            let than = moment(if want.len() == 0 { "" } else { ago_text(want[0]) }, now)
+            let at: Option<i64> = if number is .Some(x) { .Some(round_off(if x.abs() < 100_000_000_000.0 { x * 1000.0 } else { x }, FAR)) } else { here_and_now(text) }
+            let than = here_and_now(if want.len() == 0 { "" } else { ago_text(want[0]) })
             if at is .Some(a) && than is .Some(b) { match sign { "is_date_before" => a < b, "is_date_after" => a > b, _ => a == b } } else { false }
         }
         _ => if sign.starts_with("semver_") && want.len() > 0 { version_fits(text, want[0], sign[7..].clone()) } else { false }
     }
 }
+
+/// The moment that a text is about: a date, or how long ago. Without a zone in it, it is what the clock says where this
+/// server is.
+priv fn here_and_now(text: str) -> Option<i64> needs { std.sys.Clock } {
+    if read_date(std.bytes.of_str(text.trim())) is .Some((ms, zoned)) { return .Some(if zoned { ms } else { utc_of(ms) }) }
+    if !text.starts_with("-") { return .None }
+    let now = now_ms()
+    .Some(utc_of(moment(text, now + offset_at(now))?))
+}
+
+/// When a clock here says this. Near the night in which the clock changes, one more look is needed.
+priv fn utc_of(local: i64) -> i64 needs { std.sys.Clock } { local - offset_at(local - offset_at(local)) }
 
 /// `7d` means the same as `-7d`.
 priv fn ago_text(s: str) -> str {
@@ -383,6 +411,7 @@ pub fn asker_of(body: str, agent: str, site: bool) -> Asker needs { Store, Peopl
         groups: Fields.read(b.raw(if b.has("groups") { "groups" } else { "$$groups" })) ?? Fields {}
         group_said: Fields.read(b.raw(if b.has("group_properties") { "group_properties" } else { "$$group_properties" })) ?? Fields {}
         runtime: runtime_of(b.text("evaluation_runtime").ascii_lower_str(), agent, site)
+        contexts: [plain(x) for x in list_of(b.raw(if b.has("evaluation_contexts") { "evaluation_contexts" } else { "evaluation_environments" }))]
     }
 }
 
@@ -401,10 +430,13 @@ priv fn runtime_of(says: str, agent: str, site: bool) -> str {
     if site { "client" } else { "" }
 }
 
-/// Whether a flag is for the place where this request comes from. A flag that is only for servers doesn't go to browsers.
-priv fn is_for(f: Fields, runtime: str) -> bool {
+/// Whether a flag is for whoever asks. A flag that is only for servers doesn't go to browsers, and one for some parts of an
+/// app not to the others.
+priv fn is_for(f: Fields, who: Asker) -> bool {
     let only = f.text("evaluation_runtime").ascii_lower_str()
-    (only != "client" && only != "server") || runtime == "all" || only == runtime
+    if (only == "client" || only == "server") && who.runtime != "all" && only != who.runtime { return false }
+    let parts = [plain(x) for x in list_of(f.raw(if f.has("evaluation_contexts") { "evaluation_contexts" } else { "evaluation_tags" }))]
+    parts.len() == 0 || who.contexts.len() == 0 || parts.any({ x => who.contexts.contains(x) })
 }
 
 /// The forms that flags go out in: the newest one with reasons, and the ones of older SDKs.
@@ -419,10 +451,11 @@ pub fn flags_json(s: Settings, who: Asker, only: Vec<str>, form: FlagForm) -> st
     let names: Vec<str> = []
     let all = s.of_kind("flag")
     all.append_cloned(survey_flags(s))
+    let d = Decided {}
     for (t, f) in all {
         let key = f.text("key")
-        if f.raw("active") == "false" || (only.len() > 0 && !only.contains(key)) || !is_for(f, who.runtime) { continue }
-        let v = decide(f, who, s, 0)
+        if f.raw("active") == "false" || (only.len() > 0 && !only.contains(key)) || !is_for(f, who) { continue }
+        let v = decide(t, f, who, s, mut d) ?? Verdict {}
         let filters = Fields.read(f.raw("filters")) ?? Fields {}
         let payload = if v.on { payload_of(filters, v.variant) } else { "" }
         let tests = s.of_kind("experiment").any({ x => x.1.text("feature_flag_key") == key })
@@ -489,20 +522,36 @@ priv fn with_chains(raw: str, s: Settings) -> str {
 
 /// Puts a flag in the chain, after all flags that it needs, and gives its key. Nothing if it isn't there or needs itself.
 priv fn add_chain(name: str, s: Settings, above: Vec<str>, mut chain: Vec<str>) -> Option<str> {
-    for (t, f) in s.of_kind("flag") {
-        let key = f.text("key")
-        if "${t.id}" != name && key != name { continue }
-        if above.contains(key) || above.len() > 20 { return .None }
-        if chain.contains(key) { return .Some(key) }
-        let path = above.clone()
-        path.push(key.clone())
-        for g in list_of((Fields.read(f.raw("filters")) ?? Fields {}).raw("groups")) { for raw in list_of((Fields.read(g) ?? Fields {}).raw("properties")) {
-            let p = Fields.read(raw) ?? Fields {}
-            if p.text("type") == "flag" { let _ = add_chain(plain(p.raw("key")), s, path, mut chain)? }
-        } }
-        chain.push(key.clone())
-        return .Some(key)
-    }
+    let f = s.things[s.find_flag(name)?].fields()
+    let key = f.text("key")
+    if above.contains(key) || above.len() > 200 { return .None }
+    if chain.contains(key) { return .Some(key) }
+    let path = above.clone()
+    path.push(key.clone())
+    for x in needed_flags(f.raw("filters")) { let _ = add_chain(x, s, path, mut chain)? }
+    chain.push(key.clone())
+    .Some(key)
+}
+
+/// The flags that the conditions of a flag are about, by number or by key.
+priv fn needed_flags(filters: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in list_of((Fields.read(filters) ?? Fields {}).raw("groups")) { for raw in list_of((Fields.read(g) ?? Fields {}).raw("properties")) {
+        let p = Fields.read(raw) ?? Fields {}
+        if p.text("type") == "flag" { out.push(plain(p.raw("key"))) }
+    } }
+    out
+}
+
+/// The flags in between, if a flag needs `own` in the end. Then they would wait for each other forever.
+priv fn circle(name: str, s: Settings, own: u64, above: Vec<str>) -> Option<Vec<str>> {
+    let i = s.find_flag(name)?
+    let f = s.things[i].fields()
+    if s.things[i].id == own { return .Some(above.clone()) }
+    if above.contains(f.text("key")) || above.len() > 200 { return .None }
+    let path = above.clone()
+    path.push(f.text("key"))
+    for x in needed_flags(f.raw("filters")) { if circle(x, s, own, path) is .Some(all) { return .Some(all.clone()) } }
     .None
 }
 
@@ -510,7 +559,7 @@ priv fn add_chain(name: str, s: Settings, above: Vec<str>, mut chain: Vec<str>) 
 pub fn definitions_json(s: Settings) -> str {
     let flags: Vec<str> = []
     for (t, f) in s.of_kind("flag") {
-        flags.push("{\"id\":${t.id},\"team_id\":1,\"name\":${js(f.text("name"))},\"key\":${js(f.text("key"))},\"filters\":${with_chains(f.raw("filters"), s)},\"deleted\":false,\"active\":${f.raw("active") != "false"},\"ensure_experience_continuity\":${f.yes("ensure_experience_continuity")},\"version\":${if f.raw("version").len() > 0 { f.raw("version") } else { "1" }},\"evaluation_runtime\":${if f.has("evaluation_runtime") { f.raw("evaluation_runtime") } else { "\"all\"" }},\"bucketing_identifier\":${if f.has("bucketing_identifier") { f.raw("bucketing_identifier") } else { "\"distinct_id\"" }}}")
+        flags.push("{\"id\":${t.id},\"team_id\":1,\"name\":${js(f.text("name"))},\"key\":${js(f.text("key"))},\"filters\":${with_chains(f.raw("filters"), s)},\"deleted\":false,\"active\":${f.raw("active") != "false"},\"ensure_experience_continuity\":${f.yes("ensure_experience_continuity")},\"version\":${if f.raw("version").len() > 0 { f.raw("version") } else { "1" }},\"evaluation_runtime\":${if f.has("evaluation_runtime") { f.raw("evaluation_runtime") } else { "\"all\"" }},\"bucketing_identifier\":${if f.has("bucketing_identifier") { f.raw("bucketing_identifier") } else { "\"distinct_id\"" }},\"evaluation_contexts\":${if f.raw("evaluation_contexts").starts_with("[") { f.raw("evaluation_contexts") } else if f.raw("evaluation_tags").starts_with("[") { f.raw("evaluation_tags") } else { "[]" }}}")
     }
     let cohorts: Vec<str> = []
     // A fixed list, SQL, and what people did only this server knows. Without those cohorts, SDKs ask it.
@@ -519,11 +568,28 @@ pub fn definitions_json(s: Settings) -> str {
         if is_plain_cohort(f) { cohorts.push("\"${t.id}\":${filters.raw("properties")}") }
     }
     let types = std.text.join(["\"$i\":${js(s.groups[i])}" for i in 0..s.groups.len()], ",")
-    "{\"flags\":[${std.text.join(flags, ",")}],\"group_type_mapping\":{$types},\"cohorts\":{${std.text.join(cohorts, ",")}}}"
+    "{${if s.zone.len() > 0 { "\"timezone\":${js(s.zone)}," } else { "" }}\"flags\":[${std.text.join(flags, ",")}],\"group_type_mapping\":{$types},\"cohorts\":{${std.text.join(cohorts, ",")}}}"
 }
 
 // ---------------------------------------------------------------------------------------------------------
 // Making them
+
+/// Whether a field is what it should be: `object`, `list`, `text`, `number` or `yes or no`. It can also be left out.
+pub fn is_a(f: Fields, key: str, kind: str) -> bool {
+    let raw = f.raw(key).trim()
+    if raw.len() == 0 || raw == "null" { return true }
+    match raw.byte(0) { '{' => kind == "object", '[' => kind == "list", '"' => kind == "text", 't' | 'f' => kind == "yes or no", _ => kind == "number" }
+}
+
+/// Says which field isn't what it should be. A flag with a mistake in it is refused, because it could be for everybody.
+priv fn wrong_kind(f: Fields, list: Vec<(str, str)>) -> Option<str> {
+    for (key, kind) in list { if !is_a(f, key, kind) { return .Some(match kind { "number" => "$key has to be a number.", "text" => "$key has to be text.", "yes or no" => "$key has to be true or false.", "list" => "$key has to be a list.", _ => "$key has to be a JSON object." }) } }
+    .None
+}
+
+/// What PostHog can have in the conditions of a flag, in one of their groups, and in a variant.
+const IN_FILTERS: str = "groups multivariate payloads aggregation_group_type_index feature_enrollment holdout holdout_groups super_groups early_exit"
+const IN_A_GROUP: str = "properties rollout_percentage variant aggregation_group_type_index description sort_key users_affected"
 
 /// Says what is wrong with a flag. Its conditions are only looked at if somebody just sent them, so a flag can always be turned off.
 pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<str> {
@@ -531,20 +597,53 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     if key.len() == 0 || key.len() > 400 || !std.bytes.of_str(key).all({ b => b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '-' || b == '_' }) { return .Some("A key has letters, digits, - and _, and nothing else.") }
     for (t, other) in s.of_kind("flag") { if t.id != id && other.text("key") == key { return .Some("There is already a feature flag with this key.") } }
     // `"false"` as text is false too.
-    for name in ["active", "archived", "deleted", "ensure_experience_continuity"] { if f.has(name) && is_yes_or_no(f.raw(name)) { f.set(name, if says_yes(f.raw(name)) { "true" } else { "false" }) } }
+    for name in ["active", "archived", "deleted", "ensure_experience_continuity"] { if f.has(name) && f.raw(name) != "[]" && is_yes_or_no(f.raw(name)) { f.set(name, if says_yes(f.raw(name)) { "true" } else { "false" }) } }
+    if wrong_kind(f, [("active", "yes or no"), ("archived", "yes or no"), ("ensure_experience_continuity", "yes or no"), ("evaluation_contexts", "list"), ("evaluation_tags", "list"), ("filters", "object"), ("rollout_percentage", "number")]) is .Some(why) { return .Some(why.clone()) }
+    if !is_one_of(["", "all", "client", "server"], f.text("evaluation_runtime")) { return .Some("evaluation_runtime is all, client or server.") }
+    if !is_one_of(["", "distinct_id", "device_id"], f.text("bucketing_identifier")) { return .Some("bucketing_identifier is distinct_id or device_id.") }
     if !whole { return .None }
+    for name in ["filter", "groups", "properties", "conditions", "variants", "multivariate", "payloads"] { if says(f, name) { return .Some("I don't know $name in a flag. Who gets it goes in filters.") } }
     let filters = Fields.read(f.raw("filters")) ?? Fields {}
+    let odd = unknown_in(filters, IN_FILTERS)
+    if odd.len() > 0 { return .Some("I don't know $odd in filters.") }
+    if wrong_kind(filters, [("groups", "list"), ("multivariate", "object"), ("payloads", "object"), ("aggregation_group_type_index", "number"), ("feature_enrollment", "yes or no"), ("early_exit", "yes or no"), ("holdout", "object")]) is .Some(why) { return .Some(why.clone()) }
+    if filters.raw("holdout").starts_with("{") && (Fields.read(filters.raw("holdout")) ?? Fields {}).num("exclusion_percentage") is .None { return .Some("A holdout needs an id and an exclusion_percentage.") }
     if !filters.raw("groups").starts_with("[") {
         // With a mistake in the name of this field, a flag would be for everybody.
         if filters.all.len() > 0 { return .Some("Say in groups who gets it, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 100}]}.") }
         // The oldest form of a flag has a percentage and no conditions.
         filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":${if f.num("rollout_percentage") is .Some(n) { show_num(n) } else { "100" }}}]")
     }
+    let groups: Vec<str> = []
     for g in list_of(filters.raw("groups")) {
         let c = Fields.read(g) ?? return .Some("A condition has to be a JSON object.")
+        let odd = unknown_in(c, IN_A_GROUP)
+        if odd.len() > 0 { return .Some("I don't know $odd in one of the groups.") }
+        if wrong_kind(c, [("properties", "list"), ("rollout_percentage", "number"), ("variant", "text"), ("aggregation_group_type_index", "number")]) is .Some(why) { return .Some(why.clone()) }
         let n = c.num("rollout_percentage") ?? 100.0
         if n < 0.0 || n > 100.0 { return .Some("A percentage is from 0 to 100.") }
-        for p in list_of(c.raw("properties")) { if check_condition(p, s, id) is .Some(why) { return .Some(why.clone()) } }
+        let rules: Vec<str> = []
+        for raw in list_of(c.raw("properties")) {
+            if check_condition(raw, s, id) is .Some(why) { return .Some(why.clone()) }
+            let p = Fields.read(raw) ?? Fields {}
+            if p.text("type") == "flag" && s.find_flag(plain(p.raw("key"))) is .Some(i) {
+                if circle(plain(p.raw("key")), s, id, []) is .Some(all) { return .Some("These flags would wait for each other: $key, ${std.text.join(all, ", ")}, $key.") }
+                // By its number, so that it can get another name.
+                p.set("key", "\"${s.things[i].id}\"")
+            }
+            rules.push(p.json())
+        }
+        if c.has("properties") { c.set("properties", "[${std.text.join(rules, ",")}]") }
+        groups.push(c.json())
+    }
+    filters.set("groups", "[${std.text.join(groups, ",")}]")
+    let many = Fields.read(filters.raw("multivariate")) ?? Fields {}
+    if !is_a(many, "variants", "list") || unknown_in(many, "variants").len() > 0 { return .Some("multivariate has variants in it: a list.") }
+    for raw in list_of(many.raw("variants")) {
+        let v = Fields.read(raw) ?? return .Some("A variant has to be a JSON object.")
+        let odd = unknown_in(v, "key name rollout_percentage description")
+        if odd.len() > 0 { return .Some("I don't know $odd in a variant.") }
+        if v.num("rollout_percentage") is .None || !is_a(v, "rollout_percentage", "number") || !is_a(v, "key", "text") { return .Some("A variant needs a key, and a rollout_percentage that is a number.") }
     }
     let variants = variants_of(filters)
     if variants.len() > 0 {
@@ -563,6 +662,9 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
 /// What is wrong with one condition of a flag. One that could never be true is refused, instead of doing something else.
 priv fn check_condition(raw: str, s: Settings, own: u64) -> Option<str> {
     let q = Fields.read(raw) ?? return .Some("A condition has to be a JSON object.")
+    let odd = unknown_in(q, IN_A_CONDITION)
+    if odd.len() > 0 { return .Some("I don't know $odd in a condition.") }
+    if !is_a(q, "operator", "text") || !is_a(q, "type", "text") { return .Some("The operator and the type of a condition are text.") }
     let sign = q.text("operator")
     let key = q.text("key")
     if plain(q.raw("key")).len() == 0 { return .Some("A condition needs a key.") }
@@ -573,8 +675,8 @@ priv fn check_condition(raw: str, s: Settings, own: u64) -> Option<str> {
         }
         "flag" => {
             let other = plain(q.raw("key"))
-            for (t, f) in s.of_kind("flag") { if "${t.id}" == other || f.text("key") == other { return if t.id == own { .Some("A flag can't need itself.") } else { .None } } }
-            return .Some("There is no flag $other.")
+            let i = s.find_flag(other) ?? return .Some("There is no flag $other.")
+            return if s.things[i].id == own { .Some("A flag can't need itself.") } else { .None }
         }
         "" | "person" | "group" => {}
         kind => return .Some("I can't ask about $kind. A condition is about a person, a group, a cohort or another flag.")
@@ -585,7 +687,7 @@ priv fn check_condition(raw: str, s: Settings, own: u64) -> Option<str> {
         let n: Option<f64> = try std.num.parse_f64(w)
         if sign.ends_with("regex") && Pattern.read(w) is .None { return .Some("I can't read the pattern $w. I know letters, [a-z], ( ), |, * + ? {2,5}, ^ $$, \\d \\w \\s \\b, (?i), and (?=…) and (?!…).") }
         if is_one_of(["gt", "gte", "lt", "lte", "between", "not_between"], sign) && n is .None { return .Some("$sign needs a number for $key, and got '$w'.") }
-        if sign.starts_with("is_date") && moment(ago_text(w), 1_800_000_000_000) is .None { return .Some("I can't read '$w' as a time. Write it as 2026-12-31 or -7d.") }
+        if sign.starts_with("is_date") && read_date(std.bytes.of_str(w.trim())) is .None && moment(ago_text(w), 1_800_000_000_000) is .None { return .Some("I can't read '$w' as a time. Write it as 2026-12-31 or -7d.") }
         if sign.starts_with("semver") && sign != "semver_wildcard" && Release.read(w) is .None { return .Some("'$w' isn't a version such as 2.10.3.") }
     }
     if sign.ends_with("between") && (want.len() != 2 || (std.num.parse_f64(want[0]) ?? 0.0) > (std.num.parse_f64(want[1]) ?? 0.0)) { return .Some("$sign needs two numbers, and first the smaller one.") }
@@ -596,7 +698,8 @@ priv fn check_condition(raw: str, s: Settings, own: u64) -> Option<str> {
 const VERSION_SIGNS: [str; 9] = ["semver_gt", "semver_gte", "semver_lt", "semver_lte", "semver_eq", "semver_neq", "semver_tilde", "semver_caret", "semver_wildcard"]
 
 test "conditions, as PostHog's server for flags decides them" {
-    let now: i64 = 1_798_711_200_000
+    provide { std.sys.Clock.Test } {
+    std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
     for (sign, want, have, yes) in [
         ("exact", "\"MÜNCHEN\"", "\"münchen\"", true), ("exact", "[\"a\",\"B\"]", "\"b\"", true), ("is_not", "[\"a\"]", "null", true), ("exact", "true", "\"no\"", false), ("exact", "false", "0", true), ("exact", "\"false\"", "\"no\"", true), ("exact", "[\"true\"]", "true", true), ("exact", "[]", "true", true)
         ("exact", "5", "\"5\"", true), ("gt", "18", "\"unknown\"", false), ("lt", "18", "\"unknown\"", false), ("gt", "18", "\"19\"", true), ("gte", "18", "18", true), ("lte", "18", "18.5", false), ("gt", "18", "null", false)
@@ -608,8 +711,9 @@ test "conditions, as PostHog's server for flags decides them" {
     ] {
         let v: Value = json_value(std.json.Cursor.new(have))?
         let f = Fields.read("{\"key\":\"x\",\"operator\":\"$sign\",\"value\":$want}") ?? Fields {}
-        if fits(v, f, now) != yes { let _ = dbg("$sign $want $have") }
-        assert fits(v, f, now) == yes
+        if fits(v, f) != yes { let _ = dbg("$sign $want $have") }
+        assert fits(v, f) == yes
+    }
     }
 }
 

@@ -75,7 +75,7 @@ You can break an import off and start it again, and files can overlap: events th
 ## Things to know
 
 - **Flags, cohorts, experiments and surveys** don't come along by themselves. Make them before you switch, or apps get no flags. You can send what PostHog's API gives you for one to the same address of Bloodstat. A flag with the same key and the same rules then goes to the same people, and a survey keeps its id, so its old answers fit.
-- **Numbers change.** A cohort or a type of group is a number in the rules of a flag, and gets another one here. Make the cohorts first, and put their new numbers in the flags.
+- **Numbers change.** A cohort or a type of group is a number in the rules of a flag, and gets another one here. Make the cohorts first, and put their new numbers in the flags. After the flags come the experiments and surveys. A fixed cohort comes without its people, because those have other ids here.
 - **What Bloodstat doesn't have** stops working when you switch. [All differences](api.md#differences-from-posthog)
 - **Settings from PostHog's website** don't come along. What people type is hidden in recordings, unless you change that in the SDK.
 - **Places** come from the time zone of the browser, because Bloodstat doesn't look up IP addresses.

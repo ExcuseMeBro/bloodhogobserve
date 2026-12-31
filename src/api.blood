@@ -75,7 +75,7 @@ priv fn uuid_of(name: str) -> str {
 
 priv fn project_json(ask: Ask) -> str needs { Store, Desk } {
     let s = Desk.read()
-    "{\"id\":1,\"uuid\":\"${uuid_of(s.token)}\",\"name\":\"Bloodstat\",\"organization\":\"${uuid_of("organization")}\",\"api_token\":${js(s.token)},\"ingested_event\":${Store.totals().events > 0},\"is_demo\":false,\"session_recording_opt_in\":${s.record},\"autocapture_exceptions_opt_in\":true,\"app_urls\":[${js(ask.home)}]}"
+    "{\"id\":1,\"uuid\":\"${uuid_of(s.token)}\",\"name\":\"Bloodstat\",\"organization\":\"${uuid_of("organization")}\",\"api_token\":${js(s.token)},\"ingested_event\":${Store.totals().events > 0},\"is_demo\":false,\"session_recording_opt_in\":${s.record},\"autocapture_exceptions_opt_in\":true,\"timezone\":${js(if s.zone.len() > 0 { s.zone } else { "UTC" })},\"app_urls\":[${js(ask.home)}]}"
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -264,15 +264,15 @@ priv fn persons_answer(ask: Ask, id: str) -> http.Response needs { Store, People
 }
 
 /// Who has which id, after everybody who signed in was put together.
-priv struct Owners { merged: Map<u32, u32>, seed: u64 }
+pub struct Owners { merged: Map<u32, u32>, seed: u64 }
 
-priv fn Owners.read() -> Owners needs { Store, People } {
+pub fn Owners.read() -> Owners needs { Store, People } {
     let merged: Map<u32, u32> = Map.new()
     for (id, person) in People.merged() { merged.insert(id, person) }
     Owners { merged, seed: Store.seed() }
 }
 
-priv fn Owners.of(o: Owners, id: str) -> Option<u64> needs { People } {
+pub fn Owners.of(o: Owners, id: str) -> Option<u64> needs { People } {
     let .Some(n) = People.find(std.hash.wyhash(id, o.seed)) else { return .None }
     .Some((o.merged.get(n) ?? n).to_u64())
 }
@@ -646,15 +646,12 @@ priv fn list_answer(req: http.Request, ask: Ask, id: str, what: str) -> http.Res
     // Somebody can have more than one id, and be on the list with any of them.
     let owners = Owners.read()
     let numbers = [owners.of(x) for x in who]
-    let done: Option<()> = try change_desk({ mut s =>
-        let i = s.find_thing("cohort", id) ?? return
-        let f = s.things[i].fields()
-        let list = [plain(x) for x in list_of(f.raw("people")) if !numbers.contains(owners.of(plain(x)))]
-        if adds { list.append_cloned(who) }
-        f.set("people", "[${std.text.join([js(x) for x in list], ",")}]")
-        s.things[i].json = f.json()
-        s.things[i].touch(ask.now)
-    })
+    let cohort = s.things[at].id
+    let off = [x.clone() for x in Desk.list(cohort) if numbers.contains(owners.of(x))]
+    let done: Option<()> = try {
+        Desk.change_list(cohort, off, if adds { who.clone() } else { [] })?
+        change_desk({ mut s => if s.find_thing("cohort", id) is .Some(i) { s.things[i].touch(ask.now) } })?
+    }
     if done is .None { cant_write() } else { as_json(200, "{\"success\":true}") }
 }
 

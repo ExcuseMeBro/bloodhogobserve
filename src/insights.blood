@@ -671,6 +671,8 @@ priv fn funnels(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std
 priv fn entity_sql(raw: str) -> str needs { Desk } fails { AskError } {
     if raw.len() < 3 || raw == "null" { return "event = '$$pageview'" }
     let f = Fields.read(raw) ?? Fields {}
+    let odd = unknown_in(f, "id name type kind order properties custom_name uuid aggregation_target_field table_name timestamp_field")
+    if odd.len() > 0 { fail wrong("I don't know $odd in the event that people come back for.") }
     if !is_one_of(["", "events"], f.text("type")) { fail wrong("People come back for an event. I don't know ${f.text("type").replace("_", " ")}.") }
     let node = Fields {}
     node.set("event", f.raw(if f.has("id") { "id" } else { "name" }))

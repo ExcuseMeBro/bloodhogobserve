@@ -112,6 +112,16 @@ pub fn Settings.find_thing(s: Settings, kind: str, id: str) -> Option<u64> {
     .None
 }
 
+/// Finds a flag by its number or by its key.
+pub fn Settings.find_flag(s: Settings, name: str) -> Option<u64> {
+    for i in 0..s.things.len() {
+        if s.things[i].kind != "flag" { continue }
+        let f = s.things[i].fields()
+        if ("${s.things[i].id}" == name || f.text("key") == name) && !f.yes("deleted") { return .Some(i) }
+    }
+    .None
+}
+
 /// The id that programs know a survey by. One that came from PostHog keeps its own, because its answers have that.
 pub fn Thing.uuid(t: Thing) -> str {
     let own = t.fields().text("id")
@@ -229,9 +239,10 @@ pub fn check_thing(kind: str, mut f: Fields, s: Settings, id: u64, sent: Fields)
         "cohort" => {
             if f.text("name").len() == 0 { return .Some("A cohort needs a name.") }
             for (t, other) in s.of_kind("cohort") { if t.id != id && other.text("name") == f.text("name") { return .Some("There is already a cohort with this name.") } }
-            if id > 0 && !sent.has("filters") && !sent.has("query") && !sent.has("is_static") { return .None }
+            // Who is on a fixed list was worked out before.
+            if f.yes("is_static") || (id > 0 && !sent.has("filters") && !sent.has("query") && !sent.has("is_static")) { return .None }
             // Trying it says whether all conditions make sense. Its own number stands for a cohort inside itself.
-            let made = cohort_sql(f, s, id, 0)
+            let made = cohort_sql(f, s, id, id, 0)
             if made is .Err(why) { .Some(why.clone()) } else { .None }
         }
         "experiment" => check_experiment(f, s, id, sent)
@@ -270,11 +281,7 @@ pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Re
         }
         if method != .Post { return wrong_method() }
         let sent = Fields.read(body) ?? return wrong_input("Send the fields as a JSON object.")
-        // A fixed list can start with people.
-        if kind == "cohort" && sent.raw("_create_static_person_ids").starts_with("[") {
-            let who = ids_of_people([plain(x) for x in list_of(sent.raw("_create_static_person_ids"))], ask.now)
-            sent.set("people", "[${std.text.join([js(x) for x in who], ",")}]")
-        }
+        if kind == "cohort" && sent.yes("is_static") { return make_fixed(ask, sent) }
         let done: Option<Result<u64, str>> = try change_desk({ mut s => make_thing(mut s, kind, sent, ask.now) })
         return match done ?? return cant_write() {
             .Ok(n) => {
@@ -292,6 +299,13 @@ pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Re
         .Get => as_json(200, show_thing(s.things[at], s, JUST_NOW))
         .Patch | .Put => {
             let sent = Fields.read(body) ?? return wrong_input("Send the fields as a JSON object.")
+            // A cohort can become a fixed list of who is in it now.
+            let cohort = s.things[at].id
+            let list: Option<Vec<str>> = if kind == "cohort" { match new_list(s.things[at].fields(), sent, cohort, ask.now) { .Ok(x) => x.clone(), .Err(why) => return wrong_input(why) } } else { .None }
+            if list is .Some(who) {
+                let kept: Option<()> = try Desk.change_list(cohort, Desk.list(cohort), who)
+                if kept is .None { return cant_write() }
+            }
             let done: Option<Option<str>> = try change_desk({ mut s => change_thing(mut s, kind, id, sent, ask.now) })
             if (done ?? return cant_write()) is .Some(why) { return wrong_input(why) }
             let now = Desk.read()
@@ -351,7 +365,7 @@ priv fn change_it(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -
         // Until it starts, its flag can still change with it. After that people have seen their variant.
         let flag = Fields {}
         for (_, x) in s.of_kind("flag") { if x.text("key") == f.text("feature_flag_key") { flag = told_in_parameters(x) } }
-        let how = flag_config(sent, flag)
+        let how = match flag_config(sent, flag) { .Ok(x) => x.clone(), .Err(why) => return .Some(why.clone()) }
         if how.all.len() > 0 {
             if !draft && !sent.yes("update_feature_flag_params") { return .Some("People have seen their variant already. Send update_feature_flag_params to change the flag of this experiment anyway, or change the flag itself.") }
             if shape_flag(mut s, f.text("feature_flag_key"), how, now) is .Some(why) { return .Some(why.clone()) }

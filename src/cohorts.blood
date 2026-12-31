@@ -1,24 +1,24 @@
 /// Cohorts: people who have something in common, such as everybody who pays, or who came back last week.
 namespace bloodstat
 
-/// A cohort as a condition in SQL that is true for every event of its people.
-pub fn cohort_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
-    // A list of people that somebody chose by hand.
-    if f.yes("is_static") {
-        let ids = list_of(f.raw("people"))
-        return .Ok(if ids.len() == 0 { "1 = 2" } else { "person_id IN (SELECT person_id FROM events WHERE distinct_id IN (${std.text.join([quote(plain(x)) for x in ids], ", ")}) GROUP BY person_id)" })
-    }
+/// A cohort as a condition in SQL that is true for every event of its people. `id` is its number, and `inside` that of the
+/// cohort which it is a part of.
+pub fn cohort_sql(f: Fields, s: Settings, id: u64, inside: u64, depth: u64) -> Result<str, str> {
+    // A list of people that stays as it is.
+    if f.yes("is_static") { return .Ok("person_id IN COHORT $id") }
     let query = Fields.read(f.raw("query")) ?? Fields {}
+    let filters = Fields.read(f.raw("filters")) ?? Fields {}
+    let group = Fields.read(filters.raw("properties")) ?? Fields {}
+    let conditions = list_of(group.raw("values")).len()
     if query.text("query").len() > 0 {
+        if conditions > 0 { return .Err("A cohort has a query or filters, and not both.") }
         let parsed = try parse_sql(query.text("query"))
         return match parsed {
             .Ok(q) => if q.items.len() == 1 { .Ok("person_id IN (${query.text("query").trim()})") } else { .Err("The question of a cohort has one column: person_id.") }
             .Err(e) => .Err(e.why.clone())
         }
     }
-    let filters = Fields.read(f.raw("filters")) ?? Fields {}
-    let group = Fields.read(filters.raw("properties")) ?? Fields {}
-    if list_of(group.raw("values")).len() == 0 { return .Err("A cohort needs a condition.") }
+    if conditions == 0 { return .Err("A cohort needs a condition.") }
     let r = filter_sql(filters.raw("properties"), "person", s, inside, depth)
     if r is .Ok(sql) {
         let tried = try parse_sql("SELECT person_id FROM events WHERE $sql")
@@ -33,7 +33,15 @@ pub fn cohort_people(name: str, now: i64) -> Vec<u32> needs { Store, People, Des
     for by_name in [false, true] {
         for (t, f) in s.of_kind("cohort") {
             if (if by_name { f.text("name") } else { "${t.id}" }) != name { continue }
-            return match cohort_sql(f, s, t.id, 0) {
+            if f.yes("is_static") {
+                // The list has an id of everybody. Whose that is can change, when somebody signs in.
+                let owners = Owners.read()
+                let all: Set<u32> = Set.new()
+                let out: Vec<u32> = []
+                for x in Desk.list(t.id) { if owners.of(x) is .Some(n) && all.insert(n.to_u32()) { out.push(n.to_u32()) } }
+                return out
+            }
+            return match cohort_sql(f, s, t.id, t.id, 0) {
                 .Ok(sql) => {
                     let a = ask("SELECT person_id FROM events WHERE $sql GROUP BY person_id LIMIT 5000000", now)?
                     [(row[0].num() ?? 0.0).to_u32() for row in a.rows]
@@ -43,4 +51,53 @@ pub fn cohort_people(name: str, now: i64) -> Vec<u32> needs { Store, People, Des
         }
     }
     fail AskError.Sql(SqlError { why: "There is no cohort $name." })
+}
+
+const ON_A_LIST: u64 = 1_000_000
+
+/// One id of everybody who fits a cohort now, to make a fixed list of them.
+pub fn list_now(f: Fields, s: Settings, id: u64, now: i64) -> Result<Vec<str>, str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let g = f.clone()
+    g.set("is_static", "false")
+    let sql = match cohort_sql(g, s, id, id, 0) { .Ok(x) => x.clone(), .Err(why) => return .Err(why.clone()) }
+    let r = try ask("SELECT argMax(distinct_id, timestamp) FROM events WHERE $sql GROUP BY person_id LIMIT $ON_A_LIST", now)
+    match r {
+        .Ok(a) => if a.more { .Err("A fixed list can have ${with_commas(ON_A_LIST)} people.") } else { .Ok([row[0].show() for row in a.rows]) }
+        .Err(AskError.Sql(e)) => .Err(e.why.clone())
+        .Err(_) => .Err("A file with events couldn't be read.")
+    }
+}
+
+/// Whether something says who is in a cohort: a question, or conditions.
+pub fn has_conditions(f: Fields) -> bool { (Fields.read(f.raw("query")) ?? Fields {}).text("query").len() > 0 || list_of((Fields.read((Fields.read(f.raw("filters")) ?? Fields {}).raw("properties")) ?? Fields {}).raw("values")).len() > 0 }
+
+/// Makes a fixed cohort: of the people that somebody names, or of everybody who fits its conditions now.
+pub fn make_fixed(ask: Ask, sent: Fields) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let named = [plain(x) for x in list_of(sent.raw("_create_static_person_ids"))]
+    if named.len() == 0 && !has_conditions(sent) && !sent.raw("_create_static_person_ids").starts_with("[") { return wrong_input("Say who is on the list: with _create_static_person_ids, filters or a query.") }
+    let who: Vec<str> = if named.len() > 0 { ids_of_people(named, ask.now) } else if has_conditions(sent) { match list_now(sent, Desk.read(), 0, ask.now) { .Ok(x) => x.clone(), .Err(why) => return wrong_input(why) } } else { [] }
+    let done: Option<Result<u64, str>> = try change_desk({ mut s => make_thing(mut s, "cohort", sent, ask.now) })
+    match done ?? return cant_write() {
+        .Ok(id) => {
+            let kept: Option<()> = try Desk.change_list(id, [], who)
+            if kept is .None { return cant_write() }
+            let s = Desk.read()
+            let i = s.find_thing("cohort", "$id") ?? return not_here()
+            as_json(201, show_thing(s.things[i], s, JUST_NOW))
+        }
+        .Err(why) => wrong_input(why)
+    }
+}
+
+/// What a change means for the list of a cohort: nothing, a new list, or a reason why it can't be.
+pub fn new_list(old: Fields, sent: Fields, id: u64, now: i64) -> Result<Option<Vec<str>>, str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let fixed = if sent.has("is_static") { sent.yes("is_static") } else { old.yes("is_static") }
+    if !fixed { return .Ok(.None) }
+    if old.yes("is_static") {
+        for key in ["filters", "query"] { if sent.has(key) && sent.raw(key) != "null" && spread_json(sent.raw(key), 0) != spread_json(old.raw(key), 0) && has_conditions(sent) { return .Err("The people on a fixed list stay the same. Make a new cohort for other conditions.") } }
+        return .Ok(.None)
+    }
+    let all = old.clone()
+    for (k, v) in sent.all { all.set(k, v) }
+    match list_now(all, Desk.read(), id, now) { .Ok(x) => .Ok(.Some(x.clone())), .Err(why) => .Err(why.clone()) }
 }

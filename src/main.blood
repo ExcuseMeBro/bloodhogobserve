@@ -153,6 +153,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
         }
+        change_desk({ mut s => s.zone = zone_name() })?
         if is_demo && Store.totals().events == 0 {
             std.sys.Stdio.eprintln("Making up ${with_commas(o.events)} events for a shop called Van Helsing Supplies …")
             let end = now_ms()
@@ -195,6 +196,17 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
         Heat.sync()?
         std.sys.Stdio.eprintln("Stopped. Everything is saved.")
     }
+}
+
+/// The time zone of this server by its name, for programs that work with dates themselves. Nothing if it has none.
+priv fn zone_name() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let said = std.sys.Env.var("TZ") ?? ""
+    if said.starts_with(":") { said = said[1..].clone() }
+    if said.contains("/") && !said.starts_with("/") || said == "UTC" { return said }
+    let path = if said.starts_with("/") { said.clone() } else if said.len() == 0 { std.sys.Fs.read_link("/etc/localtime") ?? "" } else { "" }
+    if path.contains("zoneinfo/") { return path.split("zoneinfo/")[1].clone() }
+    // Without a name it can still be that the clock here shows the time of UTC, in winter and in summer.
+    if offset_at(1_798_000_000_000) == 0 && offset_at(1_782_000_000_000) == 0 { "UTC" } else { "" }
 }
 
 priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {

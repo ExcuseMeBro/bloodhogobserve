@@ -64,6 +64,10 @@ docker run -d --restart always -p 127.0.0.1:7777:7777 -v bloodstat:/data bloodst
 
 Both are on the page **Set up**. To choose the key yourself, set `BLOODSTAT_KEY`.
 
+## The time zone
+
+Days begin at midnight where the server is. To choose another place, start Bloodstat with the time zone in `TZ`, such as `TZ=Europe/Amsterdam`. In the file for systemd that is the line `Environment=TZ=Europe/Amsterdam`.
+
 ## Backups and updates
 
 - **Who can look inside:** only the user that runs it. Your key is in the data folder, so keep it that way.

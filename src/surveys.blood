@@ -9,7 +9,7 @@ pub fn check_survey(mut f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if !is_one_of(["popover", "widget", "api", "external_survey"], f.text("type")) { return .Some("A survey is a popover, a widget, or for the API.") }
     // What can't be done is refused, and not left out without a word.
     if f.text("schedule").len() > 0 && !is_one_of(["once", "always"], f.text("schedule")) { return .Some("A survey is asked once, or always. I can't ask it again after some days.") }
-    if (f.num("iteration_count") ?? 0.0) > 0.0 { return .Some("I can't ask a survey again after some days. Leave out iteration_count.") }
+    if (f.num("iteration_count") ?? 0.0) > 0.0 || f.yes("repeat_until_stopped") || (f.num("iteration_frequency_days") ?? 0.0) > 0.0 { return .Some("I can't ask a survey again after some days. Leave out iteration_count, iteration_frequency_days and repeat_until_stopped.") }
     if f.num("response_sampling_limit") is .Some(_) { return .Some("I can't spread the answers over days. Use responses_limit to stop after a number of them.") }
     if list_of((Fields.read((Fields.read(f.raw("conditions")) ?? Fields {}).raw("actions")) ?? Fields {}).raw("values")).len() > 0 { return .Some("There are no actions here. Name the events in conditions.") }
     for name in ["linked_flag_id", "targeting_flag_id"] {

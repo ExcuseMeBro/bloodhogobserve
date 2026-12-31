@@ -128,7 +128,7 @@ priv fn needed_names(s: Settings) -> Vec<str> {
         if filters.yes("feature_enrollment") { out.push("p $$feature_enrollment/${f.text("key")}") }
         for raw in list_of(filters.raw("groups")) {
             let c = Fields.read(raw) ?? Fields {}
-            let kind = group_kind(if c.num("aggregation_group_type_index") is .Some(_) { c } else { filters }, "aggregation_group_type_index", s)
+            let kind = kind_of_condition(c, filters, s)
             for p in list_of(c.raw("properties")) { add_names(p, kind, s, 0, mut out) }
         }
     }
