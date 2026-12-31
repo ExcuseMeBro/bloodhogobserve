@@ -2,7 +2,7 @@
 
 Product analytics in one file of 1.7 MB. It takes the events of the PostHog SDK that is already in your app, and shows who visits, what they click, what breaks, and a replay of how it broke. Written in [Blood](https://blood-lang.org).
 
-[![The 26-second film](docs/film.webp)](https://ogentoai.github.io/bloodstat/)
+[![Watch the film: Bloodstat, in blood](docs/play.jpg)](https://ogentoai.github.io/bloodstat/)
 
 [Watch the film with sound](https://ogentoai.github.io/bloodstat/)
 

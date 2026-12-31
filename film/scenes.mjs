@@ -8,9 +8,12 @@ const shot = JSON.parse(fs.readFileSync(file('shots/overview.json'))), rows = JS
 const img = {}; for (const n of ['overview-empty', 'events', 'events-empty', 'error']) img[n] = await loadImage(file(`shots/${n}.png`));
 const replay = []; for (let i = 0; fs.existsSync(file(`shots/replay/${String(i).padStart(3, '0')}.jpg`)); i++) replay.push(file(`shots/replay/${String(i).padStart(3, '0')}.jpg`));
 const replayMeta = fs.existsSync(file('shots/replay.json')) ? JSON.parse(fs.readFileSync(file('shots/replay.json'))) : null;
+// Wet blood runs off the screen while the film begins. blood.py has drawn it.
+const wet = []; for (let i = 0; fs.existsSync(file(`shots/intro/${String(i).padStart(3, '0')}.png`)); i++) wet.push(file(`shots/intro/${String(i).padStart(3, '0')}.png`));
+export const INTRO = .62; const pour = new Map(), wetAt = t => Math.min(Math.floor(t * 60 + 1e-6), wet.length);
 const loaded = new Map();
 /** Pictures of the replay are read when they are needed, and only a few are kept. */
-export const prepare = async t => { const i = replayAt(t); if (i >= 0 && replay[i] && !loaded.has(i)) { loaded.set(i, await loadImage(replay[i])); if (loaded.size > 4) loaded.delete(loaded.keys().next().value); } };
+export const prepare = async film => { const t = film - INTRO, w = wetAt(film); if (wet[w] && !pour.has(w)) { pour.set(w, await loadImage(wet[w])); if (pour.size > 3) pour.delete(pour.keys().next().value); } const i = replayAt(t); if (i >= 0 && replay[i] && !loaded.has(i)) { loaded.set(i, await loadImage(replay[i])); if (loaded.size > 4) loaded.delete(loaded.keys().next().value); } };
 
 /** When each shot starts. A beat is half a second. */
 export const T = { crates: 0, drop: 2.5, dive: 3.65, code: 4.25, drain: 6.75, clicks: 9.25, errors: 10.75, replay: 12.25, race: 15.25, memory: 19.25, end: 22.25, stop: 25.75 };
@@ -46,7 +49,7 @@ export const crates = (c, t) => {
   }
   const n = slots.filter((_, i) => landsAt(i) <= t).length;
   // The count stands beside the pile, where no box falls.
-  if (t < 1.86) { c.save(); c.globalAlpha = 1 - at(t, 1.78, 1.86); text(c, 'PostHog', 1390, 300, 118); text(c, 'on your own server', 1395, 366, 50, { font: 'Mid', fill: C.soft }); if (n) { text(c, `${n}`, 1386, 640, 270, { track: -.04 }); text(c, n === 1 ? 'container' : 'containers', 1395, 716, 62, { font: 'Mid', fill: C.soft }); } c.restore(); }
+  if (t < 1.86) { c.save(); c.globalAlpha = (1 - at(t, 1.78, 1.86)) * at(t, -.2, -.04); text(c, 'PostHog', 1390, 300, 118); text(c, 'on your own server', 1395, 366, 50, { font: 'Mid', fill: C.soft }); if (n) { text(c, `${n}`, 1386, 640, 270, { track: -.04 }); text(c, n === 1 ? 'container' : 'containers', 1395, 716, 62, { font: 'Mid', fill: C.soft }); } c.restore(); }
   if (slam > 0) {
     const k = spring(slam, 3.4, 12), big = lerp(1.5, 1, k);
     c.save(); c.globalAlpha = at(slam, 0, .05); around(c, X0 + 40, FLOOR - 60, { s: big }, () => { text(c, N.posthog, X0 + 34, FLOOR - 54, 300, { fill: C.white, track: -.035 }); text(c, `${N.containers} containers`, X0 + 42, FLOOR - 330, 74, { font: 'Bold', fill: C.white }); }); text(c, 'PostHog', X0 + 40, TOP + 92, 84, { fill: C.white }); text(c, 'on your own server', X0 + 44, TOP + 150, 46, { font: 'Mid', fill: '#cdb6df' }); c.restore();
@@ -196,7 +199,9 @@ export const endShot = (c, t) => {
   text(c, 'github.com/ogentoai/bloodstat', cx, 850, 52, { font: 'Mid', fill: C.soft, align: 'center', alpha: b, track: 0 });
 };
 
-export const draw = (c, t) => {
+/** The film at a time, with the blood of the beginning over it. */
+export const draw = (c, film) => { play(c, film - INTRO); const w = pour.get(wetAt(film)); if (w) c.drawImage(w, 0, 0); };
+const play = (c, t) => {
   if (t < T.code) crates(c, t); else if (t < T.drain) codeShot(c, t);
   else if (t < T.clicks) { overviewShot(c, t); if (t < T.drain + .5) { c.save(); c.beginPath(); c.rect(0, 0, W, H); c.clip(); overlayCode(c, t); c.restore(); } }
   else if (t < T.errors) clicksShot(c, t); else if (t < T.replay) errorsShot(c, t); else if (t < T.race) replayShot(c, t); else if (t < T.memory) raceShot(c, t); else if (t < T.end) memoryShot(c, t); else endShot(c, t);
