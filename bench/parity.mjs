@@ -21,6 +21,16 @@ const sql = async q => (await api('query/', { query: { kind: 'HogQLQuery', query
 const one = async q => (await sql(q))[0][0];
 const { api_token: token } = await api('/api/projects/1/');
 
+// ---- What the owner made: a cohort, flags, an experiment and a survey ----
+const only = (key, operator, value) => ({ properties: [{ key, operator, value, type: 'person' }], rollout_percentage: 100 });
+const nobles = await api('cohorts/', { name: 'Nobles', filters: { properties: { type: 'OR', values: [{ type: 'AND', values: [{ key: 'plan', operator: 'exact', value: ['castle'], type: 'person' }] }] } } });
+await api('feature_flags/', { key: 'blood-red', name: 'A red button', filters: { groups: [{ properties: [], rollout_percentage: 100 }], payloads: { true: '{"color":"#8a0303"}' } } });
+await api('feature_flags/', { key: 'castle-tour', filters: { groups: [only('plan', 'exact', 'castle')] } });
+await api('feature_flags/', { key: 'nobles-only', filters: { groups: [{ properties: [{ key: 'id', type: 'cohort', value: nobles.id }], rollout_percentage: 100 }] } });
+const paid = { kind: 'ExperimentMetric', metric_type: 'funnel', name: 'Paid', series: [{ kind: 'EventsNode', event: 'blood paid' }] }, worth = { kind: 'ExperimentMetric', metric_type: 'mean', name: 'Worth', source: { kind: 'EventsNode', event: 'blood paid', math: 'sum', math_property: 'amount' } };
+const trial = await api('experiments/', { name: 'A shorter form', feature_flag_key: 'short-form', parameters: { feature_flag_variants: [{ key: 'control', rollout_percentage: 50 }, { key: 'short', rollout_percentage: 50 }] }, metrics: [paid, worth] }); await api(`experiments/${trial.id}/launch/`, {});
+const survey = await api('surveys/', { name: 'After the shop', type: 'popover', questions: [{ type: 'rating', question: 'How was the garlic?', display: 'number', scale: 10, lowerBoundLabel: 'Awful', upperBoundLabel: 'Lovely' }, { type: 'open', question: 'What did you miss?' }], appearance: { displayThankYouMessage: false, surveyPopupDelaySeconds: 0 }, conditions: { url: '/next', urlMatchType: 'icontains' } }); await api(`surveys/${survey.id}/launch/`, {});
+
 // ---- A website with posthog-js, set up like the README says ----
 const script = (await build({
   stdin: { resolveDir: new URL('../tools', import.meta.url).pathname, contents: `import posthog from 'posthog-js';
@@ -55,8 +65,15 @@ await tab.evaluate(() => {
   posthog.captureException(new RangeError('too much garlic'));
   setTimeout(() => { throw new TypeError('no mirror'); }); Promise.reject(new Error('no answer'));
 });
-await wait(3500);
-await tab.click('#next'); await wait(700); await tab.click('#away'); await wait(700); await browser.close();
+const web = await tab.evaluate(() => new Promise(done => { posthog.reloadFeatureFlags(); setTimeout(() => done({ red: posthog.isFeatureEnabled('blood-red'), color: posthog.getFeatureFlagPayload('blood-red'), tour: posthog.getFeatureFlag('castle-tour'), nobles: posthog.getFeatureFlag('nobles-only'), form: posthog.getFeatureFlag('short-form') }), 1200); }));
+await wait(2300);
+await tab.click('#next');
+// The survey comes up by itself on the next page.
+let asked = ''; try {
+  await tab.getByText('How was the garlic?').waitFor({ timeout: 5000 }); await tab.getByRole('button', { name: /Rate 9$|^9$/ }).first().click(); await tab.getByRole('button', { name: 'Submit' }).click();
+  await tab.getByText('What did you miss?').waitFor({ timeout: 3000 }); await tab.locator('textarea').fill('More bats'); await tab.getByRole('button', { name: 'Submit' }).click(); asked = 'yes';
+} catch (e) { asked = String(e).slice(0, 300); }
+await wait(700); await tab.click('#away'); await wait(700); await browser.close();
 
 // ---- A server with posthog-node ----
 const node = new PostHog(token, { host: home, personalApiKey: key }), wrong = []; node.on('error', e => wrong.push(e));
@@ -65,13 +82,23 @@ node.identify({ distinctId: 'renfield', properties: { ward: 'B' } }); node.alias
 node.groupIdentify({ groupType: 'company', groupKey: 'acme', properties: { city: 'Hoorn' } });
 node.captureException(new Error('spider not found'), { distinctId: 'renfield' });
 node.capture({ distinctId: 'renfield', event: '$ai_generation', properties: { $ai_model: 'opus', $ai_input_tokens: 900, $ai_output_tokens: 40, $ai_total_cost_usd: 0.02 } });
+node.capture({ distinctId: 'renfield', event: '$ai_generation', properties: { $ai_model: 'gpt-4.1-mini', $ai_provider: 'openai', $ai_input_tokens: 1000000, $ai_output_tokens: 500000 } });
+// 200 people see the form, and those with the short one pay more often.
+const seen = { control: 0, short: 0 }, bought = { control: 0, short: 0 }, sums = { control: 0, short: 0 };
+await Promise.all(Array.from({ length: 200 }, async (_, i) => {
+  const distinctId = 'guest-' + i, form = await node.getFeatureFlag('short-form', distinctId); seen[form]++;
+  if (i % (form === 'short' ? 3 : 8) === 0) { bought[form]++; sums[form] += i; node.capture({ distinctId, event: 'blood paid', properties: { amount: i } }); }
+}));
 const flags = await node.getAllFlags('renfield'); await node.shutdown(); await wait(300);
+// The same, decided by the app itself from the definitions.
+const local = new PostHog(token, { host: home, personalApiKey: key }); await local.reloadFeatureFlags();
+const nearby = await local.getAllFlags('guest-1', { onlyEvaluateLocally: true, personProperties: { plan: 'castle' } }), far = await local.getAllFlags('guest-1', { personProperties: { plan: 'castle' }, disableGeoip: true }); await local.shutdown();
 
 // ---- What came of it, by PostHog's own addresses ----
 let failed = 0;
 const row = async (name, check) => {
   let ok = false, why = ''; try { ok = await check(); } catch (e) { why = String(e); }
-  if (ok !== true) { failed++; why ||= JSON.stringify(ok)?.slice(0, 300); }
+  if (ok !== true) { failed++; why ||= JSON.stringify(ok)?.slice(0, +(process.env.MORE ?? 300)); }
   console.log(`${ok === true ? 'ok  ' : 'FAIL'} ${name}${ok === true ? '' : '   ' + why}`);
 };
 const kinds = async (kind, more = '') => await one(`SELECT count() FROM events WHERE event = '$autocapture' AND properties.$event_type = '${kind}' ${more}`) > 0;
@@ -101,9 +128,30 @@ await row('Heatmaps', async () => {
   return clicks.some(p => near(p, ...spot) && p.count === 1 && p.pointer_target_fixed === false) && clicks.reduce((n, p) => n + p.count, 0) >= 6 && rage.length > 0 && moves.some(p => near(p, 400, 300)) && same.length >= clicks.length && scroll[0].scroll_depth_bucket === Math.floor(screen.height / 100) * 100
     && (await at('click', '&viewport_width_max=700')).length === 0 && await one("SELECT count() FROM events WHERE event LIKE '%heatmap%'") === 0 && !JSON.stringify(await api('property_definitions/?limit=1000')).includes('heatmap') || { clicks, spot, scroll, moves, rage };
 });
+await row('Feature flags', async () => web.red === true && web.color?.color === '#8a0303' && web.tour === true && ['control', 'short'].includes(web.form) && flags['blood-red'] === true && !flags['castle-tour'] && nearby['castle-tour'] === true && JSON.stringify(Object.entries(nearby).sort()) === JSON.stringify(Object.entries(far).sort()) || { web, flags, nearby, far });
+await row('Experiments', async () => {
+  const ask = async metric => await api('query/', { query: { kind: 'ExperimentQuery', experiment_id: trial.id, metric } }), a = await ask(paid), b = await ask(worth), [v] = a.variant_results ?? [];
+  // The visitor in the browser saw one of them too, and bought nothing.
+  const extra = k => web.form === k ? 1 : 0;
+  return a.baseline.number_of_samples === seen.control + extra('control') && a.baseline.sum === bought.control && v.number_of_samples === seen.short + extra('short') && v.sum === bought.short && b.baseline.sum === sums.control && b.variant_results[0].sum === sums.short && v.chance_to_win > .9 && v.credible_interval[0] < v.credible_interval[1] || { seen, bought, sums, a, b };
+});
+await row('Surveys', async () => {
+  const r = await api(`surveys/${survey.id}/stats/?include_per_question_stats=true`), { results } = await api(`surveys/${survey.id}/responses/`);
+  return asked === 'yes' && r.stats['survey shown'].total_count === 1 && r.stats['survey sent'].total_count === 1 && r.rates.response_rate === 100 && r.per_question_stats[0].distribution['9'] === 1 && results.length === 1 && results[0].answers[1].answer === 'More bats' || { asked, r, results };
+});
+await row('Funnels', async () => {
+  const r = await api('query/', { query: { kind: 'FunnelsQuery', series: [{ kind: 'EventsNode', event: '$feature_flag_called', properties: [{ key: '$feature_flag', value: 'short-form', operator: 'exact', type: 'event' }] }, { kind: 'EventsNode', event: 'blood paid' }], dateRange: { date_from: '-1d' } } });
+  return r.results.length === 2 && r.results[0].count === 201 && r.results[1].count === bought.control + bought.short || r;
+});
+await row('Trends and retention', async () => {
+  const r = await api('query/', { query: { kind: 'TrendsQuery', series: [{ kind: 'EventsNode', event: 'blood paid', math: 'dau' }], dateRange: { date_from: '-1d' } } }), k = await api('query/', { query: { kind: 'RetentionQuery', retentionFilter: { period: 'Day', totalIntervals: 3, targetEntity: { id: 'blood paid', type: 'events' }, returningEntity: { id: 'blood paid', type: 'events' } } } });
+  return r.results[0].data.reduce((a, b) => a + b, 0) === bought.control + bought.short && k.results[2].values[0].count === bought.control + bought.short || { r, k };
+});
+await row('Cohorts', async () => web.nobles === true && (await api(`cohorts/${nobles.id}/persons/`)).results.length === 1 && await one("SELECT uniq(person_id) FROM events WHERE person_id IN COHORT 'Nobles'") === 1 && (await api('cohorts/')).results[0].count === 1 || web);
 await row('Error tracking', async () => { const all = await issues(); return all.includes('RangeError: too much garlic') && all.includes('Error: spider not found') || all; });
 await row('Exception autocapture', async () => { const all = await issues(); return all.includes('TypeError: no mirror') && all.includes('Error: no answer') || all; });
-await row('AI events', async () => await one("SELECT sum(toFloat(properties.$ai_total_cost_usd)) FROM events WHERE event = '$ai_generation'") === 0.02);
+await row('AI events', async () => await one("SELECT properties.$ai_total_cost_usd FROM events WHERE properties.$ai_model = 'opus'") === 0.02);
+await row('AI costs', async () => await one("SELECT properties.$ai_total_cost_usd FROM events WHERE properties.$ai_model = 'gpt-4.1-mini'") === 1.2);
 await row('Web vitals', async () => await one("SELECT count() FROM events WHERE event = '$web_vitals'") > 0);
 await row('HogQL on events', async () => (await sql("SELECT person.properties.plan, count() AS n FROM events WHERE properties.$browser = 'Chrome' AND timestamp > now() - INTERVAL 1 DAY GROUP BY 1 ORDER BY n DESC"))[0][0] === 'castle');
 await row('HogQL on sessions', async () => { const [[id, pages, first]] = await sql('SELECT session_id, $pageview_count, $entry_pathname FROM sessions ORDER BY $pageview_count DESC LIMIT 1'); return id === recording.id && pages >= 3 && first === '/'; });
@@ -129,7 +177,7 @@ await row('Agent tools (MCP)', async () => {
   const tools = (await call('tools/list', {})).result.tools.map(t => t.name), r = await call('tools/call', { name: 'sql', arguments: { query: "SELECT count() AS paid FROM events WHERE event = 'order paid'" } });
   return tools.includes('sql') && r.result.isError === false && /\b1\b/.test(r.result.content[0].text) || r;
 });
-await row('Apps that ask for flags get none, and no errors', async () => Object.keys(flags).length === 0 && wrong.length === 0 && noise.length === 0 || { flags, wrong: wrong.map(String), noise });
+await row('No errors in the apps', async () => wrong.length === 0 && noise.length === 0 || { wrong: wrong.map(String), noise });
 
 server.kill(); site.close(); await wait(300); fs.rmSync(folder, { recursive: true, force: true });
 console.log(failed ? `\n${failed} went wrong.` : '\nAll as in the README.'); process.exit(failed ? 1 : 0);

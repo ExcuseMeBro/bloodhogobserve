@@ -1414,29 +1414,47 @@ priv fn Plan.total(p: Plan, t: Tally, e: Expr, g: u64) -> Value {
     }
 }
 
-/// How far somebody got in a funnel, as the times of the steps. All have to be within `window` milliseconds of the first.
+/// How far somebody got in a funnel, as the times of the steps, with the rules of PostHog's own program for this. All
+/// steps have to be within `window` milliseconds of the first. Every new first step begins again, and from each beginning
+/// the first time that a step is reached counts.
 priv fn furthest(all: Vec<(i64, u32)>, steps: u64, window: i64) -> Vec<i64> {
     let done = all.clone()
     done.sort_by { a, b => a.0.cmp(b.0) }
-    // For every step, the times of the latest way that led there.
-    let ways: Vec<Vec<i64>> = Vec.filled(steps, [])
-    for (at, fits) in done {
-        // From the last step to the first, so that one event isn't two steps.
-        for k in 0..steps {
-            let i = steps - 1 - k
-            if fits >> i.to_u32() & 1 == 0 { continue }
-            if i == 0 {
-                ways[0] = [at]
-            } else if ways[i - 1].len() > 0 && at - ways[i - 1][0] <= window {
-                let way = ways[i - 1].clone()
-                way.push(at)
-                ways[i] = way
-            }
+    // For every step, the way that led there: the events and their times.
+    let ways: Vec<Vec<(i64, u64)>> = Vec.filled(steps, [])
+    let best: Vec<(i64, u64)> = []
+    let from: u64 = 0
+    while from < done.len() && ways[steps - 1].len() == 0 {
+        let to = from + 1
+        let alike = true
+        while to < done.len() && done[to].0 == done[from].0 {
+            alike = alike && done[to].1 == done[from].1
+            to += 1
         }
-        if ways[steps - 1].len() > 0 { break }
+        let todo: Vec<(u64, u64)> = []
+        if alike {
+            // From the last step to the first, so that one event isn't two steps.
+            for e in from..to { for k in 0..steps { if done[e].1 >> (steps - 1 - k).to_u32() & 1 == 1 { todo.push((steps - 1 - k, e)) } } }
+        } else {
+            // Of different things in the same millisecond, the earlier step goes first.
+            for k in 0..steps { for e in from..to { if done[e].1 >> k.to_u32() & 1 == 1 { todo.push((k, e)) } } }
+        }
+        let at = done[from].0
+        for (k, e) in todo {
+            if k == 0 {
+                if ways[0].len() > 0 && ways[0][0].0 == at { continue }
+                ways[0] = [(at, e)]
+            } else {
+                let way = ways[k - 1].clone()
+                if way.len() == 0 || at - way[0].0 > window || (ways[k].len() > 0 && ways[k][0].0 == way[0].0) || (!alike && way.any({ x => x.1 == e })) { continue }
+                way.push((at, e))
+                ways[k] = way
+            }
+            if k >= best.len() { best = ways[k].clone() }
+        }
+        from = to
     }
-    for k in 0..steps { if ways[steps - 1 - k].len() > 0 { return ways[steps - 1 - k].clone() } }
-    []
+    [x.0 for x in best]
 }
 
 priv fn list_value(xs: [Value]) -> Value {

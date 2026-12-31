@@ -146,16 +146,26 @@ pub fn thing_json(t: Thing, s: Settings) -> str {
             f.set("status", if f.yes("active") { "\"ACTIVE\"" } else { "\"INACTIVE\"" })
         }
         "experiment" => {
-            f.set("status", if f.raw("start_date") == "null" { "\"draft\"" } else if f.raw("end_date") == "null" { "\"running\"" } else { "\"stopped\"" })
+            f.set("status", js(stage_of(f, s)))
             for (flag, fields) in s.of_kind("flag") { if fields.text("key") == f.text("feature_flag_key") { f.set("feature_flag", thing_json(flag, Settings {})) } }
         }
         "survey" => {
-            let linked = f.raw("linked_flag_id")
-            for (flag, _) in s.of_kind("flag") { if "${flag.id}" == linked { f.set("linked_flag", thing_json(flag, Settings {})) } }
+            for (flag, _) in s.of_kind("flag") {
+                if "${flag.id}" == f.raw("linked_flag_id") { f.set("linked_flag", thing_json(flag, Settings {})) }
+                if "${flag.id}" == f.raw("targeting_flag_id") { f.set("targeting_flag", thing_json(flag, Settings {})) }
+            }
         }
         _ => {}
     }
     f.json()
+}
+
+/// Where an experiment or a survey is: `draft`, `running`, `paused` or `stopped`.
+pub fn stage_of(f: Fields, s: Settings) -> str {
+    if f.text("start_date").len() == 0 { return "draft" }
+    if f.text("end_date").len() > 0 { return "stopped" }
+    if f.has("feature_flag_key") { for (_, flag) in s.of_kind("flag") { if flag.text("key") == f.text("feature_flag_key") && !flag.yes("active") { return "paused" } } }
+    "running"
 }
 
 /// What is wrong with something that somebody wants to keep, if anything. It also fills in what they left out.
@@ -241,7 +251,12 @@ pub fn make_thing(mut s: Settings, kind: str, sent: Fields, now: i64) -> Result<
     let f = sent.clone()
     if check_thing(kind, mut f, s, 0) is .Some(why) { return .Err(why.clone()) }
     if kind == "experiment" { if make_flag_for(mut s, mut f, now) is .Some(why) { return .Err(why.clone()) } }
-    .Ok(s.add_thing(kind, f, now))
+    let id = s.add_thing(kind, f, now)
+    if kind == "survey" && aim_survey(mut s, s.things.len() - 1, now) is .Some(why) {
+        let _ = s.things.try_remove(s.things.len() - 1)
+        return .Err(why.clone())
+    }
+    .Ok(id)
 }
 
 /// Changes the fields that were sent and leaves the others as they are, or says what is wrong.
@@ -252,10 +267,102 @@ pub fn change_thing(mut s: Settings, kind: str, id: str, sent: Fields, now: i64)
     for (k, v) in sent.all { if !is_one_of(SET_BY_US, k) { f.set(k, v) } }
     if kind == "flag" || kind == "cohort" { f.set("version", "${version + 1}") }
     if check_thing(kind, mut f, s, s.things[i].id) is .Some(why) { return .Some(why.clone()) }
+    let before = s.things[i].clone()
     s.things[i].json = f.json()
     s.things[i].changed = now
+    if kind == "experiment" {
+        // Its flag starts together with it, and has the variants of its draft.
+        let draft = before.fields().text("start_date").len() == 0
+        let p = Fields.read(sent.raw("parameters")) ?? Fields {}
+        if draft && p.raw("feature_flag_variants").starts_with("[") && change_flag(mut s, f.text("feature_flag_key"), "variants", p.raw("feature_flag_variants"), now) is .Some(why) {
+            s.things[i] = before
+            return .Some(why.clone())
+        }
+        if draft && is_running(f) { let _ = change_flag(mut s, f.text("feature_flag_key"), "active", "true", now) }
+    }
+    if kind == "survey" && (sent.has("targeting_flag_filters") || sent.has("remove_targeting_flag")) && aim_survey(mut s, i, now) is .Some(why) {
+        s.things[i] = before
+        return .Some(why.clone())
+    }
     .None
 }
 
+/// Changes one part of the flag with this key: `active`, its `variants`, or its whole `filters`.
+priv fn change_flag(mut s: Settings, key: str, part: str, json: str, now: i64) -> Option<str> {
+    for (t, flag) in s.of_kind("flag") {
+        if flag.text("key") != key { continue }
+        let sent = Fields {}
+        if part == "variants" {
+            let filters = Fields.read(flag.raw("filters")) ?? Fields {}
+            filters.set("multivariate", "{\"variants\":$json}")
+            sent.set("filters", filters.json())
+        } else { sent.set(part, json) }
+        return change_thing(mut s, "flag", "${t.id}", sent, now)
+    }
+    .Some("The flag $key isn't here any more.")
+}
+
+/// Starts, stops or ends something, the way PostHog's own addresses for that do.
+priv fn act_on(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now: i64) -> Option<str> {
+    let i = s.find_thing(kind, id) ?? return .Some("It isn't here any more.")
+    let f = s.things[i].fields()
+    let state = stage_of(f, s)
+    let name = if kind == "survey" { "survey" } else { "experiment" }
+    let key = f.text("feature_flag_key")
+    let change = Fields {}
+    match what {
+        "launch" => {
+            if f.yes("archived") { return .Some("This $name is archived.") }
+            if state == "stopped" { return .Some("This $name has ended.") }
+            if state != "draft" { return if kind == "survey" { .None } else { .Some("This experiment has been launched already.") } }
+            change.set("start_date", js_moment(now))
+        }
+        "stop" | "end" | "ship_variant" => {
+            if state == "draft" { return .Some("This $name hasn't started.") }
+            if what == "ship_variant" {
+                // From now on everybody gets the variant that won.
+                let won = plain(sent.raw("variant_key"))
+                let filters: Fields = Fields {}
+                for (_, flag) in s.of_kind("flag") { if flag.text("key") == key { filters = Fields.read(flag.raw("filters")) ?? Fields {} } }
+                let list = [Fields.read(v) ?? Fields {} for v in list_of((Fields.read(filters.raw("multivariate")) ?? Fields {}).raw("variants"))]
+                if !list.any({ v => v.text("key") == won }) { return .Some("There is no variant $won.") }
+                for k in 0..list.len() { list[k].set("rollout_percentage", if list[k].text("key") == won { "100" } else { "0" }) }
+                filters.set("multivariate", "{\"variants\":[${std.text.join([v.json() for v in list], ",")}]}")
+                filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]")
+                if change_flag(mut s, key, "filters", filters.json(), now) is .Some(why) { return .Some(why.clone()) }
+            } else if state == "stopped" { return if kind == "survey" { .None } else { .Some("This experiment has ended already.") } }
+            if state != "stopped" { change.set("end_date", js_moment(now)) }
+            for k in ["conclusion", "conclusion_comment"] { if sent.has(k) { change.set(k, sent.raw(k)) } }
+        }
+        "pause" | "resume" if kind == "experiment" => {
+            if state != (if what == "pause" { "running" } else { "paused" }) { return .Some("This experiment is $state.") }
+            return change_flag(mut s, key, "active", if what == "pause" { "false" } else { "true" }, now)
+        }
+        "archive" | "unarchive" => change.set("archived", if what == "archive" { "true" } else { "false" })
+        _ => {
+            // As if it never began. What people did stays.
+            for k in ["start_date", "end_date", "conclusion", "conclusion_comment"] { change.set(k, "null") }
+        }
+    }
+    change_thing(mut s, kind, id, change, now)
+}
+
+pub fn is_action(kind: str, what: str) -> bool { is_one_of(if kind == "survey" { ["launch", "stop", "", "", "", "", "", ""] } else { ["launch", "end", "ship_variant", "pause", "resume", "archive", "unarchive", "reset"] }, what) && what.len() > 0 }
+
+/// The addresses behind one of them, such as `experiments/5/launch/` and `surveys/5/stats/`.
+pub fn action_answer(req: http.Request, ask: Ask, kind: str, id: str, what: str) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let at = s.find_thing(kind, id) ?? return not_here()
+    if kind == "survey" && (what == "stats" || what == "responses") { return if req.method() == .Get { survey_answer(ask, s.things[at], what) } else { wrong_method() } }
+    if !is_action(kind, what) { return not_here() }
+    if req.method() != .Post { return wrong_method() }
+    let sent = Fields.read(std.text.from_utf8_lossy(req.body_bytes())) ?? Fields {}
+    let done: Option<Option<str>> = try change_desk({ mut s => act_on(mut s, kind, id, what, sent, ask.now) })
+    if (done ?? return cant_write()) is .Some(why) { return wrong_input(why) }
+    let now = Desk.read()
+    let i = now.find_thing(kind, id) ?? return not_here()
+    as_json(200, show_thing(now.things[i], now))
+}
+
 /// Fields that nobody else can change.
-const SET_BY_US: [str; 9] = ["id", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag"]
+const SET_BY_US: [str; 10] = ["id", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag", "targeting_flag"]

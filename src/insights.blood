@@ -224,13 +224,17 @@ priv fn formula_line(formula: str, lines: [Trend], n: u64) -> Trend fails { AskE
 // ---------------------------------------------------------------------------------------------------------
 // Funnels
 
+pub fn unit_seconds(unit: str) -> Option<f64> {
+    match unit { "second" => .Some(1.0), "minute" => .Some(60.0), "hour" => .Some(3600.0), "" | "day" => .Some(86_400.0), "week" => .Some(604_800.0), "month" => .Some(2_592_000.0), _ => .None }
+}
+
 priv fn funnels(q: Fields, now: i64) -> Insight needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let r = range_of(q, now, 7)?
     let how = Fields.read(q.raw("funnelsFilter")) ?? Fields {}
     let order = how.text("funnelOrderType")
     if order.len() > 0 && order != "ordered" { fail wrong("I count steps in their order, with anything in between, and not $order.") }
     let n = how.num("funnelWindowInterval") ?? 14.0
-    let window = n * (match how.text("funnelWindowIntervalUnit") { "second" => 1.0, "minute" => 60.0, "hour" => 3600.0, "" | "day" => 86_400.0, "week" => 604_800.0, "month" => 2_592_000.0, u => fail wrong("I don't know the unit $u.") })
+    let window = n * (unit_seconds(how.text("funnelWindowIntervalUnit")) ?? fail wrong("I don't know the unit ${how.text("funnelWindowIntervalUnit")}."))
     let steps = series_of(q)?
     if steps.len() > 32 { fail wrong("A funnel can have 32 steps.") }
     let conditions = [x.1.clone() for x in steps]

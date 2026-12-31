@@ -50,6 +50,8 @@ pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, P
         "groups" => if get { groups_answer(ask, id) } else { wrong_method() }
         "cohorts" if at.len() > 5 && at[5] == "persons" => if get { persons_answer(Ask { post: false, path: ask.path.clone(), query: "${ask.query}&cohort=$id", now: ask.now, home: ask.home.clone() }, "") } else { wrong_method() }
         "feature_flags" if at.len() > 5 && at[5] == "remote_config" => if get { remote_config(id) } else { wrong_method() }
+        "surveys" if id == "responses_count" => if get { survey_counts(ask) } else { wrong_method() }
+        "experiments" | "surveys" if at.len() > 5 => action_answer(req, ask, kind_of(at[3]), id, at[5])
         "feature_flags" | "cohorts" | "experiments" | "surveys" => things_answer(req, ask, kind_of(at[3]), id)
         _ => not_here()
     }
@@ -637,6 +639,9 @@ priv fn groups_answer(ask: Ask, id: str) -> http.Response needs { Store, People,
 priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let sent = Fields.read(std.text.from_utf8_lossy(req.body_bytes())) ?? Fields {}
     let source = source_of(sent.raw("query"))
+    if source.text("kind") == "ExperimentQuery" {
+        return match experiment_answer(source, ask.now) { .Ok(json) => as_json(200, json), .Err(why) => wrong_input(why) }
+    }
     if is_insight(source.text("kind")) {
         return match run_insight(source, ask.now) {
             .Ok(i) => as_json(200, "{\"results\":${insight_results(i, source, ask.now)},\"hasMore\":false,\"error\":null,\"is_cached\":false,\"last_refresh\":\"${iso(ask.now)}\"}")

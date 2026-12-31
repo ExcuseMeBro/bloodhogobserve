@@ -1,11 +1,14 @@
 """Asks for trends, funnels and retention, and works the same out in plain Python: python3 bench/insights.py ./bloodstat"""
-import collections, datetime as dt, http.client, json, os, random, shutil, statistics, subprocess, sys, tempfile, time
+import collections, datetime as dt, http.client, itertools, json, os, random, shutil, statistics, subprocess, sys, tempfile, time
 BIN, PORT = sys.argv[1], int(os.environ.get('PORT', 7877)); D = tempfile.mkdtemp(); random.seed(int((sys.argv + ['7'])[2])); env = {**os.environ, 'TZ': 'UTC', 'BLOODSTAT_KEY': 'k'}
 now = dt.datetime.now(dt.timezone.utc); today = now.replace(hour=0, minute=0, second=0, microsecond=0)
 ev = []
 for i in range(30000):
     t = now - dt.timedelta(seconds=random.expovariate(1 / (9 * 86400)))
     ev.append({'uuid': '01a1c93b-9888-731f-8b27-%012x' % i, 'event': random.choices(['view', 'add', 'pay', 'other'], [60, 20, 10, 10])[0], 'distinct_id': 'p%d' % int(random.triangular(0, 3000, 100)), 'timestamp': t.strftime('%Y-%m-%dT%H:%M:%S.') + '%03dZ' % (t.microsecond // 1000), 'properties': {'browser': random.choice(['Chrome', 'Safari', 'Firefox', None]), 'amount': random.randrange(1, 100)}})
+# Some things happen in the same millisecond, in any order.
+for a in random.sample(ev, 3000): ev.append({**a, 'uuid': '01a1c93b-9888-731f-8b28-%012x' % len(ev), 'event': random.choice(['view', 'add', 'pay'])})
+random.shuffle(ev)
 open(D + '/e', 'w').write('\n'.join(map(json.dumps, ev))); subprocess.run([BIN, 'import', D + '/e', '--data', D + '/d'], env=env, capture_output=True)
 p = subprocess.Popen([BIN, '--data', D + '/d', '--port', str(PORT)], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(.8)
 def ask(q):
@@ -32,14 +35,19 @@ check('split', {(None if x['breakdown_value'].startswith('$$_') else x['breakdow
 r = ask({'kind': 'TrendsQuery', 'dateRange': {'date_from': '-14d'}, 'series': [node('pay'), node('view')], 'trendsFilter': {'formula': 'A / B * 100'}}); check('formula', [round(x, 6) for x in r[0]['data']], [round(sum(e['event'] == 'pay' for e in by[d]) / max(1, sum(e['event'] == 'view' for e in by[d])) * 100, 6) for d in days])
 # funnels
 def furthest(events, steps, window):
-    ways = [None] * len(steps)
-    for e in events:
-        for i in reversed(range(len(steps))):
-            if not steps[i](e): continue
-            if i == 0: ways[0] = [e['t']]
-            elif ways[i - 1] and (e['t'] - ways[i - 1][0]).total_seconds() <= window: ways[i] = ways[i - 1] + [e['t']]
+    # What PostHog's funnel-udf/src/steps.rs does with steps in their order.
+    ways = [None] * len(steps); best = []
+    for t, g in itertools.groupby(events, key=lambda e: e['t']):
+        g = list(g); fits = [[i for i, s in enumerate(steps) if s(e)] for e in g]; mixed = any(f != fits[0] for f in fits)
+        for i, n in sorted((i, n) for n, f in enumerate(fits) for i in f) if mixed else [(i, n) for n, f in enumerate(fits) for i in reversed(f)]:
+            before = ways[i - 1] if i else []
+            if before is None or i and ((t - before[0][0]).total_seconds() > window or mixed and any(x[1] == g[n]['uuid'] for x in before)): continue
+            start = before[0][0] if before else t
+            if ways[i] and ways[i][0][0] == start: continue
+            ways[i] = before + [(t, g[n]['uuid'])]
+            if i >= len(best): best = ways[i]
         if ways[-1]: break
-    return next((w for w in reversed(ways) if w), [])
+    return [x[0] for x in best]
 def funnel(steps, window, events, part=None):
     people = collections.defaultdict(list)
     for e in sorted(events, key=lambda e: e['t']): people[e['distinct_id']].append(e)

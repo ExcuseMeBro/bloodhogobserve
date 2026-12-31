@@ -36,8 +36,225 @@ pub fn running_surveys(s: Settings) -> Vec<str> {
         one.set("id", js(survey_uuid(t.id)))
         for key in ["name", "description", "type", "schedule", "questions", "conditions", "appearance", "start_date", "end_date", "current_iteration", "current_iteration_start_date", "enable_partial_responses", "translations"] { one.set(key, if f.has(key) { f.raw(key) } else { "null" }) }
         // A survey can be only for people with a flag.
-        for (flag, fields) in s.of_kind("flag") { if "${flag.id}" == f.raw("linked_flag_id") { one.set("linked_flag_key", fields.raw("key")) } }
+        for (flag, fields) in s.of_kind("flag") {
+            if "${flag.id}" == f.raw("linked_flag_id") { one.set("linked_flag_key", fields.raw("key")) }
+            if "${flag.id}" == f.raw("targeting_flag_id") { one.set("targeting_flag_key", fields.raw("key")) }
+        }
         out.push(one.json())
     }
     out
+}
+
+/// A survey that is only for some people has a flag of its own, which says who they are.
+pub fn aim_survey(mut s: Settings, i: u64, now: i64) -> Option<str> {
+    let f = s.things[i].fields()
+    if f.yes("remove_targeting_flag") {
+        if s.find_thing("flag", f.raw("targeting_flag_id")) is .Some(at) { let _ = s.things.try_remove(at) }
+        let j = s.things.find_index({ t => t.kind == "survey" && t.json == f.json() }) ?? return .None
+        f.set("remove_targeting_flag", "null")
+        f.set("targeting_flag_id", "null")
+        f.set("targeting_flag_filters", "null")
+        s.things[j].json = f.json()
+        return .None
+    }
+    if !f.raw("targeting_flag_filters").starts_with("{") { return .None }
+    let at = s.find_thing("flag", f.raw("targeting_flag_id"))
+    let flag = if at is .Some(k) { s.things[k].fields() } else { Fields {} }
+    if at is .None {
+        flag.set("key", js("survey-targeting-${s.things[i].id}"))
+        flag.set("name", js("Targeting flag for survey ${f.text("name")}"))
+        flag.set("active", "true")
+    }
+    flag.set("filters", f.raw("targeting_flag_filters"))
+    let own: u64 = if at is .Some(k) { s.things[k].id } else { 0 }
+    if check_flag(mut flag, s, own) is .Some(why) { return .Some(why.clone()) }
+    if at is .Some(k) { s.things[k].json = flag.json() } else {
+        f.set("targeting_flag_id", "${s.add_thing("flag", flag, now)}")
+        s.things[i].json = f.json()
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What people answered
+
+/// An event with answers. Somebody who stops halfway answered too, if the survey keeps that.
+const ANSWERED: str = "(event = 'survey sent' OR (event IN ('survey dismissed', 'survey abandoned') AND coalesce(toString(properties.$$survey_partially_completed), '') = 'true'))"
+/// Which events belong to the same answers: with every next question, posthog-js sends the ones before it again.
+const SENDING: str = "if(coalesce(properties.$$survey_submission_id, '') = '', toString(uuid), properties.$$survey_submission_id)"
+
+@derive(Copy)
+pub struct Heads { pub events: u64 = 0, pub people: u64 = 0, pub first: i64 = 0, pub last: i64 = 0 }
+
+/// One question with what people answered.
+pub struct Asked {
+    pub id: str = ""
+    pub text: str = ""
+    pub kind: str = ""
+    pub answers: u64 = 0
+    /// Every answer with how often it was given. For a question with text of their own that is empty.
+    pub given: Vec<(str, u64)> = []
+    pub average: Option<f64> = .None
+    pub scale: u64 = 0
+}
+
+pub struct SurveyOutcome { pub shown: Heads = Heads {}, pub dismissed: Heads = Heads {}, pub sent: Heads = Heads {}, pub questions: Vec<Asked> = [] }
+
+/// How likely people recommend something, from -100 to 100: the part that says 9 or 10 without the part that says 6 or less.
+pub fn Asked.recommend(q: Asked) -> Option<f64> {
+    if q.kind != "rating" || q.scale != 10 || q.answers == 0 { return .None }
+    let sum: f64 = 0.0
+    for (x, n) in q.given {
+        let v = std.num.parse_u64(x) ?? 0
+        if v >= 9 { sum += n.to_f64() } else if v <= 6 { sum -= n.to_f64() }
+    }
+    .Some(sum * 100.0 / q.answers.to_f64())
+}
+
+priv fn answer_sql(i: u64, id: str) -> str {
+    let old = if i == 0 { "$$survey_response" } else { "$$survey_response_$i" }
+    "coalesce(nullIf(toString(properties[${quote("$$survey_response_$id")}]), ''), nullIf(toString(properties[${quote(old)}]), ''))"
+}
+
+pub fn survey_outcome(t: Thing, f: Fields, from: i64, to: i64, details: bool, now: i64) -> SurveyOutcome needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let mine = "properties.$$survey_id = ${quote(survey_uuid(t.id))} AND timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to)}"
+    let out = SurveyOutcome {}
+    let a = ask("SELECT if($ANSWERED, 'survey sent', event) AS what, count(), uniqExact($SENDING), uniq(person_id), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) FROM events WHERE (event IN ('survey shown', 'survey dismissed') OR $ANSWERED) AND $mine GROUP BY what", now)?
+    for row in a.rows {
+        let n = [x.num() ?? 0.0 for x in row]
+        let t = Heads { events: n[1].to_u64(), people: n[3].to_u64(), first: n[4].to_i64(), last: n[5].to_i64() }
+        match row[0].show() {
+            "survey shown" => out.shown = t
+            "survey dismissed" => out.dismissed = t
+            _ => {
+                t.events = n[2].to_u64()
+                out.sent = t
+            }
+        }
+    }
+    // Who dismissed it once and answered another time, answered.
+    let both = ask("SELECT person_id FROM events WHERE (event = 'survey dismissed' OR $ANSWERED) AND $mine GROUP BY person_id HAVING countIf(event = 'survey dismissed' AND NOT $ANSWERED) > 0 AND countIf($ANSWERED) > 0 LIMIT 5000000", now)?
+    out.dismissed.people -= std.num.min(both.rows.len(), out.dismissed.people)
+    if !details { return out }
+    let list = list_of(f.raw("questions"))
+    for i in 0..list.len() {
+        let q = Fields.read(list[i]) ?? Fields {}
+        let one = Asked { id: q.text("id"), text: q.text("question"), kind: q.text("type"), scale: round_off(q.num("scale") ?? 0.0, 1000.0).to_u64() }
+        let choices = [plain(x) for x in list_of(q.raw("choices"))]
+        // All that people can choose shows, also what nobody chose.
+        if one.kind == "rating" && one.scale > 0 && one.scale <= 10 { for k in (if one.scale == 10 { 0u64 } else { 1 })..one.scale + 1 { one.given.push(("$k", 0)) } }
+        for c in choices { one.given.push((c.clone(), 0)) }
+        let open = one.kind == "open" || one.kind == "link"
+        let answer = answer_sql(i, one.id)
+        let b = ask("SELECT $SENDING AS who, argMax($answer, timestamp) FROM events WHERE $ANSWERED AND $mine AND $answer IS NOT NULL GROUP BY who LIMIT 5000000", now)?
+        let sum: f64 = 0.0
+        let numbers: u64 = 0
+        for row in b.rows {
+            let said = row[1].show()
+            if said.trim().len() == 0 { continue }
+            one.answers += 1
+            if open { continue }
+            let parts: Vec<str> = if one.kind == "multiple_choice" && said.starts_with("[") { [plain(x) for x in list_of(said)] } else { [said] }
+            for x in parts {
+                // Something they wrote themselves counts as something else.
+                let name = if choices.len() > 0 && !choices.contains(x) { "<other>" } else { x.clone() }
+                match one.given.find_index({ g => g.0 == name }) { .Some(k) => one.given[k].1 += 1, .None => one.given.push((name, 1)) }
+                let v: Option<f64> = try std.num.parse_f64(x)
+                if one.kind == "rating" && v is .Some(v) {
+                    sum += v
+                    numbers += 1
+                }
+            }
+        }
+        if numbers > 0 { one.average = .Some(sum / numbers.to_f64()) }
+        out.questions.push(one)
+    }
+    out
+}
+
+/// What one person answered.
+pub struct Given { pub uuid: str, pub who: str, pub visit: str, pub at: i64, pub person: u64, pub place: str, pub device: str, pub browser: str, pub os: str, pub answers: Vec<str> }
+
+pub fn survey_answers(t: Thing, f: Fields, from: i64, to: i64, limit: u64, offset: u64, now: i64) -> Vec<Given> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let list = list_of(f.raw("questions"))
+    let cols: Vec<str> = []
+    for i in 0..list.len() { cols.push(", argMax(${answer_sql(i, (Fields.read(list[i]) ?? Fields {}).text("id"))}, timestamp)") }
+    let last = std.text.join(["argMax($x, timestamp)" for x in ["toString(uuid)", "distinct_id", "$$session_id", "person_id", "properties.$$current_url", "properties.$$device_type", "properties.$$browser", "properties.$$os"]], ", ")
+    let a = ask("SELECT $SENDING AS sending, max(toUnixTimestamp64Milli(timestamp)) AS t, $last${std.text.join(cols, "")} FROM events WHERE $ANSWERED AND properties.$$survey_id = ${quote(survey_uuid(t.id))} AND timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to)} GROUP BY sending ORDER BY t DESC, sending LIMIT $limit OFFSET $offset", now)?
+    let out: Vec<Given> = []
+    for r in a.rows {
+        let text = [if x.is_null() { "" } else { x.show() } for x in r]
+        out.push(Given { uuid: text[2].clone(), who: text[3].clone(), visit: text[4].clone(), at: (r[1].num() ?? 0.0).to_i64(), person: (r[5].num() ?? 0.0).to_u64(), place: text[6].clone(), device: text[7].clone(), browser: text[8].clone(), os: text[9].clone(), answers: [text[k].clone() for k in 10..text.len()] })
+    }
+    out
+}
+
+/// A time in an address: `-7d`, a day, or a moment.
+priv fn moment_named(text: str, zone: Zone, now: i64, end: bool) -> Option<i64> {
+    if text.len() == 0 { return .None }
+    let x = day_named(text, zone.local(now), end) ?? return .None
+    .Some(if text.contains("T") && !text.starts_with("-") { x } else { zone.utc(x) })
+}
+
+/// The time that a request about a survey is about: since it began, or what the address says.
+priv fn survey_time(ask: Ask, t: Thing, f: Fields, a: str, b: str) -> (i64, i64) needs { Store, std.sys.Clock } {
+    let zone = Zone.of(ask.now - 400 * DAY_MS, ask.now + 400 * DAY_MS)
+    let from = moment_named(ask.get(a), zone, ask.now, false)
+    let to = moment_named(ask.get(b), zone, ask.now, true)
+    (from ?? parse_time(f.text("start_date")) ?? t.made, to ?? parse_time(f.text("end_date")) ?? ask.now + DAY_MS)
+}
+
+priv fn tally_json(t: Heads, only: Option<(u64, u64)>) -> str {
+    let (events, people) = only ?? (0u64, 0u64)
+    "{\"total_count\":${t.events},\"total_count_only_seen\":$events,\"unique_persons\":${t.people},\"unique_persons_only_seen\":$people,\"first_seen\":${js_moment(t.first)},\"last_seen\":${js_moment(t.last)}}"
+}
+
+priv fn part_of(a: u64, b: u64) -> str { if b == 0 { "0.0" } else { show_num((a.to_f64() * 10000.0 / b.to_f64()).round() / 100.0) } }
+
+pub fn survey_stats_json(t: Thing, f: Fields, r: SurveyOutcome) -> str {
+    let only = (r.shown.events - std.num.min(r.dismissed.events + r.sent.events, r.shown.events), r.shown.people - std.num.min(r.dismissed.people + r.sent.people, r.shown.people))
+    let questions: Vec<str> = []
+    for i in 0..r.questions.len() {
+        let q = r.questions[i]
+        questions.push("{\"question_id\":${js(q.id)},\"question_index\":$i,\"question_text\":${js(q.text)},\"question_type\":${js(q.kind)},\"response_count\":${q.answers},\"distribution\":{${std.text.join(["${js(g.0)}:${g.1}" for g in q.given if g.1 > 0], ",")}},\"average\":${if q.average is .Some(x) { show_num(x) } else { "null" }}}")
+    }
+    "{\"survey_id\":${js(survey_uuid(t.id))},\"start_date\":${if f.has("start_date") { f.raw("start_date") } else { "null" }},\"end_date\":${if f.has("end_date") { f.raw("end_date") } else { "null" }},\"stats\":{\"survey shown\":${tally_json(r.shown, .Some(only))},\"survey dismissed\":${tally_json(r.dismissed, .None)},\"survey sent\":${tally_json(r.sent, .None)}},\"rates\":{\"response_rate\":${part_of(r.sent.events, r.shown.events)},\"dismissal_rate\":${part_of(r.dismissed.events, r.shown.events)},\"unique_users_response_rate\":${part_of(r.sent.people, r.shown.people)},\"unique_users_dismissal_rate\":${part_of(r.dismissed.people, r.shown.people)}},\"per_question_stats\":[${std.text.join(questions, ",")}]}"
+}
+
+priv fn js_or_null(s: str) -> str { if s.len() == 0 { "null" } else { js(s) } }
+
+/// `surveys/{id}/stats/` and `surveys/{id}/responses/`.
+pub fn survey_answer(ask: Ask, t: Thing, what: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let f = t.fields()
+    let (from, to) = if what == "stats" { survey_time(ask, t, f, "date_from", "date_to") } else { survey_time(ask, t, f, "since", "until") }
+    if what == "stats" {
+        let r = try survey_outcome(t, f, from, to, ask.get("include_per_question_stats") == "true", ask.now)
+        return match r { .Ok(o) => as_json(200, survey_stats_json(t, f, o)), .Err(_) => unreadable() }
+    }
+    let p = pages_of(ask)
+    let r = try survey_answers(t, f, from, to, p.limit + 1, p.offset, ask.now)
+    let all = match r { .Ok(x) => x, .Err(_) => return unreadable() }
+    let list = [Fields.read(q) ?? Fields {} for q in list_of(f.raw("questions"))]
+    let rows: Vec<str> = []
+    for g in all {
+        let answers: Vec<str> = []
+        for i in 0..list.len() {
+            if i >= g.answers.len() || g.answers[i].len() == 0 { continue }
+            let said = if g.answers[i].starts_with("[") && list[i].text("type") == "multiple_choice" { g.answers[i].clone() } else { js(g.answers[i]) }
+            answers.push("{\"question_id\":${js(list[i].text("id"))},\"question_index\":$i,\"question_text\":${js(list[i].text("question"))},\"question_type\":${js(list[i].text("type"))},\"answer\":$said}")
+        }
+        rows.push("{\"uuid\":${js(g.uuid)},\"distinct_id\":${js(g.who)},\"session_id\":${js_or_null(g.visit)},\"submitted_at\":${js_moment(g.at)},\"answers\":[${std.text.join(answers, ",")}],\"extra\":{\"device_type\":${js_or_null(g.device)},\"browser\":${js_or_null(g.browser)},\"os\":${js_or_null(g.os)},\"geoip_country_code\":null,\"geoip_country_name\":null,\"geoip_city_name\":null,\"current_url\":${js_or_null(g.place)},\"iteration\":null}}")
+    }
+    let more = rows.len() > p.limit
+    let shown = [rows[i].clone() for i in 0..std.num.min(rows.len(), p.limit)]
+    as_json(200, "{\"next\":${if more { js(page_link(ask, p.limit, "offset=${p.offset + p.limit}")) } else { "null" }},\"previous\":${if p.offset > 0 { js(page_link(ask, p.limit, "offset=${p.offset - std.num.min(p.limit, p.offset)}")) } else { "null" }},\"results\":[${std.text.join(shown, ",")}],\"has_more\":$more,\"limit\":${p.limit},\"offset\":${p.offset}}")
+}
+
+/// How often every survey was answered: `surveys/responses_count/`.
+pub fn survey_counts(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let r = try bloodstat.ask("SELECT properties.$$survey_id AS survey, uniqExact($SENDING) FROM events WHERE $ANSWERED AND survey IS NOT NULL GROUP BY survey LIMIT 10000", ask.now)
+    match r {
+        .Ok(a) => as_json(200, "{${std.text.join(["${js(row[0].show())}:${row[1].show()}" for row in a.rows], ",")}}")
+        .Err(_) => unreadable()
+    }
 }

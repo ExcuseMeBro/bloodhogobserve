@@ -110,7 +110,7 @@ pub fn form_value(req: http.Request, key: str) -> str { std.url.query_param(std.
 // SDKs
 
 @derive(Copy, Eq)
-priv enum Sdk { None, Events, EventsV1, Replay, Flags, Decide, Config, ConfigScript, Script }
+priv enum Sdk { None, Events, EventsV1, Replay, Flags, Decide, Surveys, Config, ConfigScript, Script }
 
 priv fn sdk_route(path: str) -> Sdk {
     match path {
@@ -119,6 +119,7 @@ priv fn sdk_route(path: str) -> Sdk {
         "/s" | "/s/" => .Replay
         "/flags" | "/flags/" => .Flags
         "/decide" | "/decide/" => .Decide
+        "/api/surveys" | "/api/surveys/" => .Surveys
         _ => if path.starts_with("/array/") { if path.ends_with("/config.js") { .ConfigScript } else if path.ends_with("/config") { .Config } else { .None } } else if path.starts_with("/static/") { .Script } else { .None }
     }
 }
@@ -200,6 +201,10 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
             let list = flags_json(if none { Settings {} } else { s.clone() }, asker_of(body), [plain(x) for x in list_of(b.raw("flag_keys_to_evaluate"))], v2)
             http.Response.text(200, "{\"errorsWhileComputingFlags\":false,$list,\"requestId\":\"$now\",\"evaluatedAt\":$now,${sdk_config(s)}}").with_content_type("application/json")
         }
+        .Surveys => {
+            if !all_tokens(s).contains(std.url.query_param(std.text.from_utf8_lossy(req.query()), "token") ?? "") { return http.Response.json(401, Refusal { detail: "This token is unknown here. The right one is on the page Set up." }) }
+            http.Response.text(200, "{\"surveys\":[${std.text.join(running_surveys(s), ",")}]}").with_content_type("application/json").with_added_header("Cache-Control", "no-store")
+        }
         .Config => http.Response.text(200, "{${sdk_config(s)}}").with_content_type("application/json").with_added_header("Cache-Control", "no-store")
         .ConfigScript => {
             let token = if path.len() > 17 { path[7..path.len() - 10].clone() } else { "" }
@@ -213,7 +218,7 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
             if cut is .Some(i) { name = name[i + 1..].clone() }
             let real = match name { "recorder.js" | "recorder-v2.js" | "posthog-recorder.js" => "lazy-recorder.js", n => n.clone() }
             if asset("sdk/$real") is .Some(a) { return packed(a, "public, max-age=86400") }
-            // Surveys and the toolbar aren't here. An empty script keeps the console of the site quiet.
+            // The toolbar isn't here. An empty script keeps the console of the site quiet.
             if real.ends_with(".js") { http.Response.text(200, "/* not in Bloodstat */").with_content_type("text/javascript; charset=utf-8") } else { http.Response.status(404) }
         }
         .None => http.Response.status(404)

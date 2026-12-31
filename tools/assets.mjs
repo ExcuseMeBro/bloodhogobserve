@@ -20,7 +20,7 @@ const files = [
   ['gabarito.woff2', 'font/woff2', fs.readFileSync(web('gabarito.woff2')), false],
 ];
 // What posthog-js loads by itself, by the name it asks for.
-for (const name of ['array', 'lazy-recorder', 'exception-autocapture', 'web-vitals', 'web-vitals-with-attribution', 'dead-clicks-autocapture'])
+for (const name of ['array', 'lazy-recorder', 'exception-autocapture', 'web-vitals', 'web-vitals-with-attribution', 'dead-clicks-autocapture', 'surveys'])
   files.push([`sdk/${name}.js`, 'text/javascript; charset=utf-8', fs.readFileSync(path.join(sdk, 'dist', name + '.js')).toString().replace(/\n\/\/# sourceMappingURL=.*\s*$/, '\n')]);
 
 const literal = b => { let s = ''; for (const c of b) s += c === 34 ? '\\"' : c === 92 ? '\\\\' : c >= 32 && c < 127 ? String.fromCharCode(c) : '\\x' + c.toString(16).padStart(2, '0'); return s; };
