@@ -135,6 +135,15 @@ pub fn postgres_log_path(dir: str, shard: u64, gen: u64) -> str {
 
 priv fn log_cursor_path(dir: str, name: str) -> str { "$dir/postgres/$name.cursor" }
 
+/// Removes the cursor of the log at `path` if it points past `size`. UUIDs make sending the log again safe.
+pub fn forget_cursor_past(path: str, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.parent(std.path.parent(path) ?? return) ?? return
+    let at = path.rfind("/") ?? return
+    let cursor = log_cursor_path(dir, path[at + 1..path.len()])
+    if !std.sys.Fs.exists(cursor)? { return }
+    if read_cursor(cursor)?.offset > size { std.sys.Fs.remove(cursor)? }
+}
+
 /// Reads complete log records from the cursor onwards. The table's salt and `made` make UUIDs exactly as the store did.
 pub fn read_log_batch(fd: std.os.Fd, seed: u64, shard: u64, gen: u64, cursor: LogCursor, limit: u64, max_bytes: u64) -> LogBatch needs { People, std.sys.Fs } fails { std.sys.IoError } {
     let size = std.sys.Fs.size(fd)?
@@ -196,10 +205,10 @@ priv fn send_batch(mut c: pg.Conn, payload: [u8]) -> u64 needs { std.sys.Net, st
     })?
 }
 
-/// SQLSTATE class 22 is data, and class 23 is a constraint. Other errors may be a lost connection or a server problem.
+/// SQLSTATE class 22 is data, 23 is a constraint, and 54 is a row or value that is too large. Other errors may be a lost connection or a server problem.
 pub fn pg_data_error(e: pg.Error) -> bool {
     match e {
-        .Server(s) => s.code.starts_with("22") || s.code.starts_with("23")
+        .Server(s) => s.code.starts_with("22") || s.code.starts_with("23") || s.code.starts_with("54")
         _ => false
     }
 }

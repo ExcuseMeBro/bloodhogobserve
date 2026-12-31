@@ -359,6 +359,8 @@ priv fn Shard.replay(mut s: Shard, path: str, mut all: Replayed, write: bool) ne
         defer std.sys.Fs.close(move fd) ?? ()
         std.sys.Fs.truncate(fd, at)?
     }
+    // A power cut can take records that a Postgres copy already read. Then the copy starts this log again.
+    if write { forget_cursor_past(path, at)? }
     s.logged = at
 }
 

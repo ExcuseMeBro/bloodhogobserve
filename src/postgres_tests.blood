@@ -65,6 +65,7 @@ test "log reading resumes with the same generated UUIDs" {
 test "only Postgres data and constraint errors are poison" {
     assert pg_data_error(pg.Error.Server(pg.ServerError { code: "22000" }))
     assert pg_data_error(pg.Error.Server(pg.ServerError { code: "23514" }))
+    assert pg_data_error(pg.Error.Server(pg.ServerError { code: "54000" }))
     assert !pg_data_error(pg.Error.Server(pg.ServerError { code: "25000" }))
     assert !pg_data_error(pg.Error.Closed)
 }
@@ -109,5 +110,24 @@ test "a log batch has a byte bound, and one large record still goes" {
             let first = read_log_batch(fd, Store.seed(), 0, 1, LogCursor {}, 100, 1)?
             assert first.records == 1 && !first.done
         }
+    }
+}
+
+test "a cursor past what survived a power cut starts the log again" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { People.Disk("/d"), Store.Disk("/d", true) } {
+            let a = Arrival { now: 1, tokens: ["phc_a"] }
+            assert Store.add("{\"api_key\":\"phc_a\",\"event\":\"one\",\"distinct_id\":\"ada\"}", a, false)?.events == 1
+            Store.sync()?
+        }
+        let size = std.sys.Fs.stat("/d/logs/00-1.log")?.len
+        // The copy had read a record that the disk never kept.
+        save_cursor("/d/postgres/00-1.log.cursor", LogCursor { offset: size + 40, made: 2 })?
+        provide { People.Disk("/d"), Store.Disk("/d", true) } { Store.sync()? }
+        assert !std.sys.Fs.exists("/d/postgres/00-1.log.cursor")?
+        // A cursor inside what is there stays.
+        save_cursor("/d/postgres/00-1.log.cursor", LogCursor { offset: size, made: 1 })?
+        provide { People.Disk("/d"), Store.Disk("/d", true) } { Store.sync()? }
+        assert read_cursor("/d/postgres/00-1.log.cursor")?.offset == size
     }
 }
