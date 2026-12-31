@@ -823,6 +823,7 @@ priv fn draw(a: Answer, kind: str) -> str {
 priv fn change_charts(req: http.Request) -> http.Response needs { Desk, std.sys.Clock } {
     let remove = form_value(req, "remove")
     let c = Chart { title: clip(form_value(req, "title"), 100), sql: form_value(req, "sql"), kind: form_value(req, "kind"), made: now_ms(), changed: now_ms() }
+    if remove.len() == 0 && c.sql.trim().len() == 0 { return http.Response.status(400) }
     let done: Option<()> = try change_desk({ mut s =>
         if remove.len() > 0 { s.charts.retain({ c => "${c.id}" != remove }) } else { let _ = s.add_chart(c.clone()) }
     })

@@ -1,14 +1,21 @@
 """Sends requests that no SDK would send, and checks that the server refuses them and goes on: python3 bench/odd.py ./bloodstat"""
-import atexit, gzip, json, os, re, shutil, subprocess, sys, tempfile, time, http.client
+import atexit, gzip, json, os, re, shutil, subprocess, sys, tempfile, threading, time, http.client
 from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 port, folder = int(os.environ.get('PORT', 7872)), tempfile.mkdtemp()
 server = subprocess.Popen([sys.argv[1], '--data', folder + '/data', '--port', str(port)], stdout=open(folder + '/out', 'w'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODSTAT_KEY': 'key_odd'})
 atexit.register(server.kill)
+line = threading.local()
 def ask(path, body=b'', method='POST', **headers):
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=20); c.request(method, path, body, {k.replace('_', '-'): v for k, v in headers.items()})
-    try: r = c.getresponse(); return r.status, r.read()
-    except http.client.RemoteDisconnected: time.sleep(.3); return 'no answer', b''
+    # One connection for many requests, or this computer runs out of them.
+    for _ in range(2):
+        old = getattr(line, 'c', None); c = line.c = old or http.client.HTTPConnection('127.0.0.1', port, timeout=20)
+        try: c.request(method, path, body, {k.replace('_', '-'): v for k, v in headers.items()}); r = c.getresponse(); return r.status, r.read()
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            c.close(); line.c = None
+            if not old: time.sleep(.3)
+        except OSError: c.close(); line.c = None; raise
+    return 'no answer', b''
 for _ in range(200):
     try: ask('/health', method='GET'); break
     except OSError: time.sleep(.05)
@@ -111,6 +118,50 @@ statuses = [ask('/e/', m.encode())[0] for m in made]; check(f'{len(made):,} even
 odd_pages = ['/', '/?range=24h', '/events', '/people', '/person?id=kinds', '/errors', '/errors?show=solved', '/replays', '/heatmaps', '/setup'] + ['/api/projects/1/' + x for x in ('events/?limit=1000', 'persons/', 'persons/?distinct_id=kinds', 'groups_types/', 'groups/?group_type_index=0', 'error_tracking/issues/', 'event_definitions/', 'property_definitions/', 'session_recordings/')]
 for path in odd_pages: check('after odd values: ' + path, ask(path, method='GET', Cookie=cookie)[0], 200)
 for q in ['SELECT uniq($session_id), uniq(person_id), uniq(distinct_id) FROM events', 'SELECT * FROM sessions LIMIT 1000', 'SELECT * FROM persons LIMIT 1000', 'SELECT person.properties.email, person.properties.name, count() FROM events GROUP BY 1, 2']: check('after odd values: ' + q[:50], sql(q)[0], 200)
+# Flags, cohorts, experiments, surveys and insights: any kind of value in every field, and definitions that go round in circles.
+values = [json.loads(v) for v in values] + ['-7d', 'x' * 5000, 1e300, -1, {'values': [{'values': []}]}, [{'key': 'a'}], [[]]]
+leaf = {'key': 'plan', 'type': 'person', 'operator': 'exact', 'value': ['a']}; deed = {'key': 'odd', 'type': 'behavioral', 'value': 'performed_event_multiple', 'operator': 'gte', 'operator_value': 2, 'time_value': 30, 'time_interval': 'day'}; paid = {'kind': 'EventsNode', 'event': 'odd', 'math': 'sum', 'math_property': 'a', 'properties': [leaf]}
+base = {'cohorts': {'name': 'c', 'filters': {'properties': {'type': 'OR', 'values': [{'type': 'AND', 'values': [leaf, deed]}]}}},
+        'feature_flags': {'key': 'f', 'name': 'n', 'active': True, 'filters': {'groups': [{'properties': [leaf], 'rollout_percentage': 50, 'variant': 'a'}], 'multivariate': {'variants': [{'key': 'a', 'rollout_percentage': 50}, {'key': 'b', 'rollout_percentage': 50}]}, 'payloads': {'a': '"x"'}}},
+        'experiments': {'name': 'e', 'feature_flag_key': 'e', 'start_date': '2026-12-01T00:00:00Z', 'parameters': {'feature_flag_variants': [{'key': 'control', 'rollout_percentage': 50}, {'key': 'test', 'rollout_percentage': 50}]}, 'metrics': [{'metric_type': 'mean', 'source': paid, 'conversion_window': 3, 'conversion_window_unit': 'day', 'threshold': 2}, {'metric_type': 'funnel', 'series': [paid]}]},
+        'surveys': {'name': 's', 'type': 'popover', 'start_date': '2026-12-01T00:00:00Z', 'questions': [{'type': 'rating', 'question': 'q', 'scale': 10}, {'type': 'single_choice', 'question': 'q', 'choices': ['a', 'b']}], 'conditions': {'url': '/'}, 'appearance': {}, 'targeting_flag_filters': {'groups': [{'properties': [leaf]}]}}}
+asks = {'trends': {'kind': 'TrendsQuery', 'series': [paid], 'dateRange': {'date_from': '-7d', 'date_to': '-1d'}, 'interval': 'day', 'breakdownFilter': {'breakdown': '$browser', 'breakdown_type': 'event', 'breakdown_limit': 5}, 'trendsFilter': {'formula': 'A * 2', 'display': 'BoldNumber'}, 'properties': [leaf]},
+        'funnels': {'kind': 'FunnelsQuery', 'series': [paid, paid], 'dateRange': {'date_from': '-7d'}, 'funnelsFilter': {'funnelWindowInterval': 3, 'funnelWindowIntervalUnit': 'day', 'funnelOrderType': 'ordered'}, 'breakdownFilter': {'breakdown': '$browser'}},
+        'retention': {'kind': 'RetentionQuery', 'retentionFilter': {'period': 'Week', 'totalIntervals': 5, 'targetEntity': {'id': 'odd', 'type': 'events'}, 'returningEntity': {'id': 'odd', 'type': 'events'}, 'retentionType': 'retention_recurring'}}}
+def places(x, at=()):
+    if at: yield at
+    for k, v in (x.items() if isinstance(x, dict) else enumerate(x) if isinstance(x, list) else ()): yield from places(v, at + (k,))
+def changed(x, at, v): x = json.loads(json.dumps(x)); y = x; [y := y[k] for k in at[:-1]]; y[at[-1]] = v; return x
+def think(things): return [json.dumps(t, ensure_ascii=False).encode('utf-8', 'surrogatepass') for t in things]
+person = {'distinct_id': 'someone', 'token': token, 'person_properties': {'plan': 'a', 'a': 'a' * 40}, 'groups': {'x': 'y'}}
+for kind, one in base.items():
+    n, seen_codes, slowest = 0, set(), 0
+    for i, body in enumerate(think(changed(one, at, v) for at in places(one) for v in values)):
+        n += 1; status, answer = api(kind + '/', 'POST', body); seen_codes.add(status)
+        if status != 201: continue
+        # What was taken has to show, everywhere, and to the SDKs. Then it goes, to make room for the next.
+        made_id = json.loads(answer)['id']; t = time.time()
+        page_of = {'cohorts': '/cohort', 'feature_flags': '/flag', 'experiments': '/experiment', 'surveys': '/survey'}[kind]
+        if i % 5 == 0:
+            for path in (page_of + f'?id={made_id}', page_of.replace('/flag', '/feature-flag') + 's'): seen_codes.add(ask(path, method='GET', Cookie=cookie)[0])
+        seen_codes |= {ask('/flags/?v=2', json.dumps(person).encode())[0]} if kind == 'feature_flags' else {ask('/api/surveys/?token=' + token, method='GET')[0]} if kind == 'surveys' else {api(f'cohorts/{made_id}/persons/')[0]} if kind == 'cohorts' else {api('query/', 'POST', json.dumps({'query': {'kind': 'ExperimentQuery', 'experiment_id': made_id, 'metric': one['metrics'][0]}}).encode())[0]}
+        slowest = max(slowest, time.time() - t); seen_codes.add(api(f'{kind}/{made_id}/', 'DELETE')[0])
+        for f in json.loads(api('feature_flags/')[1])['results'] if kind in ('experiments', 'surveys') else []: api(f'feature_flags/{f["id"]}/', 'DELETE')
+    check(f'{n} odd {kind}', seen_codes <= {200, 201, 204, 400}, True); check('  in time', slowest < 2 or slowest, True)
+for kind, one in asks.items(): codes = {api('query/', 'POST', body)[0] for body in think({'query': changed(one, at, v)} for at in places(one) for v in values)}; check('odd ' + kind, codes <= {200, 400}, True)
+odd = [json.dumps(changed(person, at, v)).encode() for at in places(person) for v in values if at != ('token',)] + [b'', b'null', b'[]', b'{', deep(100_000)]
+api('feature_flags/', 'POST', json.dumps({'key': 'plain', 'filters': {'groups': [{'properties': [{'key': 'a', 'type': 'person', 'operator': 'regex', 'value': '(a+)+b'}, leaf]}]}}).encode())
+t = time.time(); check('odd people who ask for flags', {ask(p, b)[0] for b in odd for p in ('/flags/?v=2', '/flags/?v=1', '/decide/?v=3', '/decide/?v=4', '/flags/?v=2&compression=gzip-js')} <= {200, 400}, True); check('  in time', time.time() - t < 20, True)
+deep_filter = lambda n: {'type': 'OR', 'values': [deep_filter(n - 1)]} if n else leaf
+for name, body in [('of a cohort that isn\'t there', {'name': 'me', 'filters': {'properties': {'values': [{'key': 'id', 'type': 'cohort', 'value': 9999}]}}}), ('that goes deep', {'name': 'deep', 'filters': {'properties': deep_filter(400)}}), ('with much SQL', {'name': 'sql', 'query': {'kind': 'HogQLQuery', 'query': 'SELECT person_id FROM events WHERE ' + '(' * 50_000}})]: check('a cohort ' + name, api('cohorts/', 'POST', json.dumps(body).encode())[0], 400)
+first, second = [json.loads(api('cohorts/', 'POST', json.dumps({'name': n, 'filters': {'properties': {'values': [leaf]}}}).encode())[1])['id'] for n in ('one', 'two')]; within = lambda i: json.dumps({'filters': {'properties': {'values': [{'key': 'id', 'type': 'cohort', 'value': i}]}}}).encode()
+check('two cohorts in each other', [api(f'cohorts/{first}/', 'PATCH', within(second))[0], api(f'cohorts/{second}/', 'PATCH', within(first))[0]], [200, 400])
+for q in [f'SELECT count() FROM events WHERE person_id IN COHORT {x}' for x in ("'one'", "'nobody'", first, '1e300', "''", '(')] + ['SELECT windowFunnel(1e300)(timestamp, 1, 1) FROM events', 'SELECT windowFunnel(-5)(timestamp, 1) FROM events', 'SELECT windowFunnel(5)(event, 1) FROM events', 'SELECT windowFunnel(5)(timestamp' + ', 1' * 40 + ') FROM events', 'SELECT count() FROM events WHERE event IN (' + 'SELECT event FROM events WHERE event IN (' * 200, 'SELECT count() FROM events WHERE person_id IN (SELECT 1, 2 FROM events)']: check('SQL: ' + q[:70], sql(q)[0], (200, 400))
+names = ['$ai_model', '$ai_provider', '$ai_input_tokens', '$ai_output_tokens', '$ai_cache_read_input_tokens', '$ai_input_cost_usd', '$ai_total_cost_usd', '$ai_input_token_price', '$ai_output_token_price', '$ai_latency', '$ai_is_error', '$ai_error', '$ai_input', '$ai_output_choices', '$ai_trace_id', '$ai_service_tier', '$ai_request_count', '$survey_id', '$survey_response', '$survey_submission_id', '$survey_partially_completed', '$feature_flag', '$feature_flag_response']
+api('surveys/', 'POST', json.dumps(base['surveys']).encode()); survey = json.loads(api('surveys/')[1])['results'][0]['id']; usual = {'$ai_model': 'gpt-4.1', '$ai_input_tokens': 5, '$ai_trace_id': 't', '$survey_id': survey, '$feature_flag': 'plain'}
+codes = {ask('/e/', body)[0] for body in think({'api_key': token, 'event': e, 'distinct_id': 'kinds', 'properties': {**usual, n: v}} for e in ('$ai_generation', '$ai_span', 'survey sent', 'survey shown', 'survey dismissed', '$feature_flag_called') for n in names for v in values)}; check('odd AI calls and answers', codes <= {200, 400}, True)
+for path in ['/ai', '/ai?range=all&model=gpt-4.1', '/trace?id=t', '/surveys', '/survey?id=' + survey, '/feature-flags', '/cohorts', '/experiments', '/funnels', '/funnels?' + '&s=odd' * 100, '/funnels?s=%00&within=x&by=y', '/retention?every=x&first=%ff', f'/api/projects/1/surveys/{survey}/stats/?include_per_question_stats=true&date_from=-99999999999d', f'/api/projects/1/surveys/{survey}/responses/?limit=0&offset=99999999999999999999&since=x', '/api/projects/1/surveys/responses_count/', '/api/projects/1/feature_flags/x/remote_config/', '/api/projects/1/feature_flags/local_evaluation/?send_cohorts', '/api/projects/1/experiments/1/x/']: check('after odd things: ' + path[:60], ask(path, method='GET', Cookie=cookie)[0], (200, 404))
+for path, body in [(p, b) for p in ('/flag', '/cohort', '/experiment', '/survey', '/chart') for b in ('', 'do=save', 'do=delete', 'do=launch&id=x', 'do=%ff&id=1', 'do=save&plain=1' + '&t_key=a&t_op=x&v_key=a&v_share=x&d_event=a&g_event=a&q_text=a&q_kind=x' * 50, 'do=save&filters=' + '[' * 50_000, 'do=ship_variant&id=1&variant=%00')]: check(f'a form for {path}: {body[:30]}', ask(path, body.encode(), Cookie=cookie)[0], (200, 303, 400, 404))
 # Two hundred events of the same moment, spread over files and memory, come back once each. So does every chart of twenty that are made at once.
 for k in range(4): ask('/batch/', json.dumps({'api_key': token, 'batch': [{'event': 'same', 'distinct_id': f'p{i}', 'timestamp': '2026-12-01T10:00:00.000Z'} for i in range(50)]}).encode())
 path, ids = '/api/projects/1/events/?event=same&limit=7', []
@@ -123,8 +174,8 @@ check('and gone at once', json.loads(api('insights/')[1])['count'], 0)
 # A text may only be cut between letters, so letters of two to four bytes go on every place.
 letters = ['x' * i + ch + 'y' * (36 - i - len(ch.encode())) for ch in 'é€😀' for i in range(37 - len(ch.encode()))]
 check('ids with wide letters', ask('/batch/', json.dumps({'api_key': token, 'batch': [{'event': x, 'distinct_id': x, 'properties': {'$session_id': x, '$pathname': x, '$el_text': x, '$browser': x, '$referring_domain': 'www.' + x, '$elements_chain': f'a:attr__name="{x}";b'}} for x in letters]}).encode())[0], 200)
-for start in ['/', '/events', '/people', '/person?id=', '/events?person=', '/events?event=', '/people?find=', '/replay?id=', '/?f=$browser%3D', '/?f=$referring_domain%3D', '/static/', '/_/', '/heatmaps?page=', '/heatmaps/places?page=https://', '/api/heatmap/?url_exact=https://', '/api/heatmap/?date_from=-', '/login?next=/'] + ['/api/projects/1/' + x for x in ('persons/', 'persons/?distinct_id=', 'events/', 'events/?after=', 'session_recordings/?date_from=-', 'insights/', 'groups/?group_type_index=')]:
-    check('wide letters: ' + start, {ask(start + ('' if start in ('/', '/events', '/people') else quote(x)), method='GET', Cookie=cookie)[0] for x in letters} <= {200, 303, 400, 404}, True)
+for start in ['/', '/events', '/people', '/person?id=', '/events?person=', '/events?event=', '/people?find=', '/replay?id=', '/?f=$browser%3D', '/?f=$referring_domain%3D', '/static/', '/_/', '/heatmaps?page=', '/heatmaps/places?page=https://', '/api/heatmap/?url_exact=https://', '/api/heatmap/?date_from=-', '/login?next=/', '/funnels?s=', '/funnels?by=', '/retention?first=/', '/ai?model=', '/ai?who=', '/trace?id=', '/flag?id=', '/cohort?id=', '/survey?id=', '/experiment?id=', '/api/surveys/?token='] + ['/api/projects/1/' + x for x in ('feature_flags/', 'cohorts/', 'cohorts/1/persons/?search=', 'surveys/', f'surveys/{survey}/stats/?date_from=-', 'experiments/', 'experiments/1/', 'surveys/x/launch/', 'persons/', 'persons/?distinct_id=', 'events/', 'events/?after=', 'session_recordings/?date_from=-', 'insights/', 'groups/?group_type_index=')]:
+    check('wide letters: ' + start, {ask(start + ('' if start in ('/', '/events', '/people') else quote(x)), method='GET', Cookie=cookie)[0] for x in letters} <= {200, 303, 400, 401, 404}, True)
 q = "SELECT event AS a, cutFragment('a?b#c') FROM events WHERE properties.$browser = 'x' LIMIT 1"
 check('wide letters in SQL', {sql(q[:i] + ch + q[i:])[0] for ch in 'é€😀' for i in range(len(q) + 1)} <= {200, 400}, True)
 with open(f'/proc/{server.pid}/status') if os.path.exists('/proc') else os.popen(f'ps -o rss= -p {server.pid}') as f: text = f.read(); mb = int(re.search(r'VmRSS:\s+(\d+)' if 'VmRSS' in text else r'(\d+)', text)[1]) // 1024; print(f'memory at the end: {mb} MB')
