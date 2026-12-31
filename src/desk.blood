@@ -63,6 +63,8 @@ pub shareable service Desk {
     fn list(cohort: u64) -> Vec<str>
     /// Takes people off such a list, and puts others on it.
     fn change_list(cohort: u64, off: Vec<str>, on: Vec<str>) fails { std.sys.IoError }
+    /// Increases after settings, things or a list is saved. The Postgres worker only reads it.
+    fn postgres_version() -> u64
 }
 
 /// Changes the settings. If somebody else was faster, `f` gets what they made of it, so nothing gets lost.
@@ -168,6 +170,7 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
     let settings: Shared<Mutex<Settings>> = open_desk(dir)?
     let kept: Shared<Mutex<Remembered>> = read_kept(dir)?
     let lists: Shared<Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    let version: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
 
     fn read() -> Settings { std.sync.Shared.with_mutex(settings, { s => s.clone() }) }
     fn swap(was: Settings, s: Settings) -> bool fails { std.sys.IoError } {
@@ -181,7 +184,10 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
             r
         })
         // With a cohort goes its list.
-        if done == .Ok(true) { for t in was.things { if t.kind == "cohort" && !s.things.any({ x => x.id == t.id }) { std.sys.Fs.remove("$dir/lists/${t.id}") ?? () } } }
+        if done == .Ok(true) {
+            for t in was.things { if t.kind == "cohort" && !s.things.any({ x => x.id == t.id }) { std.sys.Fs.remove("$dir/lists/${t.id}") ?? () } }
+            let _ = version.fetch_add(1, .Relaxed)
+        }
         done?
     }
     fn list(cohort: u64) -> Vec<str> { fixed_list(dir, cohort) }
@@ -204,7 +210,9 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
             r
         })
         done?
+        let _ = version.fetch_add(1, .Relaxed)
     }
+    fn postgres_version() -> u64 { version.load(.Relaxed) }
     fn keep(flag: str, person: str, id: str) -> str {
         std.sync.Shared.with_mutex(kept, { mut k =>
             let name = "$flag\n$person"
@@ -226,6 +234,7 @@ pub layer Desk.Look(move dir: str): Desk needs { std.sys.Fs } fails { std.sys.Io
     fn keep(_flag: str, _person: str, id: str) -> str { id.clone() }
     fn list(cohort: u64) -> Vec<str> { fixed_list(dir, cohort) }
     fn change_list(_cohort: u64, _off: Vec<str>, _on: Vec<str>) fails { std.sys.IoError } { fail std.sys.IoError { path: "lists", kind: .Invalid } }
+    fn postgres_version() -> u64 { 0 }
 }
 
 priv fn look_at_desk(dir: str) -> Settings needs { std.sys.Fs } fails { std.sys.IoError } {

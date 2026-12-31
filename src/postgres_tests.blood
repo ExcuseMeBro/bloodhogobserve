@@ -131,3 +131,34 @@ test "a cursor past what survived a power cut starts the log again" {
         assert read_cursor("/d/postgres/00-1.log.cursor")?.offset == size
     }
 }
+
+test "the settings copy has no secret or things" {
+    let s = Settings { token: "phc_public", key: "key_secret", things: [Thing { id: 8, kind: "flag", json: "{\"key\":\"secret?\"}" }], last_thing: 8 }
+    let json = settings_copy_json(s)
+    assert json.contains("phc_public") && !json.contains("key_secret") && !json.contains("\"key\"") && !json.contains("\"things\"") && !json.contains("\"last_thing\"")
+}
+
+test "thing and fixed-list rows use the ids their APIs use" {
+    let flag = Thing { id: 7, kind: "flag", json: "{\"key\":\"new\",\"name\":\"First\"}", changed: 123 }
+    assert thing_copy_json(flag) == "{\"kind\":\"flag\",\"id\":\"7\",\"body\":{\"key\":\"new\",\"name\":\"First\"},\"changed_at\":\"1970-01-01T00:00:00.123Z\"}"
+    let survey = Thing { id: 9, kind: "survey", json: "{\"id\":\"0194c1a6-7f1e-0000-9d3e-000000000001\",\"name\":\"NPS\"}" }
+    assert thing_copy_json(survey).contains("\"id\":\"0194c1a6-7f1e-0000-9d3e-000000000001\"")
+    assert member_copy_json(7, "a\"b") == "{\"cohort\":\"7\",\"distinct_id\":\"a\\\"b\"}"
+}
+
+test "saving settings and lists advances the copy version" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.make_dir_all("/d")?
+        provide { Desk.Disk("/d") } {
+            let first = Desk.postgres_version()
+            change_desk({ mut s => s.record = false })?
+            assert Desk.postgres_version() > first
+            let second = Desk.postgres_version()
+            Desk.change_list(1, [], ["ada"])?
+            assert Desk.postgres_version() > second
+            let third = Desk.postgres_version()
+            assert !Desk.swap(Settings {}, Settings {})?
+            assert Desk.postgres_version() == third
+        }
+    }
+}

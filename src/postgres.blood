@@ -1,6 +1,34 @@
 /// An optional copy of every event in Postgres. The column files and logs stay the source of truth.
 namespace bloodstat
 
+/// The public part of settings.json. The dashboard key and the things file have types of their own, so neither can leak here.
+@derive(std.Json)
+priv struct SettingsCopy {
+    token: str
+    old_tokens: Vec<str>
+    record: bool
+    charts: Vec<Chart>
+    last_chart: u64
+    solved: Vec<Solved>
+    ignored: Vec<str>
+    zone: str
+    groups: Vec<str>
+}
+
+pub fn settings_copy_json(s: Settings) -> str {
+    std.json.encode(SettingsCopy { token: s.token.clone(), old_tokens: s.old_tokens.clone(), record: s.record, charts: s.charts.clone(), last_chart: s.last_chart, solved: s.solved.clone(), ignored: s.ignored.clone(), zone: s.zone.clone(), groups: s.groups.clone() })
+}
+
+priv fn thing_id(t: Thing) -> str { if t.kind == "survey" { t.uuid() } else { "${t.id}" } }
+
+pub fn thing_copy_json(t: Thing) -> str {
+    "{\"kind\":${std.json.encode(t.kind)},\"id\":${std.json.encode(thing_id(t))},\"body\":${t.json},\"changed_at\":${std.json.encode(iso(t.changed))}}"
+}
+
+pub fn member_copy_json(cohort: u64, distinct_id: str) -> str {
+    "{\"cohort\":${std.json.encode("$cohort")},\"distinct_id\":${std.json.encode(distinct_id)}}"
+}
+
 /// One parsed event, ready for Postgres.
 pub struct EventRow {
     pub uuid: str
@@ -188,7 +216,7 @@ pub fn read_log_batch(fd: std.os.Fd, seed: u64, shard: u64, gen: u64, cursor: Lo
     out
 }
 
-const SET_UP_POSTGRES: str = "CREATE TABLE IF NOT EXISTS bloodstat_events (uuid uuid primary key, event text not null, distinct_id text, person_id bigint, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null); CREATE INDEX IF NOT EXISTS bloodstat_events_timestamp ON bloodstat_events (timestamp)"
+const SET_UP_POSTGRES: str = "CREATE TABLE IF NOT EXISTS bloodstat_events (uuid uuid primary key, event text not null, distinct_id text, person_id bigint, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null); CREATE INDEX IF NOT EXISTS bloodstat_events_timestamp ON bloodstat_events (timestamp); CREATE TABLE IF NOT EXISTS bloodstat_settings (id int primary key default 1 check (id = 1), body jsonb not null, changed_at timestamptz not null); CREATE TABLE IF NOT EXISTS bloodstat_things (kind text, id text, body jsonb not null, changed_at timestamptz, primary key (kind, id)); CREATE TABLE IF NOT EXISTS bloodstat_cohort_members (cohort text, distinct_id text, primary key (cohort, distinct_id))"
 const MAKE_STAGE: str = "CREATE TEMP TABLE bloodstat_stage (uuid uuid, event text, distinct_id text, person_id bigint, timestamp timestamptz, properties jsonb, received_at timestamptz) ON COMMIT DROP"
 const COPY_STAGE: str = "COPY bloodstat_stage (uuid, event, distinct_id, person_id, timestamp, properties, received_at) FROM STDIN"
 const KEEP_STAGE: str = "INSERT INTO bloodstat_events (uuid, event, distinct_id, person_id, timestamp, properties, received_at) SELECT uuid, event, distinct_id, person_id, timestamp, properties, received_at FROM bloodstat_stage ON CONFLICT (uuid) DO NOTHING"
@@ -222,6 +250,49 @@ priv fn append_rejected(dir: str, row: [u8], e: pg.Error) needs { std.sys.Fs } f
     out.push_str("-- $code ${message.replace("\n", " ").replace("\r", " ")}\n")
     out.push_bytes(row)
     append("$dir/postgres/rejected", out.view_of())?
+}
+
+priv fn state_exec(mut c: pg.Conn, sql: str, params: [pg.Param]) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    c.exec(sql, params, 0, .None)?
+}
+
+/// The whole public state goes in one transaction. Staging ids also says what was deleted.
+priv fn sync_state(mut c: pg.Conn, s: Settings, now: i64) needs { Desk, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+    c.tx({ mut c =>
+        let _ = state_exec(mut c, "INSERT INTO bloodstat_settings (id, body, changed_at) VALUES (1, $1::jsonb, $2::timestamptz) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, changed_at = EXCLUDED.changed_at", [pg.Param.text(settings_copy_json(s)), pg.Param.text(iso(now))])?
+        let _ = c.simple_query("CREATE TEMP TABLE bloodstat_state_things (kind text, id text, body jsonb, changed_at timestamptz) ON COMMIT DROP; CREATE TEMP TABLE bloodstat_state_members (cohort text, distinct_id text) ON COMMIT DROP")?
+        for t in s.things {
+            let _ = state_exec(mut c, "INSERT INTO bloodstat_state_things (kind, id, body, changed_at) VALUES ($1, $2, $3::jsonb, $4::timestamptz)", [pg.Param.text(t.kind), pg.Param.text(thing_id(t)), pg.Param.text(t.json), pg.Param.text(iso(t.changed))])?
+            if t.kind == "cohort" && t.fields().yes("is_static") {
+                for id in Desk.list(t.id) { let _ = state_exec(mut c, "INSERT INTO bloodstat_state_members (cohort, distinct_id) VALUES ($1, $2)", [pg.Param.text("${t.id}"), pg.Param.text(id)])? }
+            }
+        }
+        let _ = c.simple_query("INSERT INTO bloodstat_things (kind, id, body, changed_at) SELECT kind, id, body, changed_at FROM bloodstat_state_things ON CONFLICT (kind, id) DO UPDATE SET body = EXCLUDED.body, changed_at = EXCLUDED.changed_at; DELETE FROM bloodstat_things AS old WHERE NOT EXISTS (SELECT 1 FROM bloodstat_state_things AS new WHERE new.kind = old.kind AND new.id = old.id); DELETE FROM bloodstat_cohort_members; INSERT INTO bloodstat_cohort_members (cohort, distinct_id) SELECT DISTINCT cohort, distinct_id FROM bloodstat_state_members")?
+    })?
+}
+
+@derive(Copy)
+priv struct StateStep { version: u64, step: CopyStep }
+
+/// Saves only after the files changed. A save during the copy raises the version again, so it is never cleared by an older copy.
+priv fn copy_state_once(mut c: pg.Conn, dir: str, last: u64) -> StateStep needs { Desk, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    let version = Desk.postgres_version()
+    if version == last { return StateStep { version: last, step: .Waiting } }
+    let s = Desk.read()
+    let sent: Result<(), pg.Error> = try sync_state(mut c, s, now_ms())
+    if sent is .Err(e) {
+        if !pg_data_error(e) { return StateStep { version: last, step: .Retry } }
+        let rows: Vec<str> = [settings_copy_json(s)]
+        for t in s.things {
+            rows.push(thing_copy_json(t))
+            if t.kind == "cohort" && t.fields().yes("is_static") { for id in Desk.list(t.id) { rows.push(member_copy_json(t.id, id)) } }
+        }
+        let rejected = std.text.join(rows, "\n")
+        rejected.push("\n")
+        append_rejected(dir, rejected, e) catch { std.sys.IoError { .. } => return StateStep { version: last, step: .Retry } }
+        std.sys.Stdio.eprintln("Postgres rejected the settings copy. It is in $dir/postgres/rejected.")
+    }
+    StateStep { version, step: .Progress }
 }
 
 @derive(Copy)
@@ -322,7 +393,7 @@ priv fn wait_a_while(stop: std.sync.Atomic<bool>, seconds: u64) needs { std.task
 }
 
 /// Keeps the copy going without ever holding up the doors that take events.
-pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     provide { crypto.Unaudited, tls.Unaudited } {
         let config = pg.Config.from_url(url) catch { _ => {
             std.sys.Stdio.eprintln("The Postgres URL is not valid. Events are still accepted and kept, but no copy is running.")
@@ -352,7 +423,13 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64,
             reported = false
             backoff = 1
             let retry = false
+            let state_version: u64 = 0
             while !stop.load(.Relaxed) {
+                if part == 0 {
+                    let state = copy_state_once(mut conn, dir, state_version)
+                    state_version = state.version
+                    if state.step is .Retry { retry = true; break }
+                }
                 match copy_once(mut conn, dir, part, parts) {
                     .Progress => {}
                     .Waiting => std.tasks.sleep(std.time.millis(200)) ?? ()

@@ -80,6 +80,32 @@ CREATE TABLE bloodstat_events (
 CREATE INDEX bloodstat_events_timestamp ON bloodstat_events (timestamp);
 ```
 
+It also copies your public settings, things and fixed-cohort lists:
+
+```sql
+CREATE TABLE bloodstat_settings (
+    id int primary key default 1 check (id = 1),
+    body jsonb not null,
+    changed_at timestamptz not null
+);
+CREATE TABLE bloodstat_things (
+    kind text,
+    id text,
+    body jsonb not null,
+    changed_at timestamptz,
+    primary key (kind, id)
+);
+CREATE TABLE bloodstat_cohort_members (
+    cohort text,
+    distinct_id text,
+    primary key (cohort, distinct_id)
+);
+```
+
+Flags, cohorts and experiments use their number as `id`. Surveys use their UUID. A fixed-list member has one text `distinct_id`, just as it does in its list file. Saving any of them marks a version, not a wait for Postgres. One transaction copies the current state, deletes things that are gone, and replaces list membership. It also runs whenever the worker connects.
+
+**Your secret `key_…` is never copied.** The public `phc_…` project token is in `bloodstat_settings`, because apps may show it to visitors.
+
 The worker reads Bloodstat's own logs, away from the path that takes events. It writes batches with `COPY`, and inserts them with `ON CONFLICT (uuid) DO NOTHING`. So trying a batch again can't count an event twice. A closed log moves to the `postgres` folder until its copy is sent. The cursor there is saved only after Postgres commits.
 
 A row that Postgres rejects goes in `postgres/rejected`, with its error, and the worker carries on with the rows after it. The worker prints one line when this happens.

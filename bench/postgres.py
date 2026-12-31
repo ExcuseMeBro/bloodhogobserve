@@ -82,6 +82,22 @@ def post_events(token, events):
     c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events}))
     assert c.getresponse().status == 200
 
+def api(method, path, body=None):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    c.request(method, '/api/projects/1/' + path, None if body is None else json.dumps(body), {'Authorization': 'Bearer key_postgres', 'Content-Type': 'application/json'})
+    response = c.getresponse()
+    raw = response.read()
+    return response.status, json.loads(raw) if raw else None
+
+def wait_state(check):
+    for _ in range(int(os.environ.get('PG_WAIT', '600'))):
+        try:
+            if check(): return
+        except (subprocess.CalledProcessError, ValueError, IndexError):
+            pass
+        time.sleep(.1)
+    raise RuntimeError('Postgres settings did not catch up: ' + open(folder + '/out').read() + '\n' + sql('SELECT kind, id, body FROM bloodstat_things') + '\n' + sql('SELECT cohort, distinct_id FROM bloodstat_cohort_members'))
+
 sent = yes = 0
 lock = threading.Lock()
 def send(stop, token):
@@ -166,6 +182,39 @@ try:
     assert sql(f"WITH x AS (INSERT INTO bloodstat_events (uuid, event, person_id, timestamp, properties, received_at) VALUES ('{big}', 'big-person', 3000000000, now(), '{{}}', now()) RETURNING person_id) SELECT person_id FROM x") == '3000000000'
     assert sql(f"WITH x AS (DELETE FROM bloodstat_events WHERE uuid='{big}' RETURNING person_id) SELECT person_id FROM x") == '3000000000'
 
+    # Settings, things and fixed lists keep up through changes, deletion and outages.
+    post_events(token, [{'uuid': str(uuid.uuid4()), 'event': '$identify', 'distinct_id': f'member-{i}'} for i in range(3)])
+    expected += 3
+    wait_copied(expected)
+    people = []
+    for i in range(3):
+        status, body = api('GET', f'persons/?distinct_id=member-{i}')
+        assert status == 200 and len(body['results']) == 1
+        people.append(body['results'][0]['uuid'])
+    status, flag = api('POST', 'feature_flags/', {'key': 'copy-flag', 'name': 'First', 'active': True, 'filters': {'groups': [{'properties': [], 'rollout_percentage': 25}]}})
+    assert status == 201
+    status, cohort = api('POST', 'cohorts/', {'name': 'Copy fixed', 'is_static': True, '_create_static_person_ids': people[:2]})
+    assert status == 201
+    members = lambda: sql(f"SELECT string_agg(distinct_id, ',' ORDER BY distinct_id) FROM bloodstat_cohort_members WHERE cohort='{cohort['id']}'")
+    wait_state(lambda: sql("SELECT body->>'name' FROM bloodstat_things WHERE kind='flag' AND id='$1'".replace('$1', str(flag['id']))) == 'First' and members() == 'member-0,member-1')
+    assert sql("SELECT body->>'token' FROM bloodstat_settings WHERE id=1") == token
+    assert sql("SELECT body ? 'key' FROM bloodstat_settings WHERE id=1") == 'f'
+
+    run('docker', 'stop', '-t', '1', name)
+    assert api('PATCH', f"feature_flags/{flag['id']}/", {'name': 'Second', 'filters': {'groups': [{'properties': [], 'rollout_percentage': 75}]}})[0] == 200
+    assert api('PATCH', f"cohorts/{cohort['id']}/add_persons_to_static_cohort/", {'person_ids': [people[2]]})[0] == 200
+    assert api('PATCH', f"cohorts/{cohort['id']}/remove_person_from_static_cohort/", {'person_id': people[0]})[0] == 200
+    run('docker', 'start', name)
+    wait_postgres()
+    wait_state(lambda: sql("SELECT body->>'name' FROM bloodstat_things WHERE kind='flag' AND id='$1'".replace('$1', str(flag['id']))) == 'Second' and members() == 'member-1,member-2')
+
+    run('docker', 'stop', '-t', '1', name)
+    assert api('DELETE', f"feature_flags/{flag['id']}/")[0] == 204
+    assert api('DELETE', f"cohorts/{cohort['id']}/")[0] == 204
+    run('docker', 'start', name)
+    wait_postgres()
+    wait_state(lambda: sql('SELECT count(*) FROM bloodstat_things') == '0' and sql('SELECT count(*) FROM bloodstat_cohort_members') == '0')
+
     # A constraint makes one row bad on purpose. Rows after it must still arrive.
     sql("ALTER TABLE bloodstat_events ADD CONSTRAINT bloodstat_reject_poison CHECK (event <> 'poison')")
     bad = str(uuid.uuid4())
@@ -180,7 +229,7 @@ try:
     output = open(folder + '/out').read()
     assert re.search(r'waiting for Postgres \(\d+ MB waiting\)', output), 'the waiting line has no MB count'
     assert 'test-password' not in output, 'the Postgres password was printed'
-    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows matched after import. Two rows after a poison row copied; the poison row was rejected.')
+    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows matched after import. Settings, things and fixed-list changes matched without the secret key. Two rows after a poison row copied; the poison row was rejected.')
 finally:
     stop_clean()
     if owned:
