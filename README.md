@@ -132,7 +132,7 @@ Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API ref
 
 ## Thanks to PostHog
 
-The hard work in the browser is done by [posthog-js](https://github.com/PostHog/posthog-js), PostHog's own SDK. Its scripts are inside the program, under the MIT license. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Bloodstat isn't made by PostHog.
+The hard work in the browser is done by [posthog-js](https://github.com/PostHog/posthog-js), PostHog's own SDK. Its scripts are inside the program, under the Apache 2.0 license. The prices of AI models and the rules to work with them come from PostHog too. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Bloodstat isn't made by PostHog.
 
 Keeping the SDK and changing 2 lines was the idea of [OpenHawk](https://github.com/every-app/openhawk). [Transfuse](https://github.com/s-kris/transfuse) showed how small a program in Blood can be.
 
