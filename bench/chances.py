@@ -1,4 +1,4 @@
-"""Makes 60 experiments, and compares what Bloodstat says about each with PostHog's own statistics: python3 bench/chances.py ./bloodstat"""
+"""Makes 60 experiments, and compares what Bloodstat says about each with PostHog's own statistics, which need numpy: python3 bench/chances.py ./bloodstat"""
 import http.client, json, os, random, shutil, subprocess, sys, tempfile, time, types
 from concurrent.futures import ThreadPoolExecutor
 from statistics import NormalDist
