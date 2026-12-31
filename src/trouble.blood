@@ -6,7 +6,7 @@ namespace bloodstat
 pub fn put_trouble(mut t: Hot, list: [u8]) {
     let kind = ""
     let message = ""
-    let place = ""
+    let place = Place {}
     let sum = std.hash.WyHash.new(9)
     try {
         let c = std.json.Cursor.new(list)
@@ -20,7 +20,11 @@ pub fn put_trouble(mut t: Hot, list: [u8]) {
     } catch {
         std.json.Bad { .. } => {}
     }
-    put_issue(mut t, if kind.len() == 0 && message.len() == 0 { "Error" } else { kind }, message, place, move sum)
+    put_issue(mut t, if kind.len() == 0 && message.len() == 0 { "Error" } else { kind }, message, place.text, move sum)
+    if place.at.len() > 0 {
+        let col = t.column(COL_EVENT, "$$issue_at")
+        let _ = t.put(col, TAG_STR, place.at)
+    }
 }
 
 /// Gives the newest event the number of its issue, and what that issue is about.
@@ -37,28 +41,121 @@ pub fn put_issue(mut t: Hot, kind: str, message: str, place: str, move sum: std.
     }
 }
 
-/// Where it happened: the innermost frame of the app's own code, or of any code. Every frame of the
-/// app counts for the issue, but not its line, because lines move with every release.
-priv fn place_of(move frames: std.json.Cursor, mut sum: std.hash.WyHash) -> str fails { std.json.Bad } {
-    let last = ""
-    let own = ""
-    while frames.next_elem()? is .Some(f) {
-        let func = f.opt_str("function")? ?? "?"
-        let file = f.opt_str("filename")? ?? ""
-        let line = f.opt_u64("lineno")? ?? 0
-        let nameless = func == "?" || func == "<anonymous>" || func.len() == 0
-        let text = if file.len() == 0 { func.clone() } else if nameless { "$file:$line" } else { "$func ($file:$line)" }
-        if f.bool_or("in_app", false)? {
-            sum.update(func)
-            sum.update(steady(file))
-            own = text.clone()
-        }
-        last = text
+/// Where an error happened, as people read it. `at` is what to look up when the map of its script comes later.
+priv struct Place { text: str = "", at: str = "" }
+
+pub fn place_text(func: str, file: str, line: u64) -> str {
+    let nameless = func == "?" || func == "<anonymous>" || func.len() == 0
+    if file.len() == 0 { func.clone() } else if nameless { "$file:$line" } else { "$func ($file:$line)" }
+}
+
+/// One call in the stack of an error.
+pub struct Step {
+    pub func: str
+    pub file: str
+    pub line: u64
+    /// It is in the app's own code.
+    pub own: bool
+    /// A source map gave the developer's own names.
+    pub real: bool
+    /// Why there is no better place, if there should be one.
+    pub why: str = ""
+    /// The code, where it is known: the lines before, the line itself, and the lines after.
+    pub code: [Vec<str>; 3] = [[], [], []]
+}
+
+/// Reads a frame, as SDKs send it or with what a source map added.
+@inline(never)
+priv fn step_from(f: std.json.Cursor) -> Step fails { std.json.Bad } {
+    let source = if f.bool_or("resolved", false)? { f.str_or("source", "")? } else { "" }
+    let real = source.len() > 0
+    Step {
+        func: f.opt_str(if real { "resolved_name" } else { "function" })? ?? "?"
+        file: if real { source } else { f.opt_str("filename")? ?? "" }
+        line: f.opt_u64(if real { "line" } else { "lineno" })? ?? 0
+        own: f.bool_or("in_app", false)?
+        real
     }
-    if own.len() > 0 { own } else {
-        sum.update(last)
+}
+
+/// Where it happened: the innermost frame of the app's own code, or of any code. Every frame of the
+/// app counts for the issue, but not its line, because lines move with every release. If source maps gave the
+/// developer's own names, only those count, because the others change with every release as well.
+priv fn place_of(move frames: std.json.Cursor, mut sum: std.hash.WyHash) -> Place fails { std.json.Bad } {
+    let last = Place {}
+    let own = Place {}
+    let real = Place {}
+    let written = sum.clone()
+    while frames.next_elem()? is .Some(f) {
+        let s = step_from(f)?
+        // What comes after a question mark in the name of a source is made up by the build tool.
+        if s.real { s.file = s.file.split("?")[0].clone() }
+        last = Place { text: place_text(s.func, s.file, s.line) }
+        if !s.real && f.opt_str("chunk_id")? is .Some(chunk) && chunk.len() <= 200 { last.at = "$chunk:${s.line}:${f.opt_u64("colno")? ?? 0}" }
+        if !s.own { continue }
+        if s.real {
+            written.update(s.func)
+            written.update(steady(s.file))
+            real = last.clone()
+        }
+        sum.update(s.func)
+        sum.update(steady(s.file))
+        own = last.clone()
+    }
+    if real.text.len() > 0 {
+        sum = written
+        real
+    } else if own.text.len() > 0 { own } else {
+        sum.update(last.text)
         last
     }
+}
+
+/// The stack of the first exception, the innermost call first.
+pub fn steps_of(json: str) -> Vec<Step> {
+    let list: Vec<Step> = []
+    let done: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        if c.next_elem()? is .Some(e) && e.opt_field("stacktrace")? is .Some(stack) && stack.opt_field("frames")? is .Some(inner) {
+            let fs = inner
+            while fs.next_elem()? is .Some(f) {
+                let s = step_from(f)?
+                if !s.real { s.why = f.opt_str("resolve_failure")? ?? "" }
+                // PostHog has the code of a source map in `context`, and SDKs send it line by line.
+                let context = f.opt_field("context")?
+                let from = context ?? f
+                let names = if context is .Some(_) { ["before", "line", "after"] } else { ["pre_context", "context_line", "post_context"] }
+                for k in 0..3u64 { if from.opt_field(names[k])? is .Some(x) { read_lines(x, mut s.code[k])? } }
+                list.push(s)
+            }
+        }
+    }
+    let _ = done
+    list.reverse()
+    list
+}
+
+/// A line, or a list of them, as text or as `{"number": 5, "line": "…"}`.
+priv fn read_lines(c: std.json.Cursor, mut out: Vec<str>) fails { std.json.Bad } {
+    match c.kind()? {
+        .Str => out.push(c.as_str()?)
+        .Object => out.push(c.str_or("line", "")?)
+        .Array => {
+            let list = c
+            while list.next_elem()? is .Some(e) { out.push(if e.kind()? is .Str { e.as_str()? } else { e.str_or("line", "")? }) }
+        }
+        _ => {}
+    }
+}
+
+/// A stack as text, with the line of each error marked.
+pub fn steps_text(steps: Vec<Step>) -> str {
+    let out = ""
+    for s in steps {
+        out.push("  at ${s.func} (${s.file}:${s.line})${if s.own { "" } else { ", not the app's own code" }}${if s.why.len() > 0 { ". ${s.why}" } else { "" }}\n")
+        for k in 0..3u64 { for x in s.code[k] { out.push("${if k == 1 { "    > | " } else { "      | " }}$x\n") } }
+    }
+    out
 }
 
 /// Text without its numbers, so that "Order 41 not found" and "Order 42 not found" are the same.
@@ -90,4 +187,18 @@ test "the same mistake is one issue, whatever the order number" {
     t.begin(4, [0; 16])
     put_trouble(mut t, one.replace("\"function\":\"pay\",", ""))
     assert entry_text(t.cols[place].dict.entry(4)) == "https://a.example/pay.js:77"
+}
+
+test "with the developer's own names, other small names are the same mistake" {
+    let t = Hot.new(1)
+    let one = r#"[{"type":"TypeError","value":"x","stacktrace":{"frames":[{"function":"q","filename":"https://a.example/inline.js","lineno":1,"in_app":true},{"function":"c","filename":"https://a.example/app-1a.js","lineno":1,"colno":40,"in_app":true,"chunk_id":"k","resolved":true,"source":"src/pay.ts","line":6,"resolved_name":"priceOf"}]}}]"#
+    for text in [one.clone(), one.replace("\"c\"", "\"d\"").replace("1a", "2b").replace("\"q\"", "\"r\"").replace("\"line\":6", "\"line\":9"), one.replace("priceOf", "total"), one.replace("\"resolved\":true,", "")] {
+        t.begin(1, [0; 16])
+        put_trouble(mut t, text)
+    }
+    let issue = t.column(COL_EVENT, "$$issue")
+    assert t.cols[issue].codes == [1, 1, 2, 3]
+    assert t.text_at(0, "$$issue_place") == "priceOf (src/pay.ts:6)" && t.text_at(0, "$$issue_at") == ""
+    // Without a map it says what to look up when the map comes.
+    assert t.text_at(3, "$$issue_place") == "c (https://a.example/app-1a.js:1)" && t.text_at(3, "$$issue_at") == "k:1:40"
 }

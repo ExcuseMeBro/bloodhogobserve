@@ -1,0 +1,434 @@
+/// Source maps on the disk, and what they are for: an error in a small script gets the line and the function that the
+/// developer wrote. PostHog's tools upload them, by PostHog's addresses.
+///
+/// The folder `maps` is all there is to know. A file has the name of its map's id: `.new` is an upload that still has to
+/// be read, and `.map` is what came of it. It says itself from which upload it is, and when an error last needed it.
+namespace bloodstat
+
+/// A script for which somebody wants to upload a map, by the id that PostHog's tool put in it.
+pub struct Offer { pub chunk: str, pub hash: str }
+
+/// What is wrong with a request, by PostHog's name for it.
+pub struct Wrong { pub status: u16, pub code: str, pub why: str }
+
+pub shareable service Maps {
+    /// Whether there are any maps.
+    fn any() -> bool
+    /// Which of these scripts still need a map.
+    fn offer(offers: Vec<Offer>, force: bool, skip: bool, now: i64) -> Vec<Offer> fails { Wrong }
+    /// Keeps an upload: `sent` is the mark of its content, and then what was sent.
+    fn take(id: str, sent: [u8]) -> bool
+    /// Whether there is an upload for this id.
+    fn has(id: str) -> bool
+    /// Reads the uploads that wait, one after the other.
+    fn work(now: i64)
+    /// Where a place in a small script came from, or why nobody knows. `used` says that an error came in, and nobody is
+    /// only looking.
+    fn trace(chunk: str, line: u64, col: u64, code: bool, used: bool, now: i64) -> Result<Origins, str>
+    /// Throws away maps that no error used since `before`.
+    fn tidy(before: i64)
+}
+
+const MAX_OFFERS: u64 = 1_000
+/// How often it is noted that a map is used, and how long an upload address works.
+const HOUR_MS: i64 = 3_600_000
+/// How much memory the tables of maps may have together. The one that waited longest goes first.
+const TABLES_BYTES: u64 = 16_000_000
+
+/// Tables by the ids of their maps, the one that was used last at the end. `news` says that there are uploads to read.
+priv struct Shelf { tables: Vec<(str, MapTable)> = [], news: bool = true }
+
+/// The id of a script's map. It is a hash, so nobody can choose the name of a file.
+priv fn map_id(chunk: str) -> str { uuid_of("map $chunk") }
+
+/// The mark of an upload's content, by the hash that the tool sends along.
+priv fn content_mark(hash: str) -> Vec<u8> { std.hash.blake3(hash)[..].to_vec() }
+
+priv fn files_in(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let all: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list("$dir/maps")
+    [f.name.clone() for f in all ?? []]
+}
+
+priv fn open_shelf(dir: str) -> Shared<Mutex<Shelf>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/maps")?
+    std.sync.Shared.new_mutex<Shelf>(Shelf {})
+}
+
+/// Whether there are any maps, for a quick look with every event that comes in.
+priv fn any_flag(dir: str) -> Shared<std.sync.Atomic<bool>> needs { std.sys.Fs } { std.sync.Shared.new_atomic<bool>(files_in(dir).len() > 0) }
+
+/// The table of a map, which is read again if it isn't in memory.
+@inline(never)
+priv fn Shelf.table(mut s: Shelf, dir: str, id: str) -> Option<u64> needs { std.sys.Fs } {
+    if s.tables.find_index({ t => t.0 == id }) is .Some(i) {
+        if s.tables.try_remove(i) is .Some(t) { s.tables.push(t) }
+        return .Some(s.tables.len() - 1)
+    }
+    let read: Option<Option<MapTable>> = try open_table("$dir/maps/$id.map")
+    s.tables.push((id.clone(), (read ?? .None) ?? return .None))
+    let size: u64 = 0
+    for (_, t) in s.tables { size += t.size() }
+    while size > TABLES_BYTES && s.tables.len() > 1 {
+        size -= s.tables[0].1.size()
+        let _ = s.tables.try_remove(0)
+    }
+    .Some(s.tables.len() - 1)
+}
+
+/// Finds a place in the table of a map.
+@inline(never)
+priv fn Shelf.step(mut s: Shelf, dir: str, id: str, line: u64, col: u64, used: bool, now: i64) -> Result<MapStep, str> needs { std.sys.Fs } {
+    let i = s.table(dir, id) ?? return .Err("There is no source map for this script.")
+    if used && now - s.tables[i].1.used > HOUR_MS { s.tables[i].1.note_use("$dir/maps/$id.map", now) }
+    if s.tables[i].1.why.len() > 0 { return .Err("The source map can't be used. ${s.tables[i].1.why}") }
+    .Ok(s.tables[i].1.step(line, col) ?? return .Err(NOT_IN_MAP))
+}
+
+const NOT_IN_MAP: str = "The source map doesn't have this place."
+
+@inline(never)
+priv fn Shelf.offer(mut s: Shelf, dir: str, offers: Vec<Offer>, force: bool, skip: bool, now: i64) -> Vec<Offer> needs { std.sys.Fs } fails { Wrong } {
+    let out: Vec<Offer> = []
+    for o in offers {
+        if o.chunk.len() == 0 || o.chunk.len() > 200 || out.any({ x => x.chunk == o.chunk }) { fail Wrong { status: 400, code: "invalid_chunk_ids", why: "Every chunk ID has to have 1 to 200 letters, and to be there once." } }
+        let id = map_id(o.chunk)
+        if s.table(dir, id) is .Some(i) && s.tables[i].1.why.len() == 0 {
+            let same = std.bytes.eq(s.tables[i].1.mark, content_mark(o.hash))
+            if !same && !force && !skip { fail Wrong { status: 400, code: "content_hash_mismatch", why: "Symbol set ${o.chunk} already exists with different content." } }
+            if same || skip {
+                // The site still has this script, and says so.
+                s.tables[i].1.note_use("$dir/maps/$id.map", now)
+                continue
+            }
+        }
+        out.push(o.clone())
+    }
+    out
+}
+
+/// Reads one upload, and puts what comes of it in the place of what was there.
+@inline(never)
+priv fn read_new(dir: str, id: str, now: i64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Another upload for the same script can come in the meantime, so this one gets a name of its own.
+    if std.sys.Fs.exists("$dir/maps/$id.new")? { std.sys.Fs.rename("$dir/maps/$id.new", "$dir/maps/$id.now")? }
+    std.sys.Fs.write_atomic("$dir/maps/$id.map", make_map(std.sys.Fs.read("$dir/maps/$id.now")?, now))?
+}
+
+pub layer Maps.Disk(move dir: str): Maps needs { std.sys.Fs } fails { std.sys.IoError } {
+    let shelf: Shared<Mutex<Shelf>> = open_shelf(dir)?
+    let some: Shared<std.sync.Atomic<bool>> = any_flag(dir)
+
+    fn any() -> bool { std.sync.Shared.with(some, { f => f.load(.Relaxed) }) }
+
+    fn offer(offers: Vec<Offer>, force: bool, skip: bool, now: i64) -> Vec<Offer> fails { Wrong } {
+        std.sync.Shared.with_mutex(shelf, { mut s => s.offer(dir, offers, force, skip, now)? })
+    }
+
+    fn take(id: str, sent: [u8]) -> bool {
+        let done: Option<()> = try std.sys.Fs.write_atomic("$dir/maps/$id.new", sent)
+        done is .Some(_)
+    }
+
+    fn has(id: str) -> bool {
+        let here = false
+        for ending in ["new", "now", "map"] { if std.sys.Fs.exists("$dir/maps/$id.$ending") ?? false { here = true } }
+        if here {
+            std.sync.Shared.with_mutex(shelf, { mut s => s.news = true })
+            std.sync.Shared.with(some, { f => f.store(true, .Relaxed) })
+        }
+        here
+    }
+
+    fn work(now: i64) {
+        let news = std.sync.Shared.with_mutex(shelf, { mut s => std.mem.replace(mut s.news, false) })
+        if !news { return }
+        // Reading a large one takes a while, and nobody waits for that.
+        for name in files_in(dir) { if name.ends_with(".new") || name.ends_with(".now") {
+            let id = name[..name.len() - 4].clone()
+            read_new(dir, id, now) ?? ()
+            std.sys.Fs.remove("$dir/maps/$id.now") ?? ()
+            std.sync.Shared.with_mutex(shelf, { mut s => s.tables.retain({ t => t.0 != id }) })
+        } }
+    }
+
+    fn trace(chunk: str, line: u64, col: u64, code: bool, used: bool, now: i64) -> Result<Origins, str> {
+        let id = map_id(chunk)
+        match std.sync.Shared.with_mutex(shelf, { mut s => s.step(dir, id, line, col, used, now) }) {
+            .Err(why) => .Err(why.clone())
+            .Ok(step) => {
+                let r: Option<Option<Origins>> = try step.read("$dir/maps/$id.map", code)
+                .Ok((r ?? .None) ?? return .Err(NOT_IN_MAP))
+            }
+        }
+    }
+
+    fn tidy(before: i64) {
+        for name in files_in(dir) {
+            let read: Option<Option<MapTable>> = try open_table("$dir/maps/$name")
+            if (read ?? .None) is .Some(t) && t.used < before { std.sys.Fs.remove("$dir/maps/$name") ?? () }
+        }
+        std.sync.Shared.with_mutex(shelf, { mut s => s.tables = [] })
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Frames
+
+/// How many frames of one request are looked up. Browsers send fewer than fifty with an error.
+const MAX_LOOKUPS: u64 = 1_000
+
+/// How to look at frames.
+priv struct Reading {
+    /// With the code around each place, and the reason when there is none.
+    show: bool
+    now: i64
+    left: u64 = MAX_LOOKUPS
+}
+
+/// An object with other JSON in one of its fields.
+priv fn with_field(c: std.json.Cursor, key: str, value: [u8]) -> Vec<u8> fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let fields = c
+    out.push_byte('{')
+    while fields.next_field()? is .Some(f) {
+        if out.len() > 1 { out.push_byte(',') }
+        let name = std.json.key_str(f.key_raw)?
+        out.push_str(std.json.encode(name))
+        out.push_byte(':')
+        out.push_bytes(if name == key { value } else { f.value.raw()? })
+    }
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The same list in which some things are other JSON, or nothing if it stays as it is.
+priv fn change_each(c: std.json.Cursor, f: (std.json.Cursor) -> Option<Vec<u8>>) -> Option<Vec<u8>> fails { std.json.Bad } {
+    let out = std.bytes.Bytes.new()
+    let any = false
+    let list = c
+    out.push_byte('[')
+    while list.next_elem()? is .Some(e) {
+        if out.len() > 1 { out.push_byte(',') }
+        if f(e) is .Some(other) {
+            out.push_bytes(other)
+            any = true
+        } else { out.push_bytes(e.raw()?) }
+    }
+    out.push_byte(']')
+    if any { .Some(std.bytes.Bytes.into_vec(move out)) } else { .None }
+}
+
+const RESOLVED_FIELDS: [str; 10] = ["resolved", "source", "line", "column", "resolved_name", "mangled_name", "lang", "context", "resolve_failure", "in_app"]
+
+/// A frame with the names that PostHog uses for the developer's own place.
+priv fn clear_frame(f: std.json.Cursor, mut r: Reading) -> Option<Vec<u8>> needs { Maps } fails { std.json.Bad } {
+    let .Some(chunk) = f.opt_str("chunk_id")? else { return .None }
+    let .Some(line) = f.opt_u64("lineno")? else { return .None }
+    let .Some(col) = f.opt_u64("colno")? else { return .None }
+    if r.left == 0 { return .None }
+    r.left -= 1
+    let t = Maps.trace(chunk, line, col, r.show, !r.show, r.now)
+    if !r.show && t is .Err(_) { return .None }
+    let name = f.str_or("function", "?")?
+    let own = f.bool_or("in_app", false)?
+    let out = "{"
+    let fields = f
+    while fields.next_field()? is .Some(x) {
+        let key = std.json.key_str(x.key_raw)?
+        if !is_one_of(RESOLVED_FIELDS, key) { put_field(mut out, key, std.text.from_utf8_lossy(x.value.raw()?)) }
+    }
+    put_field(mut out, "mangled_name", js(name))
+    put_field(mut out, "lang", "\"javascript\"")
+    put_field(mut out, "resolved", if t is .Ok(_) { "true" } else { "false" })
+    match t {
+        .Ok(o) => {
+            own = own && !o.ignored
+            put_field(mut out, "source", js(o.source))
+            put_field(mut out, "line", "${o.line}")
+            put_field(mut out, "column", "${o.col}")
+            if o.name.len() > 0 { put_field(mut out, "resolved_name", js(o.name)) }
+            if o.code.len() > 0 {
+                let lists: [str; 3] = ["", "", ""]
+                for i in 0..o.code.len() {
+                    let k: u64 = if o.first + i < o.line { 0 } else if o.first + i == o.line { 1 } else { 2 }
+                    lists[k].push("${if lists[k].len() > 0 { "," } else { "" }}{\"number\":${o.first + i},\"line\":${js(o.code[i])}}")
+                }
+                put_field(mut out, "context", "{\"before\":[${lists[0]}],\"line\":${lists[1]},\"after\":[${lists[2]}]}")
+            }
+        }
+        .Err(why) => put_field(mut out, "resolve_failure", js(why))
+    }
+    put_field(mut out, "in_app", "$own")
+    out.push("}")
+    .Some(std.bytes.of_str(out))
+}
+
+@inline(never)
+priv fn put_field(mut out: str, key: str, value: str) {
+    if out.len() > 1 { out.push(",") }
+    out.push(js(key))
+    out.push(":")
+    out.push(value)
+}
+
+/// An exception with other frames.
+priv fn clear_exception(e: std.json.Cursor, mut r: Reading) -> Option<Vec<u8>> needs { Maps } fails { std.json.Bad } {
+    let .Some(stack) = e.opt_field("stacktrace")? else { return .None }
+    let .Some(frames) = stack.opt_field("frames")? else { return .None }
+    let .Some(clear) = change_each(frames, { f =>
+        // A frame that makes no sense stays as it is.
+        let x: Option<Option<Vec<u8>>> = try clear_frame(f, mut r)
+        x ?? .None
+    })? else { return .None }
+    let other = with_field(stack, "frames", clear)?
+    if r.show { other = with_field(std.json.Cursor.new(other), "type", "\"resolved\"")? }
+    .Some(with_field(e, "stacktrace", other)?)
+}
+
+priv fn clear_list(list: std.json.Cursor, mut r: Reading) -> Option<Vec<u8>> needs { Maps } fails { std.json.Bad } {
+    change_each(list, { e =>
+        let x: Option<Option<Vec<u8>>> = try clear_exception(e, mut r)
+        x ?? .None
+    })?
+}
+
+priv fn clear_properties(c: std.json.Cursor, mut r: Reading) -> Option<Vec<u8>> needs { Maps } fails { std.json.Bad } {
+    let .Some(list) = c.opt_field("$$exception_list")? else { return .None }
+    let .Some(other) = clear_list(list, mut r)? else { return .None }
+    .Some(with_field(c, "$$exception_list", other)?)
+}
+
+priv fn clear_event(e: std.json.Cursor, mut r: Reading) -> Option<Vec<u8>> needs { Maps } fails { std.json.Bad } {
+    let .Some(properties) = e.opt_field("properties")? else { return .None }
+    let .Some(other) = clear_properties(properties, mut r)? else { return .None }
+    .Some(with_field(e, "properties", other)?)
+}
+
+priv fn mentions_scripts(json: [u8]) -> bool { std.bytes.find(json, 0, json.len(), "\"chunk_id\"") < json.len() }
+
+/// What an SDK sent, in which errors say where they happened in the developer's own code. Nothing if there is nothing to say.
+pub fn clear_body(body: [u8], now: i64) -> Option<Vec<u8>> needs { Maps } {
+    if !Maps.any() { return .None }
+    let json: Vec<u8> = []
+    if !body_json(body, mut json) || !mentions_scripts(json) { return .None }
+    let r = Reading { show: false, now }
+    let done: Option<Option<Vec<u8>>> = try {
+        let c = std.json.Cursor.new(json)
+        if c.kind()? is .Array { clear_events(c, mut r)? } else if c.opt_field("batch")? is .Some(list) {
+            if clear_events(list, mut r)? is .Some(other) { .Some(with_field(c, "batch", other)?) } else { .None }
+        } else { clear_event(c, mut r)? }
+    }
+    done ?? .None
+}
+
+priv fn clear_events(list: std.json.Cursor, mut r: Reading) -> Option<Vec<u8>> needs { Maps } fails { std.json.Bad } {
+    change_each(list, { e =>
+        let x: Option<Option<Vec<u8>>> = try clear_event(e, mut r)
+        x ?? .None
+    })?
+}
+
+/// The exceptions of an event, with the code around every place, for somebody who has the key.
+pub fn show_exceptions(json: str, now: i64) -> str needs { Maps } {
+    if !mentions_scripts(json) { return json.clone() }
+    let c = std.json.Cursor.new(json)
+    let r = Reading { show: true, now }
+    // A list of exceptions, or all properties of an event.
+    let done: Option<Option<Vec<u8>>> = try { if c.kind()? is .Array { clear_list(c, mut r)? } else { clear_properties(c, mut r)? } }
+    if (done ?? .None) is .Some(other) { std.text.from_utf8_lossy(other) } else { json.clone() }
+}
+
+/// Where an error happened. If it came in before the map of its script, `at` has the place to look up.
+pub fn show_place(place: str, at: str, now: i64) -> str needs { Maps } {
+    let parts = at.split(":")
+    let n = parts.len()
+    if n < 3 { return place.clone() }
+    let line: u64 = std.num.parse_u64(parts[n - 2]) ?? 0
+    let col: u64 = std.num.parse_u64(parts[n - 1]) ?? 0
+    let chunk = std.text.join([parts[i].clone() for i in 0..n - 2], ":")
+    if Maps.trace(chunk, line, col, false, false, now) is .Ok(o) { place_text(o.name, o.source, o.line) } else { place.clone() }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Addresses
+
+/// Whether this is the address for one upload. It is signed, and needs no key.
+pub fn is_map_upload(path: str) -> bool { path.starts_with("/api/") && path.ends_with("/error_tracking/symbol_sets/upload") }
+
+/// Only this server can sign an address, for one map with one content, and until some time.
+priv fn sign(what: str, key: str) -> str { std.enc.hex_str(std.hash.blake3_keyed(std.hash.blake3(key), "upload $what")) }
+
+/// Takes one upload: the bytes themselves, or in a form as older versions of PostHog's tool send them.
+pub fn take_map(req: http.Request, ask: Ask, key: str) -> http.Response needs { Maps } {
+    let at = ask.get("for").split(".")
+    if at.len() != 3 || !std.crypto.ct_eq(ask.get("sign"), sign(ask.get("for"), key)) || (std.num.parse_i64(at[2]) ?? 0) < ask.now { return problem(403, "authentication_error", "permission_denied", "This upload address is wrong or too old.") }
+    let body = if req.method() == .Post { file_in_form(req.body_bytes()) } else { req.body_bytes() }
+    if upload_problem(body) is .Some(why) { return wrong_input(why) }
+    let sent = std.text.from_hex(at[1]) ?? []
+    sent.push_bytes(body)
+    if Maps.take(at[0], sent) { http.Response.empty(200) } else { problem(503, "server_error", "error", "The disk didn't take it. Try again.") }
+}
+
+/// The file in a form with several parts. It is the last one, and its name is `file`.
+priv fn file_in_form(body: [u8]) -> [u8] from { body } {
+    let edge = std.bytes.trim_ascii(body[..std.bytes.find_byte(body, 0, body.len(), '\n')])
+    let named = std.bytes.find(body, 0, body.len(), "name=\"file\"")
+    let start = std.num.min(std.bytes.find(body, named, body.len(), "\r\n\r\n") + 4, body.len())
+    let end = std.bytes.rfind(body, edge) ?? 0
+    if edge.len() < 3 || end < start + 2 { body[..0] } else { body[start..end - 2] }
+}
+
+/// What PostHog's tools ask under `error_tracking/symbol_sets/` and `error_tracking/releases/`. `what` is the end of the address.
+pub fn maps_answer(req: http.Request, ask: Ask, what: str, key: str) -> http.Response needs { Maps } {
+    // Nothing here needs releases, so they aren't kept. The same one always gets the same id.
+    if what == "hash" { return not_here() }
+    if req.method() != .Post { return wrong_method() }
+    try { as_json(201, post_maps(what, req.body_bytes(), ask, key)?) } catch {
+        std.json.Bad { .. } => wrong_input("This isn't what PostHog's tools send.")
+        w => problem(w.status, "validation_error", w.code, w.why)
+    }
+}
+
+priv fn post_maps(what: str, body: [u8], ask: Ask, key: str) -> str needs { Maps } fails { Wrong, std.json.Bad } {
+    let c = std.json.Cursor.new(body)
+    let out = "{"
+    match what {
+        "releases" => {
+            let hash = c.str_or("hash_id", "")?
+            let version = c.str_or("version", "")?
+            let project = c.str_or("project", "")?
+            put_field(mut out, "id", js(uuid_of("release $hash $project $version")))
+            put_field(mut out, "hash_id", js(hash))
+            put_field(mut out, "version", js(version))
+            put_field(mut out, "project", js(project))
+            put_field(mut out, "created_at", js(iso(ask.now)))
+            put_field(mut out, "metadata", "null")
+        }
+        "bulk_check_upload" | "bulk_start_upload" => {
+            let offers: Vec<Offer> = []
+            let list = c.field("symbol_sets")?
+            while list.next_elem()? is .Some(e) && offers.len() < MAX_OFFERS { offers.push(Offer { chunk: e.field("chunk_id")?.as_str()?, hash: e.opt_str("content_hash")? ?? "" }) }
+            let needed = Maps.offer(offers, c.bool_or("force", false)?, c.bool_or("skip_on_conflict", false)?, ask.now)?
+            if what == "bulk_check_upload" { put_field(mut out, "chunk_ids_to_upload", std.json.encode([o.chunk.clone() for o in needed])) } else {
+                let map = "{"
+                for o in needed {
+                    let id = map_id(o.chunk)
+                    let what = "$id.${std.enc.hex_str(content_mark(o.hash))}.${ask.now + HOUR_MS}"
+                    let url = js("${ask.home}/api/projects/1/error_tracking/symbol_sets/upload?for=$what&sign=${sign(what, key)}")
+                    put_field(mut map, o.chunk, "{\"symbol_set_id\":\"$id\",\"presigned_url\":{\"url\":$url,\"fields\":{}},\"presigned_put_url\":$url}")
+                }
+                put_field(mut out, "id_map", "$map}")
+            }
+        }
+        "bulk_finish_upload" => {
+            let all = c.field("content_hashes")?
+            while all.next_field()? is .Some(f) {
+                let id = std.json.key_str(f.key_raw)?
+                if pack_uuid(id) is .None || !Maps.has(id) { fail Wrong { status: 400, code: "file_not_found", why: "No file has been uploaded for one of the symbol sets." } }
+            }
+            put_field(mut out, "success", "true")
+        }
+        _ => fail Wrong { status: 404, code: "not_found", why: "Not found." }
+    }
+    "$out}"
+}

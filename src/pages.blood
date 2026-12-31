@@ -35,7 +35,7 @@ pub fn login_page(wrong: bool) -> http.Response {
     whole("Sign in", "<div class=\"gate\"><form method=\"post\"><div class=\"mark\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</div><label for=\"key\">Your key. The server printed it when it started, and it is in <code>settings.json</code>.</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" autofocus required>${if wrong { "<p class=\"wrong\">That isn't the key.</p>" } else { "" }}<button>Sign in</button></form></div>")
 }
 
-pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match ask.path {
         "/" => overview(ask)
         "/events" => events_page(ask)
@@ -595,10 +595,10 @@ priv fn replay_file(ask: Ask) -> http.Response needs { Replays } {
 // ---------------------------------------------------------------------------------------------------------
 // Errors
 
-priv fn errors_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn errors_page(ask: Ask) -> http.Response needs { Maps, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let desk = Desk.read()
     let show = ask.get("show")
-    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), any(properties.$$issue_place), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
+    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), any(properties.$$issue_place), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)), any(properties.$$issue_at) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
     let days = table("SELECT properties.$$issue AS issue, dateDiff('day', timestamp, now()) AS d, count() FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue, d LIMIT 20000", ask.now)
     let now = local_now(ask.now)
     let rows = ""
@@ -614,7 +614,7 @@ priv fn errors_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
             if at <= 30 { bars[30 - at] = d[2].num() ?? 0.0 }
         } }
         let last = if cell(a, i, 6) is .Time(t) { t } else { now }
-        rows.push("<tr data-to=\"/error?id=$id\"><td><a href=\"/error?id=$id\"><b>${esc(cell(a, i, 1).show())}</b> ${esc(clip(cell(a, i, 2).show(), 160))}</a><br><span class=\"soft\">${esc(cell(a, i, 3).show())}</span></td><td class=\"wide\">${spark(bars)}</td><td class=\"n\">${pretty(count_in(a, i, 5))}</td><td class=\"n\">${pretty(count_in(a, i, 4))}</td><td class=\"t\">${ago(now - last)}</td></tr>")
+        rows.push("<tr data-to=\"/error?id=$id\"><td><a href=\"/error?id=$id\"><b>${esc(cell(a, i, 1).show())}</b> ${esc(clip(cell(a, i, 2).show(), 160))}</a><br><span class=\"soft\">${esc(show_place(cell(a, i, 3).show(), cell(a, i, 8).show(), ask.now))}</span></td><td class=\"wide\">${spark(bars)}</td><td class=\"n\">${pretty(count_in(a, i, 5))}</td><td class=\"n\">${pretty(count_in(a, i, 4))}</td><td class=\"t\">${ago(now - last)}</td></tr>")
     }
     if rows.len() == 0 { rows = "<tr><td colspan=\"5\" class=\"soft\">${if show.len() == 0 { "No open errors in the last 30 days" } else { "None" }}</td></tr>" }
     let tabs = ""
@@ -631,7 +631,7 @@ priv fn state_of(desk: Settings, id: str, last: i64) -> str {
     "open"
 }
 
-priv fn error_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn error_page(ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let id = ask.get("id")
     let filter = "event = '$$exception' AND properties.$$issue = ${quote(id)}"
     let a = table("SELECT properties.$$issue_type, properties.$$issue_message, properties.$$exception_list, timestamp, properties.$$current_url, distinct_id, $$session_id, toUnixTimestamp64Milli(timestamp) FROM events WHERE $filter ORDER BY timestamp DESC LIMIT 30", ask.now)
@@ -649,42 +649,25 @@ priv fn error_page(ask: Ask) -> http.Response needs { Store, People, Desk, Repla
         visits.push("<tr><td class=\"t\">${when(cell(a, i, 3), today)}</td><td><a href=\"/person?id=${encode(cell(a, i, 5).show())}\">${esc(short_id(cell(a, i, 5).show()))}</a></td><td>${esc(url_path(cell(a, i, 4).show()).to_owned())}</td><td>$watch</td></tr>")
     }
     let buttons = if state == "open" { "<button name=\"do\" value=\"solve\">Mark as solved</button><button name=\"do\" value=\"ignore\" class=\"quiet\">Ignore</button>" } else { "<button name=\"do\" value=\"open\" class=\"quiet\">Open again</button>" }
-    page(cell(a, 0, 0).show(), "/errors", "<div class=\"top\"><h1>${esc(cell(a, 0, 0).show())}</h1><form method=\"post\" class=\"line\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">$buttons</form></div><div class=\"stack\"><p style=\"font-size:18px\">${esc(cell(a, 0, 1).show())}</p><div class=\"pair\"><div class=\"stack\">${frames(cell(a, 0, 2).show())}<table class=\"table\"><thead><tr><th>When</th><th>Who</th><th>Page</th><th></th></tr></thead><tbody>$visits</tbody></table></div><div class=\"stack\"><div>${line_chart(line)}</div><dl><dt>Times</dt><dd>${pretty(count_in(sum, 0, 0))}</dd><dt>People</dt><dd>${pretty(count_in(sum, 0, 1))}</dd><dt>First</dt><dd>${when(cell(sum, 0, 2), today)}</dd><dt>Last</dt><dd>${when(cell(sum, 0, 3), today)}</dd></dl>${list("$$browser", "Browsers", filter, "range=30d", ask.now)}</div></div></div>")
+    page(cell(a, 0, 0).show(), "/errors", "<div class=\"top\"><h1>${esc(cell(a, 0, 0).show())}</h1><form method=\"post\" class=\"line\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">$buttons</form></div><div class=\"stack\"><p style=\"font-size:18px\">${esc(cell(a, 0, 1).show())}</p><div class=\"pair\"><div class=\"stack\">${frames(show_exceptions(cell(a, 0, 2).show(), ask.now))}<table class=\"table\"><thead><tr><th>When</th><th>Who</th><th>Page</th><th></th></tr></thead><tbody>$visits</tbody></table></div><div class=\"stack\"><div>${line_chart(line)}</div><dl><dt>Times</dt><dd>${pretty(count_in(sum, 0, 0))}</dd><dt>People</dt><dd>${pretty(count_in(sum, 0, 1))}</dd><dt>First</dt><dd>${when(cell(sum, 0, 2), today)}</dd><dt>Last</dt><dd>${when(cell(sum, 0, 3), today)}</dd></dl>${list("$$browser", "Browsers", filter, "range=30d", ask.now)}</div></div></div>")
 }
 
-/// The stack of an exception, the innermost call first, with the code around it if the SDK sent that.
+/// The stack of an exception, the innermost call first, with the code around it if the SDK or a source map has that.
 priv fn frames(json: str) -> str {
-    let list: Vec<str> = []
-    let done: Option<()> = try {
-        let c = std.json.Cursor.new(json)
-        if c.next_elem()? is .Some(e) && e.opt_field("stacktrace")? is .Some(stack) && stack.opt_field("frames")? is .Some(inner) {
-            let fs = inner
-            while fs.next_elem()? is .Some(f) {
-                let own = f.bool_or("in_app", false)?
-                let file = f.opt_str("filename")? ?? ""
-                let item = "<li${if own { "" } else { " class=\"lib\"" }}><code><b>${esc(f.opt_str("function")? ?? "?")}</b> ${esc(file)}:${f.opt_u64("lineno")? ?? 0}</code>"
-                if f.opt_str("context_line")? is .Some(line) {
-                    item.push("<pre>")
-                    if f.opt_field("pre_context")? is .Some(b) {
-                        let before = b
-                        while before.next_elem()? is .Some(x) { item.push("${esc(x.as_str()?)}\n") }
-                    }
-                    item.push("<mark>${esc(line)}</mark>")
-                    if f.opt_field("post_context")? is .Some(b) {
-                        let after = b
-                        while after.next_elem()? is .Some(x) { item.push("${esc(x.as_str()?)}\n") }
-                    }
-                    item.push("</pre>")
-                }
-                item.push("</li>")
-                list.push(item)
-            }
+    let steps = steps_of(json)
+    if steps.len() == 0 { return "<p class=\"soft\">The SDK sent no stack trace.</p>" }
+    let out = "<ol class=\"frames\">"
+    for s in steps {
+        out.push("<li${if s.own { "" } else { " class=\"lib\"" }}><code><b>${esc(s.func)}</b> ${esc(s.file)}:${s.line}</code>")
+        if s.why.len() > 0 && s.own { out.push("<br><span class=\"soft\">${esc(s.why)}</span>") }
+        if s.code[1].len() > 0 {
+            out.push("<pre>")
+            for k in 0..3u64 { for x in s.code[k] { out.push(if k == 1 { "<mark>${esc(x)}</mark>" } else { "${esc(x)}\n" }) } }
+            out.push("</pre>")
         }
+        out.push("</li>")
     }
-    let _ = done
-    if list.len() == 0 { return "<p class=\"soft\">The SDK sent no stack trace.</p>" }
-    list.reverse()
-    "<ol class=\"frames\">${std.text.join(list, "")}</ol>"
+    "$out</ol>"
 }
 
 priv fn settle_error(req: http.Request, ask: Ask) -> http.Response needs { Desk } {

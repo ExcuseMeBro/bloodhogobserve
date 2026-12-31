@@ -17,12 +17,12 @@ pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
-pub layer Front: http.App needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Front: http.App needs { Maps, Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
     fn handle(mut req: http.Request) -> http.Response { open_door(req) }
 }
 
-priv fn open_door(req: http.Request) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn open_door(req: http.Request) -> http.Response needs { Maps, Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
     let sdk = sdk_route(path)
@@ -35,6 +35,7 @@ priv fn open_door(req: http.Request) -> http.Response needs { Store, People, Des
     if path.starts_with("/_/") { return file(path[3..].clone(), true) }
     if path == "/favicon.ico" || path == "/icon.svg" { return file("icon.svg", false) }
     let key = Desk.read().key
+    if is_map_upload(path) { return take_map(req, ask, key) }
     if path == "/login" { return login(req, ask, key) }
     let program = path.starts_with("/api/") || path == "/mcp" || path.starts_with("/flags/definitions")
     let has_key = program && (bearer_ok(req, key) || std.crypto.ct_eq(ask.get("personal_api_key"), key))
@@ -90,7 +91,11 @@ priv fn cookie_ok(req: http.Request, key: str) -> bool {
     false
 }
 
-priv fn bearer_ok(req: http.Request, key: str) -> bool { std.crypto.ct_eq(req.bearer() ?? "", key) }
+/// PostHog's own tools only take a key that starts with `phx_`, so that may stand in front of ours.
+priv fn bearer_ok(req: http.Request, key: str) -> bool {
+    let given = req.bearer() ?? ""
+    std.crypto.ct_eq(given, key) || std.crypto.ct_eq(given, "phx_$key")
+}
 
 priv fn login(req: http.Request, ask: Ask, key: str) -> http.Response {
     let next = ask.get("next")
@@ -144,7 +149,7 @@ priv fn all_tokens(s: Settings) -> Vec<str> {
 @derive(std.Json)
 priv struct Done { status: str }
 
-priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response needs { Store, Desk, Replays, std.sys.Clock } {
+priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response needs { Maps, Store, Desk, Replays, std.sys.Clock } {
     let now = now_ms()
     let s = Desk.read()
     match kind {
@@ -153,9 +158,12 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
             let sent: Option<i64> = if req.header("posthog-request-timestamp") is .Some(t) { parse_time(t) } else { .None }
             let a = Arrival { now, sent, token: req.bearer() ?? "", tokens: all_tokens(s) }
             // Very small apps send events in the address: /e/?data=…
-            let body: Vec<u8> = if req.method() == .Get { req.query().to_vec() } else { [] }
-            let given: [u8] = if req.method() == .Get { body } else { req.body_bytes() }
-            let r = try Store.add(given, a, kind == .EventsV1)
+            let asked: Vec<u8> = if req.method() == .Get { req.query().to_vec() } else { [] }
+            let given: [u8] = if req.method() == .Get { asked } else { req.body_bytes() }
+            // Errors get the names from source maps before they are kept, so that they stay the same issue.
+            let clear = clear_body(given, now) ?? []
+            let body: [u8] = if clear.len() > 0 { clear } else { given }
+            let r = try Store.add(body, a, kind == .EventsV1)
             match r {
                 .Ok(added) => {
                     if kind == .Events { return http.Response.json(200, Done { status: "Ok" }) }

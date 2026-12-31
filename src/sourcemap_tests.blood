@@ -1,0 +1,51 @@
+namespace bloodstat
+
+/// What a tool uploads: the mark, version 1, type 2, and then the script and the map with their lengths.
+pub fn packed_map(script: str, map: str) -> Vec<u8> {
+    let out: Vec<u8> = std.bytes.of_str("posthog_error_tracking")
+    out.push_u32_le(1)
+    out.push_u32_le(2)
+    out.push_u64_le(script.len())
+    out.push_bytes(script)
+    out.push_u64_le(map.len())
+    out.push_bytes(map)
+    out
+}
+
+/// A small shop, made by esbuild.
+pub const SMALL: str = r##"function c(e){if(e.lines.length===0)throw new TypeError(`Order ${e.id} is empty`);return e.lines.length*7}var r=class{total=0;addOrder(n){let i=c(n);return this.total+=i,this.total}};var o=new r,t=e=>(console.log("checking out",e),o.addOrder({id:e,lines:[]}));document.querySelector("#pay")?.addEventListener("click",()=>{t(41)});window.checkOut=t;"##
+pub const SMALL_MAP: str = r##"{"version":3,"sources":["../src/pay.ts","../src/main.ts"],"sourcesContent":["export interface Order { id: number; lines: string[] }\n\n/** Works out what an order costs — with a euro sign € to test wide letters. */\nexport function priceOf(order: Order): number {\n  if (order.lines.length === 0) {\n    throw new TypeError(`Order ${order.id} is empty`);\n  }\n  return order.lines.length * 7;\n}\n\nexport class Till {\n  private total = 0;\n  addOrder(order: Order) {\n    const price = priceOf(order);\n    this.total += price;\n    return this.total;\n  }\n}\n","import { Till } from './pay';\n\nconst till = new Till();\nconst checkOut = (id: number) => {\n  console.log('checking out', id);\n  return till.addOrder({ id, lines: [] });\n};\ndocument.querySelector('#pay')?.addEventListener('click', () => { checkOut(41); });\n(window as any).checkOut = checkOut;\n"],"mappings":"AAGO,SAASA,EAAQC,EAAsB,CAC5C,GAAIA,EAAM,MAAM,SAAW,EACzB,MAAM,IAAI,UAAU,SAASA,EAAM,EAAE,WAAW,EAElD,OAAOA,EAAM,MAAM,OAAS,CAC9B,CAEO,IAAMC,EAAN,KAAW,CACR,MAAQ,EAChB,SAASD,EAAc,CACrB,IAAME,EAAQH,EAAQC,CAAK,EAC3B,YAAK,OAASE,EACP,KAAK,KACd,CACF,ECfA,IAAMC,EAAO,IAAIC,EACXC,EAAYC,IAChB,QAAQ,IAAI,eAAgBA,CAAE,EACvBH,EAAK,SAAS,CAAE,GAAAG,EAAI,MAAO,CAAC,CAAE,CAAC,GAExC,SAAS,cAAc,MAAM,GAAG,iBAAiB,QAAS,IAAM,CAAED,EAAS,EAAE,CAAG,CAAC,EAChF,OAAe,SAAWA","names":["priceOf","order","Till","price","till","Till","checkOut","id"]}"##
+
+/// `file:line:column function` of the place in a script where this text is.
+priv fn place_in(script: str, map: str, text: str) -> str {
+    provide { std.sys.MemFs } {
+        let sent: Vec<u8> = Vec.filled(32, 7)
+        sent.push_bytes(packed_map(script, map))
+        std.sys.Fs.write("/m", make_map(move sent, 5)) ?? return "no file"
+        let at: Option<u64> = try script.find(text)
+        let line: u64 = 1
+        let col: u64 = 1
+        let front = script[..at ?? return "no such text"].clone()
+        for b in std.bytes.of_str(front.replace("€", "e")) {
+            if b == '\n' {
+                line += 1
+                col = 1
+            } else { col += 1 }
+        }
+        let table: Option<Option<MapTable>> = try open_table("/m")
+        let t = (table ?? .None) ?? return "no table"
+        if t.why.len() > 0 { return t.why }
+        let step = t.step(line, col) ?? return "nowhere"
+        let found: Option<Option<Origins>> = try step.read("/m", true)
+        let o = (found ?? .None) ?? return "nowhere"
+        "${o.source}:${o.line}:${o.col} ${o.name}"
+    }
+}
+
+test "a place in a small script leads to the developer's own line and function" {
+    assert place_in(SMALL, SMALL_MAP, "new TypeError") == "../src/pay.ts:6:11 priceOf"
+    assert place_in(SMALL, SMALL_MAP, "c(n)") == "../src/pay.ts:14:19 Till.addOrder"
+    assert place_in(SMALL, SMALL_MAP, "addOrder({") == "../src/main.ts:6:15 checkOut"
+    assert place_in(SMALL, SMALL_MAP, "t(41)") == "../src/main.ts:8:67 <anonymous>"
+    assert place_in(SMALL, SMALL_MAP, "o=new") == "../src/main.ts:3:7 "
+}
