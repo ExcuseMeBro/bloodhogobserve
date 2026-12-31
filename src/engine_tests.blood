@@ -173,6 +173,31 @@ test "questions that look in other questions, and funnels" {
     }
 }
 
+test "a long list has everybody once, also in pages and among equals" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+        let events: Vec<str> = []
+        // 3,000 people with one, two or three events.
+        for i in 0..3000u64 { for k in 0..i % 3 + 1 { events.push("{\"event\":\"e\",\"distinct_id\":\"p$i\",\"timestamp\":\"2026-12-01T10:00:0$k.000Z\"}") } }
+        assert Store.add("{\"api_key\":\"phc_a\",\"batch\":[${std.text.join(events, ",")}]}", Arrival { now: 1_798_672_460_000, trusted: true }, false)?.events == 6000
+        for order in ["n DESC", "n", "n DESC, distinct_id", "max(timestamp)"] {
+            let seen: Set<str> = Set.new()
+            let last: f64 = if order.starts_with("n DESC") { 99.0 } else { 0.0 }
+            for page in 0..31u64 {
+                let a = ask("SELECT distinct_id, count() AS n FROM events GROUP BY distinct_id ORDER BY $order LIMIT 100 OFFSET ${page * 100}", 1_798_672_460_000)?
+                assert a.rows.len() == (if page < 30 { 100 } else { 0 }) && a.more == (page < 29)
+                for r in a.rows {
+                    assert seen.insert(r[0].show())
+                    let n = r[1].num() ?? 0.0
+                    if order == "n" { assert n >= last } else if order.starts_with("n DESC") { assert n <= last }
+                    last = n
+                }
+            }
+            assert seen.len() == 3000
+        }
+        assert ask("SELECT distinct_id FROM events GROUP BY distinct_id LIMIT 2999", 1_798_672_460_000)?.more && !ask("SELECT distinct_id FROM events GROUP BY distinct_id LIMIT 3000", 1_798_672_460_000)?.more
+    }
+}
+
 test "days follow the clock on the wall" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
         load(shop())?

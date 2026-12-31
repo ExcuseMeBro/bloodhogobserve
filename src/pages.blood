@@ -548,7 +548,10 @@ priv fn people_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
 
 /// The newest people for whom something is true.
 priv fn people_table(filter: str, at: i64) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let a = table("SELECT any(distinct_id), any(person.properties.name), any(person.properties.email), min(timestamp), max(timestamp) AS last, count(), uniq($$session_id), any(properties.$$timezone) FROM events WHERE $filter GROUP BY person_id ORDER BY last DESC LIMIT 100", at)
+    // First who they are, and then the rest about only these.
+    let who = table("SELECT person_id, max(timestamp) AS last FROM events WHERE $filter GROUP BY person_id ORDER BY last DESC LIMIT 100", at)
+    let these = if who.rows.len() == 0 { "1 = 2" } else { "timestamp > now() - INTERVAL 90 DAY AND person_id IN (${std.text.join([r[0].show() for r in who.rows], ", ")})" }
+    let a = table("SELECT any(distinct_id), any(person.properties.name), any(person.properties.email), min(timestamp), max(timestamp) AS last, count(), uniq($$session_id), any(properties.$$timezone) FROM events WHERE $these GROUP BY person_id ORDER BY last DESC", at)
     let now = local_now(at)
     let rows = ""
     for i in 0..a.rows.len() {

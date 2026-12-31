@@ -911,6 +911,10 @@ priv fn Plan.new_state(p: Plan) -> State {
     s
 }
 
+/// How many combinations fit in a table that finds them at once. A larger one takes longer to clear than it saves, and
+/// every core has its own.
+const COMBOS_MAX: u64 = 500_000
+
 /// The number of the group that each chosen row belongs to.
 priv fn Plan.group_rows(p: Plan, part: Part, sel: [u16], mut s: State) -> Vec<u32> {
     if p.groups.len() == 0 { return Vec.filled(sel.len(), 0) }
@@ -928,7 +932,7 @@ priv fn Plan.group_rows(p: Plan, part: Part, sel: [u16], mut s: State) -> Vec<u3
                 row.push(0)
                 next.push(row)
             }
-        } else if was * slots <= 4_000_000 {
+        } else if was * slots <= COMBOS_MAX {
             let table: Vec<u32> = Vec.filled(was * slots, 0)
             combine(sel, lanes[k].slots, slots, mut local, mut table, mut next, combos)
         } else {
@@ -1483,16 +1487,29 @@ priv fn key_values(key: [u8]) -> Vec<Value> {
 pub fn Plan.finish(p: Plan, s: State, scanned: u64) -> Answer {
     let answer = Answer { names: [it.name.clone() for it in p.items], scanned }
     let rows: Vec<(Vec<Value>, Vec<Value>)> = []
+    let down: Vec<bool> = [o.1 for o in p.order]
+    // Rows that are equal go by what they were grouped by. Otherwise it would depend on which core was first, and a list
+    // that is asked for in pages could have one twice.
+    let sorted = down.len() > 0
+    if sorted { for _ in p.groups { down.push(false) } }
+    // Of a hundred thousand groups, mostly only the first hundred are asked for. The others don't have to wait in memory.
+    let need = p.offset + p.want + 1
+    let room = need * 2 + 1000
     for g in 0..s.keys.len() {
+        if rows.len() >= room {
+            if !sorted { break }
+            rows.sort_by { a, b => order_rows(a.1, b.1, down) }
+            rows.truncate(need)
+        }
         let keys = key_values(s.keys.entry(g + 1)[1..])
         let totals: Vec<Value> = []
         for i in 0..p.totals.len() { totals.push(p.total(s.tallies[i], p.totals[i], g)) }
         if p.having is .Some(h) && !eval(h, p.world, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => totals[i].clone(), _ => .Null } }).truth() { continue }
         let row: Vec<Value> = [eval(it.expr, p.world, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => totals[i].clone(), _ => .Null } }) for it in p.items]
         let by: Vec<Value> = [eval(o.0, p.world, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => totals[i].clone(), _ => .Null } }) for o in p.order]
+        if sorted { for k in keys { by.push(k.clone()) } }
         rows.push((move row, move by))
     }
-    let down: Vec<bool> = [o.1 for o in p.order]
     sort_and_cut(mut answer, move rows, down, p.offset, p.want)
     answer
 }
@@ -1716,12 +1733,14 @@ priv fn answer_rows(q: Query, table: Answer, now: i64) -> Answer needs { Store, 
         let keys = key_values(dict.entry(g + 1)[1..])
         let sums: Vec<Value> = [total_of(t, table, members[g], w) for t in totals]
         if having is .Some(h) && !eval(h, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }).truth() { continue }
-        rows.push((
-            [eval(it.expr, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }) for it in plan_items],
-            [eval(o.0, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }) for o in order]
-        ))
+        let by: Vec<Value> = [eval(o.0, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }) for o in order]
+        if order.len() > 0 { for k in keys { by.push(k.clone()) } }
+        rows.push(([eval(it.expr, w, { x => match x { .Group(i) => keys[i].clone(), .Total(i) => sums[i].clone(), _ => .Null } }) for it in plan_items], move by))
     }
-    sort_and_cut(mut answer, move rows, down, q.offset, want)
+    // Rows that are equal go by what they were grouped by, as in `Plan.finish`.
+    let sides: Vec<bool> = down.clone()
+    if order.len() > 0 { for _ in groups { sides.push(false) } }
+    sort_and_cut(mut answer, move rows, sides, q.offset, want)
     answer
 }
 
