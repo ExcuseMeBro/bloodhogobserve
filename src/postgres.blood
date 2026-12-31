@@ -15,8 +15,35 @@ priv struct SettingsCopy {
     groups: Vec<str>
 }
 
+/// Postgres jsonb can't hold a null, not even escaped as \\u0000. It becomes U+FFFD, the way text does.
+/// An escaped backslash before `u0000` is plain text, and stays.
+pub fn pg_safe_json(json: str) -> str {
+    let b = std.bytes.of_str(json)
+    if std.bytes.find_byte_opt(b, '\\') is .None { return json.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        let null = b[i] == '\\' && i + 6 <= b.len() && b[i + 1] == 'u' && b[i + 2] == '0' && b[i + 3] == '0' && b[i + 4] == '0' && b[i + 5] == '0'
+        if null {
+            out.push_str("\\ufffd")
+            i += 6
+        } else if b[i] == '\\' && i + 1 < b.len() {
+            out.push_byte(b[i])
+            out.push_byte(b[i + 1])
+            i += 2
+        } else {
+            out.push_byte(b[i])
+            i += 1
+        }
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// Postgres text can't hold a null byte either.
+priv fn pg_safe_text(s: str) -> str { s.replace("\0", "�") }
+
 pub fn settings_copy_json(s: Settings) -> str {
-    std.json.encode(SettingsCopy { token: s.token.clone(), old_tokens: s.old_tokens.clone(), record: s.record, charts: s.charts.clone(), last_chart: s.last_chart, solved: s.solved.clone(), ignored: s.ignored.clone(), zone: s.zone.clone(), groups: s.groups.clone() })
+    pg_safe_json(std.json.encode(SettingsCopy { token: s.token.clone(), old_tokens: s.old_tokens.clone(), record: s.record, charts: s.charts.clone(), last_chart: s.last_chart, solved: s.solved.clone(), ignored: s.ignored.clone(), zone: s.zone.clone(), groups: s.groups.clone() }))
 }
 
 priv fn thing_id(t: Thing) -> str { if t.kind == "survey" { t.uuid() } else { "${t.id}" } }
@@ -115,7 +142,7 @@ priv fn event_row(t: Hot, r: u64, received_at: i64, mut keys: Vec<str>) -> Event
         distinct_id: entry_text(t.cols[COL_PERSON].dict.entry(person_code))
         person_id: if person_code == 0 { 0 } else { t.cols[COL_PERSON].numbers[person_code - 1] }
         timestamp: t.ts[r]
-        properties: properties_of(t, r, mut keys)
+        properties: pg_safe_json(properties_of(t, r, mut keys))
         received_at
     }
 }
@@ -159,6 +186,17 @@ pub fn save_cursor(path: str, cursor: LogCursor) needs { std.sys.Fs } fails { st
 pub fn postgres_log_path(dir: str, shard: u64, gen: u64) -> str {
     let name = if shard < 10 { "0$shard" } else { "$shard" }
     "$dir/postgres/$name-$gen.log"
+}
+
+/// Without `sslmode` in the URL, the copy only talks to a Postgres that proves who it is, unless that Postgres is on
+/// this computer. pg's own default would go on without TLS when somebody in between says the server has none.
+pub fn postgres_config(url: str) -> pg.Config fails { pg.Error } {
+    let config = pg.Config.from_url(url)?
+    let query = url.find("?") ?? url.len()
+    if url[query..url.len()].contains("sslmode=") { return config }
+    let local = config.host == "localhost" || config.host == "127.0.0.1" || config.host == "::1" || config.host == "[::1]" || config.host.starts_with("/")
+    config.sslmode = if local { .Prefer } else { .VerifyFull }
+    config
 }
 
 priv fn log_cursor_path(dir: str, name: str) -> str { "$dir/postgres/$name.cursor" }
@@ -241,7 +279,14 @@ pub fn pg_data_error(e: pg.Error) -> bool {
     }
 }
 
-priv fn append_rejected(dir: str, row: [u8], e: pg.Error) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Rows that Postgres rejected are kept up to this size, for each worker. Anyone can send events, so it has to end.
+pub const REJECTED_MAX: u64 = 64_000_000
+
+/// Each worker has a file of its own, so two never write in one at the same time.
+pub fn rejected_path(dir: str, part: u64) -> str { "$dir/postgres/rejected-$part" }
+
+priv fn append_rejected(dir: str, part: u64, row: [u8], e: pg.Error) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = rejected_path(dir, part)
     let (code, message) = match e {
         .Server(s) => (s.code.clone(), s.message.clone())
         _ => ("", std.text.show(e))
@@ -249,7 +294,9 @@ priv fn append_rejected(dir: str, row: [u8], e: pg.Error) needs { std.sys.Fs } f
     let out = std.bytes.Bytes.new()
     out.push_str("-- $code ${message.replace("\n", " ").replace("\r", " ")}\n")
     out.push_bytes(row)
-    append("$dir/postgres/rejected", out.view_of())?
+    let info: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+    if info is .Ok(stat) && stat.len + out.len() > REJECTED_MAX { return }
+    append(path, out.view_of())?
 }
 
 priv fn state_exec(mut c: pg.Conn, sql: str, params: [pg.Param]) -> i64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
@@ -262,9 +309,17 @@ priv fn sync_state(mut c: pg.Conn, s: Settings, now: i64) needs { Desk, std.sys.
         let _ = state_exec(mut c, "INSERT INTO bloodstat_settings (id, body, changed_at) VALUES (1, $1::jsonb, $2::timestamptz) ON CONFLICT (id) DO UPDATE SET body = EXCLUDED.body, changed_at = EXCLUDED.changed_at", [pg.Param.text(settings_copy_json(s)), pg.Param.text(iso(now))])?
         let _ = c.simple_query("CREATE TEMP TABLE bloodstat_state_things (kind text, id text, body jsonb, changed_at timestamptz) ON COMMIT DROP; CREATE TEMP TABLE bloodstat_state_members (cohort text, distinct_id text) ON COMMIT DROP")?
         for t in s.things {
-            let _ = state_exec(mut c, "INSERT INTO bloodstat_state_things (kind, id, body, changed_at) VALUES ($1, $2, $3::jsonb, $4::timestamptz)", [pg.Param.text(t.kind), pg.Param.text(thing_id(t)), pg.Param.text(t.json), pg.Param.text(iso(t.changed))])?
+            let _ = state_exec(mut c, "INSERT INTO bloodstat_state_things (kind, id, body, changed_at) VALUES ($1, $2, $3::jsonb, $4::timestamptz)", [pg.Param.text(pg_safe_text(t.kind)), pg.Param.text(pg_safe_text(thing_id(t))), pg.Param.text(pg_safe_json(t.json)), pg.Param.text(iso(t.changed))])?
             if t.kind == "cohort" && t.fields().yes("is_static") {
-                for id in Desk.list(t.id) { let _ = state_exec(mut c, "INSERT INTO bloodstat_state_members (cohort, distinct_id) VALUES ($1, $2)", [pg.Param.text("${t.id}"), pg.Param.text(id)])? }
+                // A fixed list can have a million people, so it goes with COPY, and not one insert each.
+                let members = std.bytes.Bytes.new()
+                for id in Desk.list(t.id) {
+                    members.push_u64(t.id)
+                    members.push_byte('\t')
+                    push_copy_text(mut members, id)
+                    members.push_byte('\n')
+                }
+                if members.len() > 0 { let _ = c.copy_in_chunks("COPY bloodstat_state_members (cohort, distinct_id) FROM STDIN", [std.bytes.Bytes.into_vec(move members)])? }
             }
         }
         let _ = c.simple_query("INSERT INTO bloodstat_things (kind, id, body, changed_at) SELECT kind, id, body, changed_at FROM bloodstat_state_things ON CONFLICT (kind, id) DO UPDATE SET body = EXCLUDED.body, changed_at = EXCLUDED.changed_at; DELETE FROM bloodstat_things AS old WHERE NOT EXISTS (SELECT 1 FROM bloodstat_state_things AS new WHERE new.kind = old.kind AND new.id = old.id); DELETE FROM bloodstat_cohort_members; INSERT INTO bloodstat_cohort_members (cohort, distinct_id) SELECT DISTINCT cohort, distinct_id FROM bloodstat_state_members")?
@@ -289,8 +344,8 @@ priv fn copy_state_once(mut c: pg.Conn, dir: str, last: u64) -> StateStep needs 
         }
         let rejected = std.text.join(rows, "\n")
         rejected.push("\n")
-        append_rejected(dir, rejected, e) catch { std.sys.IoError { .. } => return StateStep { version: last, step: .Retry } }
-        std.sys.Stdio.eprintln("Postgres rejected the settings copy. It is in $dir/postgres/rejected.")
+        append_rejected(dir, 0, rejected, e) catch { std.sys.IoError { .. } => return StateStep { version: last, step: .Retry } }
+        std.sys.Stdio.eprintln("Postgres rejected the settings copy. It is in ${rejected_path(dir, 0)}.")
     }
     StateStep { version, step: .Progress }
 }
@@ -298,23 +353,44 @@ priv fn copy_state_once(mut c: pg.Conn, dir: str, last: u64) -> StateStep needs 
 @derive(Copy)
 priv enum CopyStep { Progress, Waiting, Retry }
 
-/// One bad row can't hold back the others. Each row gets its own transaction after a batch has a data error.
-priv fn send_rows(mut c: pg.Conn, dir: str, payload: [u8]) -> CopyStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
-    let at: u64 = 0
+/// Where to split rows `from..to` in two. `from` if it is one row.
+pub fn middle_row(p: [u8], from: u64, to: u64) -> u64 {
+    if to - from < 2 { return from }
+    let half = from + (to - from) / 2
+    let at = std.bytes.find_byte(p, half, to - 1, '\n')
+    if at < to - 1 { return at + 1 }
+    let first = std.bytes.find_byte(p, from, to - 1, '\n')
+    if first < to - 1 { first + 1 } else { from }
+}
+
+/// One bad row can't hold back the others. A batch with a data error is split in halves until the bad rows are alone,
+/// so one bad row among n costs about 2 log n tries, and not n.
+priv fn send_rows(mut c: pg.Conn, dir: str, part: u64, payload: [u8]) -> CopyStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    let todo: Vec<(u64, u64)> = []
+    let mid = middle_row(payload, 0, payload.len())
     let rejected: u64 = 0
-    while at < payload.len() {
-        let end = std.bytes.find_byte(payload, at, payload.len(), '\n')
-        let next = if end < payload.len() { end + 1 } else { payload.len() }
-        let row = payload[at..next]
-        let sent: Result<u64, pg.Error> = try send_batch(mut c, row)
+    if mid == 0 {
+        todo.push((0, payload.len()))
+    } else {
+        todo.push((mid, payload.len()))
+        todo.push((0, mid))
+    }
+    while todo.len() > 0 {
+        let (from, to) = todo.pop() ?? break
+        let sent: Result<u64, pg.Error> = try send_batch(mut c, payload[from..to])
         if sent is .Err(e) {
             if !pg_data_error(e) { return .Retry }
-            append_rejected(dir, row, e) catch { std.sys.IoError { .. } => return .Retry }
-            rejected += 1
+            let m = middle_row(payload, from, to)
+            if m == from {
+                append_rejected(dir, part, payload[from..to], e) catch { std.sys.IoError { .. } => return .Retry }
+                rejected += 1
+            } else {
+                todo.push((m, to))
+                todo.push((from, m))
+            }
         }
-        at = next
     }
-    if rejected > 0 { std.sys.Stdio.eprintln("Postgres rejected $rejected rows. They are in $dir/postgres/rejected.") }
+    if rejected > 0 { std.sys.Stdio.eprintln("Postgres rejected $rejected rows. They are in ${rejected_path(dir, part)}.") }
     .Progress
 }
 
@@ -347,7 +423,7 @@ priv fn copy_once(mut c: pg.Conn, dir: str, part: u64, parts: u64) -> CopyStep n
                 let sent: Result<u64, pg.Error> = try send_batch(mut c, batch.rows)
                 if sent is .Err(e) {
                     if !pg_data_error(e) { return .Retry }
-                    if send_rows(mut c, dir, batch.rows) is .Retry { return .Retry }
+                    if send_rows(mut c, dir, part, batch.rows) is .Retry { return .Retry }
                 }
             }
             let saved: Result<(), std.sys.IoError> = try save_cursor(cursor_path, batch.next)
@@ -395,7 +471,7 @@ priv fn wait_a_while(stop: std.sync.Atomic<bool>, seconds: u64) needs { std.task
 /// Keeps the copy going without ever holding up the doors that take events.
 pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     provide { crypto.Unaudited, tls.Unaudited } {
-        let config = pg.Config.from_url(url) catch { _ => {
+        let config = postgres_config(url) catch { _ => {
             std.sys.Stdio.eprintln("The Postgres URL is not valid. Events are still accepted and kept, but no copy is running.")
             return
         } }
@@ -450,7 +526,7 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64,
 /// An import has no background workers, so it drains what it can before it exits. Anything left stays in the logs for the next server.
 pub fn copy_import(dir: str, url: str) needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     provide { crypto.Unaudited, tls.Unaudited } {
-        let config = pg.Config.from_url(url) catch { _ => {
+        let config = postgres_config(url) catch { _ => {
             std.sys.Stdio.eprintln("The Postgres URL is not valid. The imported events stay in the logs for the next server.")
             return
         } }

@@ -219,17 +219,27 @@ try:
     sql("ALTER TABLE bloodstat_events ADD CONSTRAINT bloodstat_reject_poison CHECK (event <> 'poison')")
     bad = str(uuid.uuid4())
     after = [{'uuid': str(uuid.uuid4()), 'event': 'after-poison', 'distinct_id': 'file'} for _ in range(2)]
-    post_events(token, [{'uuid': bad, 'event': 'poison', 'distinct_id': 'file'}] + after)
-    wait_copied(expected + 2)
-    assert bloodstat_count() == (expected + 3, expected + 3)
+    # An object that holds an escaped null, and a group type with a null in it: neither may stop a copy.
+    nul = [{'uuid': str(uuid.uuid4()), 'event': 'nul-object', 'distinct_id': 'file', 'properties': {'deep': {'a': 'x\u0000y', 'b': ['\\u0000 stays']}}},
+           {'uuid': str(uuid.uuid4()), 'event': '$groupidentify', 'distinct_id': 'file', 'properties': {'$group_type': 'te\u0000am', '$group_key': 'k'}}]
+    post_events(token, [{'uuid': bad, 'event': 'poison', 'distinct_id': 'file'}] + after + nul)
+    wait_copied(expected + 4)
+    assert bloodstat_count() == (expected + 5, expected + 5)
+    assert sql("SELECT properties->'deep'->'b'->>0 FROM bloodstat_events WHERE event='nul-object'") == '\\u0000 stays'
+    for _ in range(300):
+        if sql("SELECT count(*) FROM bloodstat_settings WHERE body->'groups' ? 'te\ufffdam'") == '1': break
+        time.sleep(.1)
+    else:
+        raise AssertionError('a group type with a null stopped the settings copy')
     assert sql("SELECT count(*) FROM bloodstat_events WHERE event='poison'") == '0'
     stop_clean()
-    rejected = open(folder + '/data/postgres/rejected').read()
+    import glob
+    rejected = ''.join(open(f).read() for f in glob.glob(folder + '/data/postgres/rejected-*'))
     assert bad in rejected and '23514' in rejected
     output = open(folder + '/out').read()
     assert re.search(r'waiting for Postgres \(\d+ MB waiting\)', output), 'the waiting line has no MB count'
     assert 'test-password' not in output, 'the Postgres password was printed'
-    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows matched after import. Settings, things and fixed-list changes matched without the secret key. Two rows after a poison row copied; the poison row was rejected.')
+    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows matched after import. Settings, things and fixed-list changes matched without the secret key. Rows after a poison row copied, the poison row rejected, and nulls in objects and group types copied.')
 finally:
     stop_clean()
     if owned:

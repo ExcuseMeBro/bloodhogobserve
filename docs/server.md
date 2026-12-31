@@ -57,13 +57,16 @@ docker run -d --restart always -p 127.0.0.1:7777:7777 -v bloodstat:/data bloodst
 
 ## Copy events to Postgres
 
-This is off by default. Give Bloodstat a connection URL to turn it on:
+This is off by default. Give Bloodstat a connection URL in `BLOODSTAT_POSTGRES` to turn it on:
 
 ```bash
-bloodstat --postgres 'postgresql://user:password@localhost/bloodstat'
-# Or use BLOODSTAT_POSTGRES for the same URL.
-bloodstat import events.jsonl --postgres 'postgresql://user:password@localhost/bloodstat'
+BLOODSTAT_POSTGRES='postgresql://user:password@db.example.com/bloodstat' bloodstat
+BLOODSTAT_POSTGRES='postgresql://user:password@db.example.com/bloodstat' bloodstat import events.jsonl
 ```
+
+With systemd, put the line `BLOODSTAT_POSTGRES=…` in a file that only root can read, and name it with `EnvironmentFile=`. `--postgres URL` works too, but everybody on the computer can read the arguments of a program, so Bloodstat warns when the URL in them has a password.
+
+Without `sslmode` in the URL, Bloodstat only talks to a Postgres that shows a valid certificate for its name, as `sslmode=verify-full` does. Use the server's name, not its IP address. Postgres on the same computer (`localhost`, `127.0.0.1`, `::1` or a socket) needs no certificate. For a certificate that nobody signed, add `?sslmode=require`: the connection is still encrypted, but somebody in between could pretend to be the server.
 
 Bloodstat's own files stay the source of truth. A worker copies each event it keeps. It makes this table and index if they aren't there:
 
@@ -108,7 +111,7 @@ Flags, cohorts and experiments use their number as `id`. Surveys use their UUID.
 
 The worker reads Bloodstat's own logs, away from the path that takes events. It writes batches with `COPY`, and inserts them with `ON CONFLICT (uuid) DO NOTHING`. So trying a batch again can't count an event twice. A closed log moves to the `postgres` folder until its copy is sent. The cursor there is saved only after Postgres commits.
 
-A row that Postgres rejects goes in `postgres/rejected`, with its error, and the worker carries on with the rows after it. The worker prints one line when this happens.
+A row that Postgres rejects goes in `postgres/rejected-N`, one file for each worker, with its error, and the worker carries on with the rows after it. A batch with a bad row is split in halves until the bad row is alone, so one bad row costs a few tries, not one for each row. Each file stops growing at 64 MB, because anyone can send events. The worker prints one line when this happens. A null, which Postgres can't keep in `text` or `jsonb`, becomes `U+FFFD` instead.
 
 If Postgres is down, Bloodstat still takes events and tries again with a pause between tries. The logs waiting for Postgres grow without bound, so watch the free disk space. The waiting message says how many MB are waiting. `--keep` deletes old events from Bloodstat, but never deletes rows from Postgres or logs still waiting to be copied. Bloodstat doesn't print the password from the URL.
 

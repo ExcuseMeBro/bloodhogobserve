@@ -33,6 +33,7 @@ priv struct Options {
     public_: bool = false
     keep: u64 = 0
     postgres: str = ""
+    warning: str = ""
     events: u64 = 300_000
     days: u64 = 60
     json: bool = false
@@ -79,6 +80,10 @@ priv fn read_options(args: Vec<str>, port: str, data: str, postgres: str) -> Opt
                 continue
             }
             if a == "--postgres" {
+                // Everybody on this computer can read the arguments of a program, so a password belongs in BLOODSTAT_POSTGRES.
+                if v.contains(":") && v.contains("@") && (pg.Config.from_url(v) ?? pg.Config { host: "", user: "", database: "" }).password.len() > 0 {
+                    o.warning = "The Postgres password is in the arguments, where everybody on this computer can see it. Use BLOODSTAT_POSTGRES instead."
+                }
                 o.postgres = v
                 continue
             }
@@ -106,6 +111,7 @@ pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         try {
             let o = read_options(std.os.args(), std.sys.Env.var("PORT") ?? "", std.sys.Env.var("BLOODSTAT_DATA") ?? "", std.sys.Env.var("BLOODSTAT_POSTGRES") ?? "")?
+            if o.warning.len() > 0 { std.sys.Stdio.eprintln(o.warning) }
             match o.verb {
                 "help" => std.sys.Stdio.write_out(HELP)?
                 "version" => std.sys.Stdio.write_out("bloodstat $VERSION\n")?
@@ -445,6 +451,9 @@ test "options" {
     assert read_options(["demo"], "", "", "")?.data == "bloodstat-demo"
     assert read_options(["--postgres", "postgres://u:p@db/events"], "", "", "")?.postgres == "postgres://u:p@db/events"
     assert read_options([], "", "", "postgres://u:p@db/from-env")?.postgres == "postgres://u:p@db/from-env"
+    assert read_options(["--postgres", "postgres://u:p@db/events"], "", "", "")?.warning.len() > 0
+    assert read_options(["--postgres", "postgres://u@db/events"], "", "", "")?.warning.len() == 0
+    assert read_options([], "", "", "postgres://u:p@db/from-env")?.warning.len() == 0
     let bad = try read_options(["--port", "many"], "", "", "")
     assert bad is .Err(u) && u.why == "--port needs a number, and got many"
 }

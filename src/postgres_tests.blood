@@ -162,3 +162,42 @@ test "saving settings and lists advances the copy version" {
         }
     }
 }
+
+test "Postgres gets no null, not even escaped, and an escaped backslash stays" {
+    assert pg_safe_json("{\"a\":\"x\\u0000y\"}") == "{\"a\":\"x\\ufffdy\"}"
+    assert pg_safe_json("[\"\\\\u0000\"]") == "[\"\\\\u0000\"]"
+    assert pg_safe_json("{\"a\":\"\\\\\\u0000\"}") == "{\"a\":\"\\\\\\ufffd\"}"
+    assert pg_safe_json("\"\\u000\"") == "\"\\u000\""
+    assert pg_safe_json("plain") == "plain"
+    let s = Settings { key: "phx_secret", groups: ["te\0am"] }
+    assert !settings_copy_json(s).contains("\\u0000") && !settings_copy_json(s).contains("phx_secret")
+}
+
+test "a batch is split between rows" {
+    let p = std.bytes.of_str("a\nbb\nccc\n")
+    assert middle_row(p, 0, p.len()) == 5
+    assert middle_row(p, 0, 5) == 2
+    assert middle_row(p, 0, 2) == 0
+    assert middle_row(p, 5, p.len()) == 5
+}
+
+test "without sslmode the copy checks the certificate, unless Postgres is on this computer" {
+    assert postgres_config("postgresql://u:p@db.example.com/events")?.sslmode is .VerifyFull
+    assert postgres_config("postgresql://u:p@localhost/events")?.sslmode is .Prefer
+    assert postgres_config("postgresql://u:p@127.0.0.1/events")?.sslmode is .Prefer
+    assert postgres_config("postgresql://u:p@db.example.com/events?sslmode=require")?.sslmode is .Require
+    assert postgres_config("postgresql://u:p@db.example.com/events?sslmode=disable")?.sslmode is .Disable
+}
+
+test "rejected rows have an end" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d/postgres")?
+        let big = Vec.with_capacity<u8>(REJECTED_MAX - 100)
+        for _ in 0..REJECTED_MAX - 100 { big.push('x') }
+        std.sys.Fs.write(rejected_path("/d", 1), big)?
+        append_rejected("/d", 1, std.bytes.of_str("${"x".repeat(200)}\n"), pg.Error.Server(pg.ServerError { code: "22000" }))?
+        assert std.sys.Fs.stat(rejected_path("/d", 1))?.len == REJECTED_MAX - 100
+        append_rejected("/d", 2, std.bytes.of_str("one\n"), pg.Error.Server(pg.ServerError { code: "22000" }))?
+        assert std.sys.Fs.read_text(rejected_path("/d", 2))?.contains("one")
+    }
+}
