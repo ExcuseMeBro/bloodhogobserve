@@ -179,3 +179,105 @@ test "charts count everybody once and leave nothing out" {
         assert [v.show() for v in row] == ["google", "pro", "", "Ada"]
     }
 }
+
+priv fn get_json(path: str, key: str) -> str needs { http.App } { body_of(http.call(.Get, path, "Authorization: Bearer $key\r\nHost: stats.example\r\n")) }
+
+test "the API of PostHog" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let key = s.key.clone()
+        let me = "Authorization: Bearer $key\r\n"
+        let api = "/api/projects/1"
+        for e in [
+            r#"{"uuid":"01a1c93b-9888-731f-8b27-3bb52b454142","event":"$pageview","distinct_id":"v1","timestamp":"2026-10-01T10:00:00.000Z","properties":{"$browser":"Chrome","amount":5,"$elements_chain":"a:href=\"x\""}}"#
+            r#"{"event":"$identify","distinct_id":"ada","timestamp":"2026-10-01T10:01:00.500Z","properties":{"$anon_distinct_id":"v1","$set":{"email":"ada@shop.example","plan":"pro"},"$set_once":{"from":"google"}}}"#
+            r#"{"event":"paid","distinct_id":"ada","timestamp":"2026-10-02T10:00:00.000Z","properties":{"$browser":"Firefox","amount":50,"$groups":{"company":"acme"}}}"#
+            r#"{"event":"$pageview","distinct_id":"bo","timestamp":"2026-10-03T10:00:00.000Z","properties":{"$browser":"Safari"}}"#
+            r#"{"event":"$groupidentify","distinct_id":"ada","timestamp":"2026-10-03T11:00:00.000Z","properties":{"$group_type":"company","$group_key":"acme","$group_set":{"seats":5}}}"#
+            r#"{"event":"$groupidentify","distinct_id":"ada","timestamp":"2026-10-03T12:00:00.000Z","properties":{"$group_type":"company","$group_key":"acme","$group_set":{"seats":7,"city":"Hoorn"}}}"#
+            r#"{"event":"$exception","distinct_id":"bo","timestamp":"2026-10-04T10:00:00.000Z","properties":{"$exception_list":[{"type":"TypeError","value":"no mirror"}]}}"#
+        ] { assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",${e[1..e.len()]}").status == 200 }
+
+        // Without the key nothing is said, and the refusal looks like PostHog's.
+        assert body_of(http.call(.Get, "$api/events/")).starts_with("{\"type\":\"authentication_error\",\"code\":\"not_authenticated\"")
+        assert http.call(.Get, "$api/events/?personal_api_key=$key").status == 200
+
+        // Events, a page at a time, and one by its id
+        let first = get_json("$api/events/?limit=2&event=%24pageview", key)
+        assert first.starts_with("{\"next\":null,\"previous\":null,\"results\":[{\"id\":\"") && first.contains("\"distinct_id\":\"bo\"") && first.contains("\"timestamp\":\"2026-10-01T10:00:00.000Z\"")
+        let page = get_json("$api/events/?limit=3&after=2026-10-01T10:00:00Z", key)
+        assert page.contains("\"next\":\"https://stats.example/api/projects/1/events/?after=2026-10-01T10:00:00Z&limit=3&offset=3\"") && page.contains("no mirror") && !page.contains("Firefox")
+        let one = get_json("$api/events/01a1c93b-9888-731f-8b27-3bb52b454142/", key)
+        assert one.contains("\"elements_chain\":\"a:href=\\\"x\\\"\"") && one.contains("\"person\":{\"is_identified\":true,\"distinct_ids\":[\"v1\"],\"properties\":{\"from\":\"google\",\"email\":\"ada@shop.example\",\"plan\":\"pro\"}}")
+        assert http.call(.Get, "$api/events/01a1c93b-9888-731f-8b27-3bb52b454149/", me).status == 404
+        for (filters, n) in [
+            ("[{\"key\":\"$$browser\",\"value\":[\"Chrome\",\"Safari\"],\"operator\":\"exact\",\"type\":\"event\"}]", 2u64)
+            ("[{\"key\":\"$$browser\",\"value\":\"fire\",\"operator\":\"icontains\"}]", 1)
+            ("[{\"key\":\"amount\",\"value\":10,\"operator\":\"gt\"}]", 1)
+            ("{\"type\":\"AND\",\"values\":[{\"key\":\"plan\",\"value\":\"pro\",\"type\":\"person\"},{\"key\":\"amount\",\"operator\":\"is_set\"}]}", 2)
+        ] { assert get_json("$api/events/?properties=${encode(filters)}", key).split("\"elements_chain\"").len() == n + 1 }
+        for bad in ["after=soon", "properties=x", "properties=${encode("[{\"key\":\"a\",\"operator\":\"sounds_like\"}]")}", "where=${encode("[\"evnt = 1\"]")}"] { assert http.call(.Get, "$api/events/?$bad", me).status == 400 }
+
+        // People
+        let people = get_json("$api/persons/", key)
+        assert people.starts_with("{\"count\":2,\"next\":null") && people.contains("\"name\":\"ada@shop.example\"") && people.contains("\"plan\":\"pro\"") && people.contains("\"created_at\":\"2026-10-01T10:00:00.000Z\"")
+        let ada = get_json("$api/persons/?distinct_id=v1", key)
+        assert ada.starts_with("{\"count\":1,") && ada.contains("\"v1\"") && ada.contains("\"ada\"")
+        let uuid = ada.split("\"uuid\":\"")[1].split("\"")[0].clone()
+        assert get_json("$api/persons/$uuid/", key).contains("ada@shop.example")
+        assert get_json("$api/persons/?search=SHOP", key).starts_with("{\"count\":1,") && get_json("$api/persons/?email=nobody", key).starts_with("{\"count\":0,")
+        assert http.call(.Get, "$api/persons/99/", me).status == 404
+
+        // Errors can be read and dealt with
+        let issues = get_json("$api/error_tracking/issues/", key)
+        assert issues.starts_with("{\"count\":1,") && issues.contains("\"status\":\"active\"") && issues.contains("\"name\":\"TypeError\",\"description\":\"no mirror\"")
+        let issue = issues.split("\"id\":\"")[1].split("\"")[0].clone()
+        let short = issues.split("\"fingerprint\":\"")[1].split("\"")[0].clone()
+        assert issue.len() == 36 && short.len() == 16 && get_json("$api/error_tracking/issues/$issue/", key) == get_json("$api/error_tracking/issues/$short/", key)
+        assert body_of(http.call(.Patch, "$api/error_tracking/issues/$issue/", me, "{\"status\":\"suppressed\"}")).contains("\"status\":\"suppressed\"")
+        assert Desk.read().ignored == [short.clone()]
+        assert http.call(.Patch, "$api/error_tracking/issues/$issue/", me, "{\"status\":\"gone\"}").status == 400
+
+        // Charts are insights on the one dashboard
+        let made = http.call(.Post, "$api/insights/", me, r#"{"name":"Orders","query":{"kind":"DataVisualizationNode","display":"BoldNumber","source":{"kind":"HogQLQuery","query":"SELECT count() FROM events WHERE event = 'paid'"}}}"#)
+        assert made.status == 201
+        assert body_of(made).contains("\"id\":1,") && body_of(made).contains("\"result\":[[1]]") && Desk.read().charts[0].kind == "number"
+        assert http.call(.Post, "$api/insights/", me, "{\"name\":\"x\",\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT nope FROM events\"}}").status == 400
+        assert get_json("$api/insights/", key).starts_with("{\"count\":1,") && get_json("$api/dashboards/1/", key).contains("\"tiles\":[{\"id\":1,") && get_json("$api/dashboards/", key).contains("\"name\":\"Overview\"")
+        assert body_of(http.call(.Patch, "$api/insights/1/", me, "{\"name\":\"Sales\"}")).contains("\"name\":\"Sales\"")
+        assert http.call(.Patch, "$api/insights/1/", me, "{\"deleted\":true}").status == 200 && Desk.read().charts.len() == 0
+
+        // Groups, names, and the project itself
+        assert get_json("$api/groups_types/", key).starts_with("[{\"group_type\":\"company\",\"group_type_index\":0")
+        assert get_json("$api/groups/find?group_type_index=0&group_key=acme", key).contains("\"group_properties\":{\"seats\":7,\"city\":\"Hoorn\"}")
+        assert get_json("$api/event_definitions/?search=pa", key).starts_with("{\"count\":2,") && get_json("$api/property_definitions/?search=amount", key).contains("\"property_type\":\"Numeric\"")
+        assert get_json("/api/projects/@current/", key).contains("\"api_token\":\"${s.token}\"") && get_json("/api/users/@me/", key).contains("\"team\":{\"id\":1")
+        for path in ["/api/feature_flag/local_evaluation?token=x", "/flags/definitions?token=x&send_cohorts"] { assert get_json(path, key) == "{\"flags\":[],\"group_type_mapping\":{},\"cohorts\":{}}" }
+        assert http.call(.Get, "$api/cohorts/", me).status == 404 && http.call(.Delete, "$api/events/", me).status == 405
+
+        // SQL with values, in an older and a newer address
+        let q = "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event, count() FROM events WHERE event = {e} GROUP BY event\",\"values\":{\"e\":\"paid\"}}}"
+        assert body_of(http.call(.Post, "/api/environments/7/query/", me, q)).starts_with("{\"columns\":[\"event\",\"count()\"],\"results\":[[\"paid\",1]],\"types\":[[\"event\",\"String\"],[\"count()\",\"Float64\"]]")
+        assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"TrendsQuery\"}}")).contains("I only answer queries of the kind HogQLQuery")
+    }
+}
+
+test "recordings over the API" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Front } {
+        let s = Desk.read()
+        let snap = r#"[{"event":"$snapshot","properties":{"token":"TOKEN","distinct_id":"v1","$session_id":"s-1","$window_id":"w","$snapshot_data":[{"type":4,"data":{"href":"https://a.example/x"},"timestamp":1000},{"type":3,"data":{"source":2,"type":2},"timestamp":4500}]}}]"#
+        assert http.call(.Post, "/s/", "", snap.replace("TOKEN", s.token)).status == 200
+        assert get_json("/api/projects/1/session_recordings/s-1/", s.key).contains("\"person\":{\"id\":null,\"uuid\":null,\"name\":\"v1\"")
+        assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"$$identify\",\"distinct_id\":\"ada\",\"properties\":{\"$$anon_distinct_id\":\"v1\",\"$$set\":{\"name\":\"Ada\"}}}").status == 200
+        assert get_json("/api/projects/1/session_recordings/s-1/", s.key).contains("\"name\":\"Ada\",\"distinct_ids\":[\"ada\",\"v1\"],\"properties\":{\"name\":\"Ada\"}")
+        let list = get_json("/api/projects/1/session_recordings/?distinct_ids=%5B%22v1%22%5D&date_from=1970-01-01", s.key)
+        assert list.starts_with("{\"results\":[{\"id\":\"s-1\",\"distinct_id\":\"v1\"") && list.contains("\"recording_duration\":3,") && list.contains("\"click_count\":1")
+        assert get_json("/api/projects/1/session_recordings/?distinct_ids=v2&date_from=1970-01-01", s.key).starts_with("{\"results\":[],")
+        for bad in ["-%E2%82%AC", "-d", "-", "-1y", "-99999999999d", "soon"] { assert http.call(.Get, "/api/projects/1/session_recordings/?date_from=$bad", "Authorization: Bearer ${s.key}\r\n").status == 400 }
+        assert get_json("/api/projects/1/session_recordings/s-1/snapshots/", s.key).contains("\"source\":\"blob_v2\"")
+        let lines = get_json("/api/projects/1/session_recordings/s-1/snapshots/?source=blob_v2&blob_key=0", s.key).trim().split("\n")
+        assert lines.len() == 2 && lines[0].starts_with("[\"w\",{\"type\":4,")
+        assert http.call(.Get, "/api/projects/1/session_recordings/s-2/", "Authorization: Bearer ${s.key}\r\n").status == 404
+    }
+}

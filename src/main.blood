@@ -1,6 +1,6 @@
 namespace bloodstat
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 pub const PORT: u64 = 7777
 
 const HELP: str = "Bloodstat counts what people do in your app. It takes events from the PostHog SDKs.

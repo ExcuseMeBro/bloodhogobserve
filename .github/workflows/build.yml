@@ -47,6 +47,9 @@ jobs:
           ls -l bloodstat dist
       - name: Try it
         run: sh bench/try.sh ./bloodstat && python3 bench/odd.py ./bloodstat && python3 bench/crash.py ./bloodstat 4
+      - name: Let PostHog's own SDKs do everything in the table of the README
+        if: matrix.name == 'linux-x64'
+        run: npm ci --prefix tools && node bench/parity.mjs ./bloodstat
       - uses: actions/upload-artifact@v7
         with: { name: "bloodstat-${{ matrix.name }}", path: dist/*.tar.gz }
 

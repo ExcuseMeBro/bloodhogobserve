@@ -1,9 +1,13 @@
 """Sends requests that no SDK would send, and checks that the server refuses them and goes on: python3 bench/odd.py ./bloodstat"""
-import gzip, json, os, re, shutil, subprocess, sys, tempfile, time, http.client
+import atexit, gzip, json, os, re, shutil, subprocess, sys, tempfile, time, http.client
+from urllib.parse import quote
 port, folder = int(os.environ.get('PORT', 7872)), tempfile.mkdtemp()
 server = subprocess.Popen([sys.argv[1], '--data', folder + '/data', '--port', str(port)], stdout=open(folder + '/out', 'w'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODSTAT_KEY': 'key_odd'})
+atexit.register(server.kill)
 def ask(path, body=b'', method='POST', **headers):
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=20); c.request(method, path, body, {k.replace('_', '-'): v for k, v in headers.items()}); r = c.getresponse(); return r.status, r.read()
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=20); c.request(method, path, body, {k.replace('_', '-'): v for k, v in headers.items()})
+    try: r = c.getresponse(); return r.status, r.read()
+    except http.client.RemoteDisconnected: time.sleep(.3); return 'no answer', b''
 for _ in range(200):
     try: ask('/health', method='GET'); break
     except OSError: time.sleep(.05)
@@ -45,5 +49,21 @@ for q in ['', 'SELECT', '(' * 100_000, 'SELECT ' + '(' * 100_000 + '1', 'SELECT 
 c = http.client.HTTPConnection('127.0.0.1', port); c.request('GET', '/login?key=key_odd'); cookie = c.getresponse().getheader('set-cookie').split(';')[0]
 for path in ['/?range=all', '/?range=24h', '/events', '/people', '/person?id=someone', '/errors', '/replays', '/replay?id=s1', '/?f=%00%3D%ff&range=x', '/people?find=%25%5C_%27', '/sql?q=%ff&as=line', '/event?id=1&at=1e300', '/event?id=1&at=-9e18', '/person?id=' + 'x' * 5000, '/sql?as=number&q=SELECT+max(toFloat(properties.a))+FROM+events']:
     check('page ' + path[:50], ask(path, method='GET', Cookie=cookie)[0], (200, 404))
+api = lambda path, method='GET', body=b'': ask('/api/projects/1/' + path, body, method, Authorization='Bearer key_odd')
+wide = '[{"key":"' + 'k' * 3000 + '","value":[' + ','.join('"%d"' % i for i in range(2000)) + '],"operator":"exact"}]'
+for path in ['events/?limit=99999999999999999999&offset=-1', 'events/?limit=1000&offset=9999999', 'events/?after=9999-99-99', 'events/?after=1e300&before=-1e300', 'events/?properties=' + '%5B' * 2500, 'events/?properties=%7B%22type%22:%22AND%22,%22values%22:7%7D', 'events/?properties=' + quote(wide), 'events/?where=%5B%22' + '(' * 3000 + '%22%5D', 'events/?where=' + quote('["1) OR (1"]'), 'events/%ff%00/', 'events/' + 'f' * 5000,
+             'persons/?search=%25%5C%27_%ff', 'persons/ffffffff-b10d-8000-8000-000000000000/', 'persons/18446744073709551616/', 'persons/?properties=%5B%7B%22key%22:%22a%22,%22operator%22:%22regex%22,%22value%22:%22(((%22%7D%5D', 'session_recordings/?date_from=-99999999999d', 'session_recordings/?date_from=-%E2%82%AC', 'session_recordings/s1/snapshots/?source=blob_v2', 'session_recordings/..%2F..%2Fsettings.json/snapshots/?source=x', 'error_tracking/issues/%27/', 'insights/blood/', 'insights/99999999999999999999/', 'dashboards/2/',
+             'groups/?group_type_index=-1', 'groups/find?group_type_index=0&group_key=%27', 'event_definitions/?limit=0&search=%ff', 'property_definitions/?limit=1000', '', '//////', 'events/x/y/z/']:
+    t = time.time(); check('API ' + path[:60], api(path)[0], (200, 400, 404, 414, 431)); t = time.time() - t
+    if t > 2: check('it took ' + str(round(t, 1)) + ' s', 'slow', 'fast')
+for path, method, body in [('insights/', 'POST', b''), ('insights/', 'POST', b'{"name":7,"query":[]}'), ('insights/', 'POST', b'{"name":"x","query":{"source":' + deep(100_000) + b'}}'), ('insights/1/', 'PATCH', b'nope'), ('insights/1/', 'DELETE', b''), ('error_tracking/issues/x/', 'PATCH', b'{"status":["resolved"]}'), ('error_tracking/issues/', 'PATCH', b'{}'), ('query/', 'POST', b'{"query":{"query":7,"values":[1]}}'), ('query/', 'POST', b'{"query":{"query":"SELECT {a}","values":{"a":{"b":' + deep(1000) + b'}}}}'), ('query/', 'GET', b''), ('events/', 'POST', b'{}'), ('persons/1/', 'DELETE', b'')]:
+    check(f'API {method} {path} {body[:30]}', api(path, method, body)[0], (400, 404, 405))
+# A text may only be cut between letters, so letters of two to four bytes go on every place.
+letters = ['x' * i + ch + 'y' * (36 - i - len(ch.encode())) for ch in 'é€😀' for i in range(37 - len(ch.encode()))]
+check('ids with wide letters', ask('/batch/', json.dumps({'api_key': token, 'batch': [{'event': x, 'distinct_id': x, 'properties': {'$session_id': x, '$pathname': x, '$el_text': x, '$browser': x, '$referring_domain': 'www.' + x, '$elements_chain': f'a:attr__name="{x}";b'}} for x in letters]}).encode())[0], 200)
+for start in ['/', '/events', '/people', '/person?id=', '/events?person=', '/events?event=', '/people?find=', '/replay?id=', '/?f=$browser%3D', '/?f=$referring_domain%3D', '/static/', '/_/', '/login?next=/'] + ['/api/projects/1/' + x for x in ('persons/', 'persons/?distinct_id=', 'events/', 'events/?after=', 'session_recordings/?date_from=-', 'insights/', 'groups/?group_type_index=')]:
+    check('wide letters: ' + start, {ask(start + ('' if start in ('/', '/events', '/people') else quote(x)), method='GET', Cookie=cookie)[0] for x in letters} <= {200, 303, 400, 404}, True)
+q = "SELECT event AS a, cutFragment('a?b#c') FROM events WHERE properties.$browser = 'x' LIMIT 1"
+check('wide letters in SQL', {sql(q[:i] + ch + q[i:])[0] for ch in 'é€😀' for i in range(len(q) + 1)} <= {200, 400}, True)
 with open(f'/proc/{server.pid}/status') if os.path.exists('/proc') else os.popen(f'ps -o rss= -p {server.pid}') as f: text = f.read(); mb = int(re.search(r'VmRSS:\s+(\d+)' if 'VmRSS' in text else r'(\d+)', text)[1]) // 1024; print(f'memory at the end: {mb} MB')
 server.terminate(); check_exit = server.wait(20); shutil.rmtree(folder); print('All fine.' if not failed else f'{failed} went wrong.'); sys.exit(bool(failed))

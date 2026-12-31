@@ -7,7 +7,7 @@ case "$(uname -s) $(uname -m)" in
   "Darwin arm64") name=bloodstat-macos-arm64 ;;
   "Linux x86_64") name=bloodstat-linux-x64 ;;
   "Linux aarch64" | "Linux arm64") name=bloodstat-linux-arm64 ;;
-  *) echo "There is no ready-made Bloodstat for $(uname -s) on $(uname -m). You can build it: https://github.com/$repo#build-it" >&2; exit 1 ;;
+  *) echo "There is no ready-made Bloodstat for $(uname -s) on $(uname -m). You can build it: https://github.com/$repo/blob/main/docs/build.md" >&2; exit 1 ;;
 esac
 from="https://github.com/$repo/releases/${BLOODSTAT_VERSION:+download/v}${BLOODSTAT_VERSION:-latest/download}"
 temp=$(mktemp -d); trap 'rm -rf "$temp"' EXIT

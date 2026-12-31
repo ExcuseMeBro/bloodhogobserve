@@ -36,15 +36,16 @@ priv fn open_door(req: http.Request) -> http.Response needs { Store, People, Des
     if path == "/favicon.ico" || path == "/icon.svg" { return file("icon.svg", false) }
     let key = Desk.read().key
     if path == "/login" { return login(req, ask, key) }
-    let program = path.starts_with("/api/") || path == "/mcp"
-    if !(if program { bearer_ok(req, key) || cookie_ok(req, key) } else { cookie_ok(req, key) }) {
-        if program { return http.Response.json(401, Refusal { detail: "Send your key as a bearer token. It is on the page Set up." }) }
+    let program = path.starts_with("/api/") || path == "/mcp" || path.starts_with("/flags/definitions")
+    let has_key = program && (bearer_ok(req, key) || std.crypto.ct_eq(ask.get("personal_api_key"), key))
+    if !has_key && !cookie_ok(req, key) {
+        if program { return problem(401, "authentication_error", "not_authenticated", "Send your key as a bearer token. It is on the page Set up.") }
         return see_other("/login?next=${encode(if ask.query.len() > 0 { "$path?${ask.query}" } else { path })}")
     }
     // Another website can't press buttons here: browsers say where a request comes from.
-    if ask.post && !program && (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { return http.Response.status(403) }
+    if method != .Get && !has_key && (req.header("sec-fetch-site") ?? "same-origin") != "same-origin" { return http.Response.status(403) }
     if path == "/mcp" { return mcp_answer(req, ask) }
-    if path.starts_with("/api/") { return api_answer(req, ask) }
+    if path.starts_with("/api/") || path.starts_with("/flags/definitions") { return api_answer(req, ask) }
     page_answer(req, ask)
 }
 
@@ -216,55 +217,4 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
 priv fn sdk_config(s: Settings) -> str {
     let replay = if s.record { r#"{"endpoint":"/s/","recorderVersion":"v2","consoleLogRecordingEnabled":true,"sampleRate":null,"minimumDurationMilliseconds":null,"linkedFlag":null,"networkPayloadCapture":null,"masking":null,"urlTriggers":[],"urlBlocklist":[],"eventTriggers":[],"triggerMatchType":null,"scriptConfig":null,"version":1}"# } else { "false" }
     "\"analytics\":{\"endpoint\":\"/i/v0/e/\"},\"autocaptureExceptions\":true,\"autocapture_opt_out\":false,\"captureDeadClicks\":false,\"capturePerformance\":{\"network_timing\":false,\"web_vitals\":true,\"web_vitals_allowed_metrics\":null},\"conversations\":false,\"defaultIdentifiedOnly\":true,\"elementsChainAsString\":true,\"errorTracking\":{\"autocaptureExceptions\":true,\"suppressionRules\":[]},\"hasFeatureFlags\":false,\"heatmaps\":false,\"logs\":{\"captureConsoleLogs\":false},\"productTours\":false,\"sessionRecording\":$replay,\"siteApps\":[],\"supportedCompression\":[\"gzip\",\"gzip-js\"],\"surveys\":false,\"toolbarParams\":{},\"isAuthenticated\":false"
-}
-
-// ---------------------------------------------------------------------------------------------------------
-// Programs
-
-/// The part of PostHog's API that answers questions: POST /api/projects/1/query/ with a HogQLQuery.
-priv fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    if !(ask.path.ends_with("/query") || ask.path.ends_with("/query/")) { return http.Response.json(404, Refusal { detail: "There is only /api/projects/1/query/ here." }) }
-    if !ask.post { return http.Response.status(405) }
-    let sql = query_in(req.body_bytes())
-    if sql.len() == 0 { return http.Response.json(400, Refusal { detail: "Send {\"query\": {\"kind\": \"HogQLQuery\", \"query\": \"SELECT …\"}}." }) }
-    let t0 = std.perf.now_ns()
-    let r = try bloodstat.ask(sql, ask.now)
-    match r {
-        .Ok(a) => {
-            let out = "{\"columns\":["
-            for i in 0..a.names.len() {
-                if i > 0 { out.push(",") }
-                out.push(std.json.encode(a.names[i]))
-            }
-            out.push("],\"results\":")
-            push_rows_json(mut out, a)
-            out.push(",\"hasMore\":${a.more},\"events_read\":${a.scanned},\"seconds\":${(std.perf.now_ns() - t0).to_f64() / 1_000_000_000.0}}")
-            http.Response.text(200, out).with_content_type("application/json")
-        }
-        .Err(AskError.Sql(e)) => http.Response.json(400, Refusal { detail: e.why.clone() })
-        .Err(AskError.Disk(_)) => http.Response.json(503, Refusal { detail: "A part file couldn't be read." })
-    }
-}
-
-pub fn push_rows_json(mut out: str, a: Answer) {
-    out.push("[")
-    for i in 0..a.rows.len() {
-        if i > 0 { out.push(",") }
-        out.push("[")
-        for j in 0..a.rows[i].len() {
-            if j > 0 { out.push(",") }
-            a.rows[i][j].push_json(mut out)
-        }
-        out.push("]")
-    }
-    out.push("]")
-}
-
-/// The SQL in `{"query": {"query": "…"}}` or `{"query": "…"}`.
-priv fn query_in(body: [u8]) -> str {
-    let found: Option<str> = try {
-        let q = std.json.Cursor.new(body).field("query")?
-        if q.kind()? is .Str { q.as_str()? } else { q.str_or("query", "")? }
-    }
-    found ?? ""
 }

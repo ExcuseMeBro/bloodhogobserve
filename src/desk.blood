@@ -8,6 +8,11 @@ pub struct Chart {
     pub sql: str
     /// `line`, `bars`, `number` or `table`.
     pub kind: str = "table"
+    /// Its number in the API. A new one gets it when it is saved.
+    pub id: u64 = 0
+    /// When it was made, and when it was changed.
+    pub made: i64 = 0
+    pub changed: i64 = 0
 }
 
 pub const KINDS: [str; 4] = ["line", "bars", "number", "table"]
@@ -62,7 +67,18 @@ priv fn open_desk(dir: str) -> Shared<Mutex<Settings>> needs { std.sys.Fs, std.s
         if s.key.len() == 0 { s.key = "key_${random_name(32)}" }
         save_settings(dir, s)?
     }
+    number_charts(mut s)
     std.sync.Shared.new_mutex<Settings>(move s)
+}
+
+/// Gives every new chart a number that no other one has.
+priv fn number_charts(mut s: Settings) {
+    let last: u64 = 0
+    for c in s.charts { last = std.num.max(last, c.id) }
+    for c in mut s.charts { if c.id == 0 {
+        last += 1
+        c.id = last
+    } }
 }
 
 priv fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -76,7 +92,8 @@ pub layer Desk.Disk(move dir: str): Desk needs { std.sys.Fs, std.sys.Random } fa
     fn write(s: Settings) fails { std.sys.IoError } {
         let done = std.sync.Shared.with_mutex(settings, { mut now =>
             now = s.clone()
-            try save_settings(dir, s)
+            number_charts(mut now)
+            try save_settings(dir, now)
         })
         done?
     }

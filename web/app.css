@@ -176,6 +176,7 @@ pre ins { text-decoration: none; display: block; color: var(--good) }
 .moments button:hover, .moments button.on { background: var(--raised) }
 .moments time { color: var(--soft); font-variant-numeric: tabular-nums }
 .moments .bad { color: var(--bad); font-weight: 500 }
+.moments code { font-size: 13px; overflow-wrap: anywhere }
 
 .gate { display: grid; place-items: center; grid-column: 1 / -1; padding: 24px }
 .gate form { width: min(380px, 100%); display: grid; gap: 14px; justify-items: start }

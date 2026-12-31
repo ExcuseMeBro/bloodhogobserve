@@ -2,7 +2,7 @@
 /// own column files, and serves the dashboard.
 Package {
     name: "bloodstat"
-    version: "0.1.0"
+    version: "0.2.0"
     toolchain: "0.0.28"
     src: "src"
     entry: "bloodstat.main"

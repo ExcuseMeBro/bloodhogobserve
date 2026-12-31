@@ -1,0 +1,69 @@
+# Run Bloodstat on a server
+
+Bloodstat is one program that keeps everything in one folder. It needs no database, and a small machine is enough: with 10 million events it uses about 130 MB of memory.
+
+## 1. Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ogentoai/bloodstat/main/install.sh | sh
+sudo mv bloodstat /usr/local/bin/
+```
+
+## 2. Keep it running
+
+On Linux with systemd, put this in `/etc/systemd/system/bloodstat.service`:
+
+```ini
+[Service]
+ExecStart=/usr/local/bin/bloodstat --data /var/lib/bloodstat --keep 365
+Restart=always
+DynamicUser=yes
+StateDirectory=bloodstat
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then start it, and read your key and your token:
+
+```bash
+sudo systemctl enable --now bloodstat
+journalctl -u bloodstat
+```
+
+`--keep 365` forgets events and recordings after a year. They are gone from every answer at once, and from the disk when everything in their file is that old, mostly within a day. Leave it out to keep everything.
+
+## 3. Put HTTPS in front
+
+Bloodstat only listens to its own machine, on port 7777. With [Caddy](https://caddyserver.com), one line opens it to the world with a certificate:
+
+```bash
+caddy reverse-proxy --from stats.yourcompany.com --to localhost:7777
+```
+
+Now open `https://stats.yourcompany.com/login?key=key_…` with your key. If the program in front runs on another machine, start Bloodstat with `--public`.
+
+## With Docker
+
+```bash
+docker build -t bloodstat https://github.com/ogentoai/bloodstat.git
+docker run -d --restart always -p 127.0.0.1:7777:7777 -v bloodstat:/data bloodstat
+```
+
+## The token and the key
+
+| Starts with | What it is | Where you use it |
+| --- | --- | --- |
+| `phc_` | The token of your app. It is public, and can only send events | `posthog.init` in your app |
+| `key_` | Your key. It reads everything, so keep it secret | The dashboard, the API and your agent |
+
+Both are on the page **Set up**. To choose the key yourself, set `BLOODSTAT_KEY`.
+
+## Backups and updates
+
+- **Backup:** everything is in the data folder. Stop Bloodstat for a moment, and copy the folder.
+- **Update:** run the install command again, put the new program in place of the old one, and restart it. The data stays as it is.
+
+## More options
+
+`bloodstat --help` shows them all.
