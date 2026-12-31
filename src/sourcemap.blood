@@ -1091,6 +1091,7 @@ pub fn open_table(path: str) -> Option<MapTable> needs { std.sys.Fs } fails { st
     }
     t.index = read_part(fd, HEAD, t.parts[0].to_u64()) ?? return .None
     t.turns = read_part(fd, HEAD + t.parts[0].to_u64(), t.parts[1].to_u64()) ?? return .None
+    if (t.index.len() + t.turns.len()) % ENTRY != 0 || t.turns.len() % ENTRY != 0 { return .None }
     .Some(t)
 }
 

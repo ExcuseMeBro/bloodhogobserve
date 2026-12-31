@@ -149,6 +149,8 @@ pub layer Maps.Disk(move dir: str): Maps needs { std.sys.Fs } fails { std.sys.Io
             std.sys.Fs.remove("$dir/maps/$id.now") ?? ()
             std.sync.Shared.with_mutex(shelf, { mut s => s.tables.retain({ t => t.0 != id }) })
         } }
+        // It took a lot of memory, which the system can have back.
+        let _ = std.mem.trim_heap()
     }
 
     fn trace(chunk: str, line: u64, col: u64, code: bool, used: bool, now: i64) -> Result<Origins, str> {
