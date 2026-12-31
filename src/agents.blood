@@ -124,6 +124,7 @@ priv fn trace_of(filter: str, now: i64) -> str needs { Maps, Store, People, std.
     let steps = steps_text(steps_of(show_exceptions(cell(a, 0, 4).show(), now)))
     a.rows[0].truncate(4)
     a.names.truncate(4)
+    a.more = false
     "${plain_table(a)}\n\n$steps"
 }
 

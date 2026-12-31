@@ -6,6 +6,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 - **A crash loses nothing.** A request goes into a log before the app hears "Ok". Once a second the log is put on the disk for good, so only a power cut can take the last second. [`crash.py`](../bench/crash.py) kills the program over and over while events pour in, and counts them. After 60,000 events a table becomes a file that never changes again.
 - **An event that is sent twice counts once.** Phones lose their connection, and then the SDK sends the same events again. Bloodstat remembers the ids of the last 200,000 events or more.
 - **People get a number.** When somebody signs in, their old number points to the new one, and the past needs no rewriting.
+- **A source map is read once,** when it comes in, and not with every error. It becomes a file in which a place can be found by reading a few hundred bytes.
 - **It has no parts to install.** The pages, the font, the player for replays and the scripts that posthog-js loads are inside the program.
 
 ## What is in the folder
@@ -16,16 +17,18 @@ One program takes in the events, keeps them, answers questions about them, and d
 | `parts` | Older events, in columns |
 | `people.ids`, `people.merges`, `sessions.ids` | Who is who |
 | `replays` | Recordings, one file for each visit |
+| `maps` | Source maps, one file for each script |
 | `settings.json` | Your token, your key, your charts, and which errors are dealt with |
 | `seed`, `lock` | For Bloodstat itself: how it numbers people, and that the folder is in use |
 
 ## Where to start in the code
 
-The code is in [`src`](../src), about 10,000 lines with its tests.
+The code is in [`src`](../src), about 13,000 lines with its tests.
 
 - [`ingest.blood`](../src/ingest.blood) reads what SDKs send.
 - [`store.blood`](../src/store.blood) keeps the events.
 - [`engine.blood`](../src/engine.blood) answers questions.
+- [`maps.blood`](../src/maps.blood) and [`sourcemap.blood`](../src/sourcemap.blood) give errors the developer's own names.
 - [`told.blood`](../src/told.blood) knows what your app told about people and groups.
 - [`api.blood`](../src/api.blood) speaks PostHog's API.
 - [`pages.blood`](../src/pages.blood) draws the dashboard.
