@@ -72,7 +72,7 @@ If your app is already live, [switch step by step](docs/switch.md). You can let 
 
 ## Compatible with PostHog's SDKs and API
 
-Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does everything in this table with the first two and PostHog's tools for source maps, in a real browser. Other scripts compare who gets a flag, how sure an experiment is, and what AI calls cost with [PostHog's own code](docs/build.md#check-it), and [the copy in Postgres](bench/postgres.py) with the original.
+Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does what is in this table with the first two and PostHog's tools for source maps, in a real browser. Other scripts compare who gets a flag, how sure an experiment is, and what AI calls cost with [PostHog's own code](docs/build.md#check-it). For the exports, [a script](bench/postgres.py) compares Postgres with the original.
 
 | PostHog feature | Bloodstat |
 | --- | --- |
@@ -123,7 +123,7 @@ Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API ref
 - [Flags, experiments and surveys](docs/flags.md)
 - [What your AI calls cost](docs/ai-costs.md)
 - [Run Bloodstat on a server](docs/server.md)
-- [Copy everything to your own Postgres](docs/postgres.md)
+- [Copy your events to your own Postgres](docs/postgres.md)
 - [Switch from PostHog step by step](docs/switch.md)
 - [Connect an AI agent](docs/ai-agents.md)
 - [See your own code in errors](docs/source-maps.md)

@@ -1,4 +1,4 @@
-/// An optional copy of everything in Postgres. The column files and logs stay the source of truth.
+/// An optional copy of the events in Postgres, with who is who, the settings, and what somebody made. The column files and logs stay the source of truth.
 namespace bloodstat
 
 /// The public part of settings.json. The dashboard key and the things file have types of their own, so neither can leak here.
@@ -171,7 +171,7 @@ pub fn copy_rows(t: Hot, first: u64, received_at: i64, mut keys: Vec<str>) -> Ve
 }
 
 /// Where a log is read, and how many UUIDs its table made before that point.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct LogCursor {
     pub offset: u64 = 0
     pub made: u64 = 0
@@ -336,6 +336,11 @@ const COPY_STAGE: str = "COPY bloodstat_stage (uuid, event, distinct_id, person_
 const KEEP_STAGE: str = "INSERT INTO bloodstat_events (uuid, event, distinct_id, person_id, timestamp, properties, received_at) SELECT uuid, event, distinct_id, person_id, timestamp, properties, received_at FROM bloodstat_stage ON CONFLICT DO NOTHING"
 const COPY_AT_ONCE: u64 = 1000
 const COPY_BYTES: u64 = 8_000_000
+/// On a slow line a batch has to be small enough to get there in time, and no batch says how fast a line is.
+const COPY_BYTES_FIRST: u64 = 1_000_000
+const COPY_BYTES_LEAST: u64 = 32_000
+/// What Postgres says when it gave up a statement.
+const TOO_LONG: str = "57014"
 /// Postgres that says nothing for this many seconds is gone.
 const SILENCE: u64 = 60
 
@@ -360,7 +365,7 @@ layer Patience(stop: std.sync.Atomic<bool>): std.sys.Poll needs { std.sys.Poll }
 /// What is wrong, for the person who runs this. The password is in none of these.
 pub fn pg_trouble(e: pg.Error) -> str {
     match e {
-        .Server(s) => s.message.clone()
+        .Server(s) => if s.code == TOO_LONG { "it took longer than ${PATIENCE_MS / 1000} seconds, because the line or Postgres is slow" } else { s.message.clone() }
         .Config(s) => s.clone()
         .Io(s) => if s.contains("DnsError.NotFound") { "there is no server with that name" } else { s.clone() }
         .Protocol(s) => s.clone()
@@ -475,27 +480,35 @@ priv fn copy_state(mut c: pg.Conn, dir: str, mut sent: Sent) -> bool needs { Des
     true
 }
 
+const MERGES_AT_ONCE: u64 = 50_000
+
 /// An event has the number of its `distinct_id`. This says which of those numbers are the same person, now that they
 /// logged in. A row changes when that person turns out to be yet another one.
 priv fn copy_merges(mut c: pg.Conn, mut sent: Sent) -> bool needs { People, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if now_ms() - sent.merges_at < 1000 { return false }
     sent.merges_at = now_ms()
-    let all = People.merged()
+    let .Some(all) = People.settled() else { return false }
     let rows = std.bytes.Bytes.new()
-    for i in 0..all.len() {
-        if i < sent.merges.len() && sent.merges[i] == all[i] { continue }
-        rows.push_u64(all[i].0.to_u64())
-        rows.push_byte('\t')
-        rows.push_u64(all[i].1.to_u64())
-        rows.push_byte('\n')
+    let (n, to): (u64, u64) = (0, 0)
+    while to < all.len() && n < MERGES_AT_ONCE {
+        if to >= sent.merges.len() || sent.merges[to] != all[to] {
+            rows.push_u64(all[to].0.to_u64())
+            rows.push_byte('\t')
+            rows.push_u64(all[to].1.to_u64())
+            rows.push_byte('\n')
+            n += 1
+        }
+        to += 1
     }
-    if rows.len() == 0 { return false }
+    if n == 0 { return false }
     c.tx({ mut c =>
         let _ = c.simple_query("SET LOCAL statement_timeout = $PATIENCE_MS; CREATE TEMP TABLE bloodstat_stage (person_id bigint, belongs_to bigint) ON COMMIT DROP")?
         let _ = c.copy_in_chunks("COPY bloodstat_stage (person_id, belongs_to) FROM STDIN", [std.bytes.Bytes.into_vec(move rows)])?
         let _ = c.simple_query("INSERT INTO bloodstat_merges (person_id, belongs_to) SELECT person_id, belongs_to FROM bloodstat_stage ON CONFLICT (person_id) DO UPDATE SET belongs_to = EXCLUDED.belongs_to")?
     })?
-    sent.merges = all
+    for i in 0..to { if i < sent.merges.len() { sent.merges[i] = all[i] } else { sent.merges.push(all[i]) } }
+    // What is left goes right after this.
+    if to < all.len() { sent.merges_at = 0 }
     true
 }
 
@@ -510,7 +523,7 @@ pub fn middle_row(p: [u8], from: u64, to: u64) -> u64 {
 }
 
 /// One bad row can't hold back the others. A batch with a data error is split in halves until the bad rows are alone,
-/// so one bad row among n costs about 2 log n tries, and not n.
+/// so one bad row among n costs about 2 log n tries, and not n. A batch that takes too long is split as well.
 priv fn send_rows(mut c: pg.Conn, dir: str, part: u64, payload: [u8]) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
     let todo: Vec<(u64, u64)> = [(0, payload.len())]
     let rejected: u64 = 0
@@ -519,8 +532,8 @@ priv fn send_rows(mut c: pg.Conn, dir: str, part: u64, payload: [u8]) needs { st
         let (from, to) = todo.pop() ?? break
         let sent: Result<u64, pg.Error> = try send_batch(mut c, payload[from..to])
         let .Err(e) = sent else { continue }
-        if !pg_data_error(e) { fail e }
         let m = middle_row(payload, from, to)
+        if !pg_data_error(e) && (m == from || !(e is .Server(s) && s.code == TOO_LONG)) { fail e }
         if m == from {
             place = append_rejected(dir, part, payload[from..to], e)?
             rejected += 1
@@ -551,7 +564,7 @@ priv fn log_files(dir: str, part: u64, parts: u64) -> (Vec<LogFile>, Vec<LogFile
 }
 
 /// Sends one batch of a log, or removes a closed one that is all sent. Returns whether there was anything to do.
-priv fn copy_log(mut c: pg.Conn, dir: str, part: u64, file: LogFile) -> bool needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+priv fn copy_log(mut c: pg.Conn, dir: str, part: u64, file: LogFile, mut size_now: u64) -> bool needs { Store, People, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
     let cursor_path = log_cursor_path(dir, file.name)
     let cursor = read_cursor(cursor_path)?
     // It may have been closed a moment ago. Then it is in the other folder the next time.
@@ -560,9 +573,12 @@ priv fn copy_log(mut c: pg.Conn, dir: str, part: u64, file: LogFile) -> bool nee
     let size = std.sys.Fs.size(fd)?
     // Only what is on the disk for good. So Postgres never has an event that Bloodstat lost in a power cut.
     let end = if file.closed { size } else { std.num.min(size, Store.settled(file.shard, file.gen)) }
-    let batch = read_log_batch(fd, Store.seed(), file.shard, file.gen, cursor, end, COPY_AT_ONCE, COPY_BYTES)?
+    let batch = read_log_batch(fd, Store.seed(), file.shard, file.gen, cursor, end, COPY_AT_ONCE, size_now)?
     if batch.records > 0 {
+        let began = now_ms()
         if batch.rows.len() > 0 { send_rows(mut c, dir, part, batch.rows)? }
+        let took = now_ms() - began
+        if took > 10_000 { size_now = std.num.max(size_now / 2, COPY_BYTES_LEAST) } else if took < 1000 { size_now = std.num.min(size_now * 2, COPY_BYTES) }
         save_cursor(cursor_path, batch.next)?
         return true
     }
@@ -581,13 +597,13 @@ priv fn copy_log(mut c: pg.Conn, dir: str, part: u64, file: LogFile) -> bool nee
 
 /// One batch of every log that still grows, and some of the oldest one that is closed. A closed log takes up disk until
 /// it is all sent, and going on with one log for as long as it has news would never get to the others on a busy site.
-priv fn copy_logs(mut c: pg.Conn, dir: str, part: u64, parts: u64) -> bool needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+priv fn copy_logs(mut c: pg.Conn, dir: str, part: u64, parts: u64, mut size: u64) -> bool needs { Store, People, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
     let busy = false
     let (open, done) = log_files(dir, part, parts)?
-    for file in open { if copy_log(mut c, dir, part, file)? { busy = true } }
+    for file in open { if copy_log(mut c, dir, part, file, mut size)? { busy = true } }
     if done.len() > 0 {
         busy = true
-        for _ in 0..4u64 { if !copy_log(mut c, dir, part, done[0])? { break } }
+        for _ in 0..4u64 { if !copy_log(mut c, dir, part, done[0], mut size)? { break } }
     }
     busy
 }
@@ -604,49 +620,76 @@ priv fn waiting(dir: str) -> u64 needs { std.sys.Fs } {
     bytes
 }
 
-/// How it goes with Postgres, from the first connection to the last.
-priv struct Mood { complained: bool = false, pause: u64 = 1 }
+/// What a worker learned about its line: how long to wait before the next try, and how much to send at once.
+priv struct Pace { pause: u64 = 1, size: u64 = COPY_BYTES_FIRST }
+
+/// What keeps each worker from copying, and what the person who runs this was told already.
+pub struct Worries { pub of: Vec<str>, pub said: Vec<str> = [] }
+
+pub fn Worries.none(workers: u64) -> Worries { Worries { of: Vec.filled(workers, "") } }
+
+/// Remembers how it goes with a worker, and answers what to say about it: every reason once, whichever worker has it,
+/// until all of them can go on.
+pub fn Worries.tell(mut w: Worries, part: u64, why: str) -> Option<str> {
+    w.of[part] = why.clone()
+    if why.len() > 0 {
+        if w.said.contains(why) || w.said.len() > 20 { return .None }
+        w.said.push(why.clone())
+        return .Some(why.clone())
+    }
+    if w.said.len() == 0 || w.of.any({ x => x.len() > 0 }) { return .None }
+    w.said.clear()
+    .Some("")
+}
+
+priv fn tell(worries: std.sync.Mutex<Worries>, dir: str, part: u64, why: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let news: Option<str> = worries.with({ mut w => w.tell(part, why) })
+    let .Some(what) = news else { return }
+    std.sys.Stdio.eprintln(if what.len() == 0 { "The copy to Postgres goes on." } else {
+        "The copy to Postgres waits, with ${(waiting(dir) + 999_999) / 1_000_000} MB to go: $what. Events are still accepted and kept."
+    })
+}
 
 /// Copies until the program stops, or until something is wrong.
-priv fn copy_along(stop: std.sync.Atomic<bool>, dir: str, goal: PgGoal, part: u64, parts: u64, mut mood: Mood) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { pg.Error, std.sys.IoError } {
+priv fn copy_along(stop: std.sync.Atomic<bool>, worries: std.sync.Mutex<Worries>, dir: str, goal: PgGoal, part: u64, parts: u64, mut pace: Pace) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, crypto.Crypto, tls.Tls } fails { pg.Error, std.sys.IoError } {
     let conn = pg_dial(goal)?
     defer conn.close()
     set_up_postgres(mut conn, Store.seed())?
     let sent = Sent {}
+    let fine = false
     while !stop.load(.Relaxed) {
-        let busy = copy_logs(mut conn, dir, part, parts)?
+        let busy = copy_logs(mut conn, dir, part, parts, mut pace.size)?
         if part == 0 {
             if copy_state(mut conn, dir, mut sent)? { busy = true }
             if copy_merges(mut conn, mut sent)? { busy = true }
         }
         // Only now is it sure that it works.
-        if mood.complained { std.sys.Stdio.eprintln("The copy to Postgres goes on.") }
-        mood = Mood {}
+        if !fine { tell(worries, dir, part, "") }
+        fine = true
+        pace.pause = 1
         if !busy { std.tasks.sleep(std.time.millis(200)) ?? return }
     }
 }
 
-/// Keeps the copy going without ever holding up the doors that take events. One of the workers says what is wrong.
-pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+/// Keeps the copy going without ever holding up the doors that take events.
+pub fn copy_postgres(stop: std.sync.Atomic<bool>, worries: std.sync.Mutex<Worries>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, Desk, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     let goal = postgres_goal(url) ?? return
     provide { crypto.Unaudited, tls.Unaudited, Patience(stop) } {
-        let mood = Mood {}
+        let pace = Pace {}
         while !stop.load(.Relaxed) {
             let why = ""
-            try { copy_along(stop, dir, goal, part, parts, mut mood)? } catch {
+            try { copy_along(stop, worries, dir, goal, part, parts, mut pace)? } catch {
                 std.sys.IoError { path, kind } => why = "$path: ${std.text.show(kind)}"
                 e => why = pg_trouble(e)
             }
             if stop.load(.Relaxed) { return }
-            if part == 0 && !mood.complained {
-                std.sys.Stdio.eprintln("The copy to Postgres waits, with ${(waiting(dir) + 999_999) / 1_000_000} MB to go: $why. Events are still accepted and kept.")
-                mood.complained = true
-            }
-            for _ in 0..mood.pause {
+            tell(worries, dir, part, why)
+            pace.size = std.num.max(pace.size / 4, COPY_BYTES_LEAST)
+            for _ in 0..pace.pause {
                 if stop.load(.Relaxed) { return }
                 std.tasks.sleep(std.time.millis(1000)) ?? return
             }
-            mood.pause = std.num.min(mood.pause * 2, 30)
+            pace.pause = std.num.min(pace.pause * 2, 30)
         }
     }
 }
@@ -661,8 +704,9 @@ pub fn copy_import(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { Stor
             defer conn.close()
             set_up_postgres(mut conn, Store.seed())?
             let sent = Sent {}
-            while copy_logs(mut conn, dir, 0, 1)? {}
-            let _ = copy_merges(mut conn, mut sent)?
+            let size = COPY_BYTES_FIRST
+            while copy_logs(mut conn, dir, 0, 1, mut size)? {}
+            while copy_merges(mut conn, mut sent)? {}
         } catch {
             std.sys.IoError { path, kind } => why = "$path: ${std.text.show(kind)}"
             e => why = pg_trouble(e)

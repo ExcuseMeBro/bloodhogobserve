@@ -1,6 +1,6 @@
-# Copy everything to Postgres
+# Copy your events to Postgres
 
-Bloodstat can keep a copy of your events in your own Postgres, to join them with your customers and orders, or to use them in another program. It is off until you ask for it, and Bloodstat's own answers never need it.
+Bloodstat can keep a copy of your events in your own Postgres, to join them with your customers and orders, or to use them in another program. Flags, cohorts, experiments and surveys go with them. Recordings, heat and source maps stay in Bloodstat. The copy is off until you ask for it, and Bloodstat's own answers never need it.
 
 ## Switch it on
 
@@ -11,8 +11,8 @@ BLOODSTAT_POSTGRES='postgresql://user:password@db.example.com/stats' bloodstat
 Bloodstat makes the tables, and a new event is there about a second later. With systemd, put that address in a file that only root can read, and name the file with `EnvironmentFile=`. `--postgres URL` works too, but then everybody on the computer can see the password.
 
 - **It starts with what comes in now.** Older events aren't copied, except for the newest ones, which are still in the log.
-- **From a file:** give `bloodstat import` the same address. Otherwise those events aren't copied.
-- **One database for each Bloodstat.** A second one gets no access to the tables of the first.
+- **From a file:** give `bloodstat import` the same address. Otherwise those events can be missing in Postgres.
+- **One database for each Bloodstat.** A second one can't write in the tables of the first. If you start again with an empty folder, first drop the tables that begin with `bloodstat_`.
 
 ## What is in it
 
@@ -52,6 +52,6 @@ Bloodstat goes on taking events, and says in its log why the copy waits. Then it
 - **Postgres can't keep a null or half an emoji** in a text. They become `�`.
 - **`--keep` deletes old events from Bloodstat,** and not from Postgres.
 
-To switch the copy off, leave out the address. What still waited goes out when you switch it on again, but events that come in between aren't copied.
+To switch the copy off, leave out the address. What still waited stays in the folder `postgres`, and goes out when you switch it on again. Events that come in between can be missing.
 
 After every change, [a script](../bench/postgres.py) kills Bloodstat and stops Postgres while events pour in, and compares both field by field.

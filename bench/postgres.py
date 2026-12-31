@@ -81,10 +81,14 @@ def bloodstat_count():
     n, ids = bloodstat_sql('SELECT count(), uniq(uuid) FROM events')[0]
     return n, ids + double
 
-def post_events(token, events):
-    c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+def line(): return http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+
+def post_events(token, events, c=None):
+    c = c or line()
     c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events}))
-    assert c.getresponse().status == 200
+    r = c.getresponse()
+    r.read()
+    assert r.status == 200
 
 def api(method, path, body=None):
     c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
@@ -97,7 +101,7 @@ PEOPLE = 'SELECT count(DISTINCT coalesce(belongs_to, person_id)) FROM bloodstat_
 
 def compare(what):
     """Every event that both have, field by field, and who is who."""
-    ours = {(r[0], r[1], r[2]): r[3:] for r in bloodstat_sql(f"SELECT uuid, event, distinct_id, toUnixTimestamp64Milli(timestamp), properties FROM events WHERE {what} LIMIT 100000")}
+    ours = {(r[0], r[1], r[2]): r[3:] for r in bloodstat_sql(f"SELECT uuid, event, distinct_id, toUnixTimestamp64Milli(timestamp), properties FROM events WHERE {what} LIMIT 1000000")}
     theirs = {(r['u'], r['e'], r['d']): (r['t'], r['p']) for r in map(json.loads, sql(f"SELECT json_build_object('u', uuid, 'e', event, 'd', distinct_id, 't', (extract(epoch from timestamp) * 1000)::bigint, 'p', properties) FROM bloodstat_events WHERE {what}").splitlines())}
     assert ours.keys() == theirs.keys(), (what, len(ours), len(theirs), list(ours.keys() ^ theirs.keys())[:3])
     for key, (at, properties) in ours.items():
@@ -153,7 +157,11 @@ def pour(seconds, token):
     stop.set()
     for t in crew: t.join()
 
+# How many events came in while the copy was off. Those are only in Bloodstat.
+short = 0
+
 def wait_copied(expected):
+    expected -= short
     for _ in range(int(os.environ.get('PG_WAIT', '600'))):
         try:
             rows = tuple(map(int, sql('SELECT count(*), count(DISTINCT (uuid, event, distinct_id)) FROM bloodstat_events').split('|')))
@@ -228,7 +236,8 @@ try:
     # New people over many connections at once, right before the program stops, and in another order right after it:
     # nobody gets somebody else's number.
     def arrive(names):
-        for i in range(0, len(names), 20): post_events(token, [{'event': 'kind crowd', 'distinct_id': name} for name in names[i:i + 20]])
+        c = line()
+        for i in range(0, len(names), 20): post_events(token, [{'event': 'kind crowd', 'distinct_id': name} for name in names[i:i + 20]], c)
     for turn in range(3):
         crowd = [f'crowd{i}' for i in range(turn * 1500, turn * 1500 + 3000)][::-1 if turn % 2 else 1]
         senders = [threading.Thread(target=arrive, args=(crowd[k::12],)) for k in range(12)]
@@ -240,6 +249,31 @@ try:
         else: stop_clean()
         token = start()
     compare("event = 'kind crowd'")
+
+    # Killed while people sign in: a merge may only be there with numbers that can't change any more.
+    for turn in range(4):
+        door = threading.Barrier(12)
+        halt = time.time() + 1.2 + turn * .25
+        def sign_in(k):
+            c = line()
+            for i in range(1000):
+                time.sleep(.03)
+                try:
+                    door.wait(5)
+                    if time.time() > halt: door.abort()
+                    post_events(token, [{'event': '$identify', 'distinct_id': f'member{turn}-{k}-{i}-{n}', 'properties': {'$anon_distinct_id': f'before{turn}-{k}-{i}-{n}'}} for n in range(20)] + [{'event': f'alone {turn}', 'distinct_id': f'alone{turn}-{k}-{i}-{n}'} for n in range(20)], c)
+                except (OSError, http.client.HTTPException, AssertionError, threading.BrokenBarrierError):
+                    door.abort()
+                    return
+        crew = [threading.Thread(target=sign_in, args=(k,)) for k in range(12)]
+        for t in crew: t.start()
+        time.sleep(1.2)
+        stop_kill()
+        for t in crew: t.join()
+        token = start()
+        expected = bloodstat_count()[0]
+        wait_copied(expected)
+        compare(f"event = 'alone {turn}'")
 
     # Postgres goes silent, and the program still takes events and stops when it has to.
     run('docker', 'pause', name)
@@ -259,7 +293,8 @@ try:
     token = start()
     stop = threading.Event()
     def trickle():
-        while not stop.is_set(): post_events(token, [{'event': 'trickle', 'distinct_id': 'a'}])
+        c = line()
+        while not stop.is_set(): post_events(token, [{'event': 'trickle', 'distinct_id': 'a'}], c)
     beside = [threading.Thread(target=trickle) for _ in range(4)]
     for t in beside: t.start()
     logs = lambda: [n for n in os.listdir(folder + '/data/postgres') if n.endswith('.log')]
@@ -272,6 +307,36 @@ try:
     assert not left, f'logs that wait never get their turn while events come in: {left}'
     expected = bloodstat_count()[0]
     wait_copied(expected)
+
+    # Switched off while events still wait: they go out when it is switched on again.
+    stop_clean()
+    away, url = url, re.sub(r'@[^/]*/', '@127.0.0.1:1/', url)
+    token = start()
+    post_events(token, [{'event': 'waits', 'distinct_id': 'a'}] * 700)
+    stop_clean()
+    with open(folder + '/other.jsonl', 'w') as out: out.write(json.dumps({'event': 'from a file', 'distinct_id': 'a'}) + '\n')
+    run(binary, '--data', folder + '/data', 'import', folder + '/other.jsonl')
+    url = away
+    token = start()
+    wait_state(lambda: sql("SELECT count(*) FROM bloodstat_events WHERE event = 'waits'") == '700')
+    time.sleep(1.5)
+    short = 1 - int(sql("SELECT count(*) FROM bloodstat_events WHERE event = 'from a file'"))
+    expected = bloodstat_count()[0]
+    wait_copied(expected)
+
+    # Not enough connections for all four workers: somebody has to say so.
+    stop_clean()
+    sql("CREATE ROLE few LOGIN PASSWORD 'few' CONNECTION LIMIT 2")
+    sql('GRANT ALL ON ALL TABLES IN SCHEMA public TO few')
+    url = re.sub('//[^@]*@', '//few:few@', url)
+    token = start()
+    for _ in range(100):
+        if 'too many connections' in open(folder + '/out').read(): break
+        time.sleep(.1)
+    else: raise AssertionError('two workers can not connect, and nobody said so')
+    stop_clean()
+    url = away
+    token = start()
 
     # Settings, things and fixed lists keep up through changes, deletion and outages.
     # A flag with half an emoji in it can't hold up the others.

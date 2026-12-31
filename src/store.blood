@@ -64,6 +64,8 @@ priv struct Shard {
     /// How much of the log is on the disk for good, and how much of that has only people whose number is there too.
     synced: u64 = 0
     settled: u64 = 0
+    /// Whether the log has a cursor, which says that a copy wants it.
+    wanted: bool = false
     dirty: bool = false
     quiet: u64 = 0
     /// The last request, unzipped.
@@ -303,8 +305,9 @@ pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoErr
 priv fn Shard.close(mut s: Shard, dir: str, i: u64, postgres: bool) -> PartInfo needs { std.sys.Fs, People } fails { std.sys.IoError, BadPart } {
     // The part has the numbers of its people, so those have to be on disk first.
     People.save()?
-    // Without a copy the part takes over from its log. With one, the log still has to be read.
-    if postgres { s.sync(dir, i)? }
+    // The part takes over from its log. But a log that a copy waits for still has to be read, also if the copy is off now.
+    let wanted = postgres || is_wanted(dir, i, s.gen)?
+    if wanted { s.sync(dir, i)? }
     let path = part_path(dir, i, s.gen)
     let temp = "$path.tmp"
     errdefer std.sys.Fs.remove(temp) ?? ()
@@ -318,8 +321,8 @@ priv fn Shard.close(mut s: Shard, dir: str, i: u64, postgres: bool) -> PartInfo 
     let info = open_part(path)?
     info.shard = i
     info.gen = s.gen
-    // From here on the part counts. Postgres keeps the closed log until its copy is sent.
-    if postgres {
+    // From here on the part counts.
+    if wanted {
         std.sys.Fs.rename(log_path(dir, i, s.gen), postgres_log_path(dir, i, s.gen)) ?? ()
     } else {
         std.sys.Fs.remove(log_path(dir, i, s.gen)) ?? ()
@@ -329,6 +332,7 @@ priv fn Shard.close(mut s: Shard, dir: str, i: u64, postgres: bool) -> PartInfo 
     s.logged = 0
     s.synced = 0
     s.settled = 0
+    s.wanted = false
     s.dirty = false
     info
 }
@@ -435,7 +439,7 @@ priv fn open_tables(dir: str, write: bool, postgres: bool) -> Shared<Tables> nee
     if write { for (shard, gen) in logs {
         if gen >= gens[shard] { continue }
         if parts.any({ p => p.shard == shard && p.gen == gen }) {
-            if postgres {
+            if postgres || is_wanted(dir, shard, gen)? {
                 std.sys.Fs.rename(log_path(dir, shard, gen), postgres_log_path(dir, shard, gen)) ?? ()
             } else {
                 std.sys.Fs.remove(log_path(dir, shard, gen))?
@@ -534,7 +538,10 @@ priv fn Tables.sync(t: Tables) needs { std.sys.Fs, People } fails { std.sys.IoEr
     if t.postgres {
         // The copy has the numbers of people, so those may not change any more.
         People.save()?
-        for i in 0..SHARDS { t.with(i, { mut s => s.settled = s.synced }) }
+        for i in 0..SHARDS {
+            let done = t.with(i, { mut s => try s.want(t.dir, i) })
+            done?
+        }
     }
 }
 
@@ -545,6 +552,20 @@ priv fn Shard.sync(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { 
     std.sys.Fs.sync(fd, .Ordered)?
     s.dirty = false
     s.synced = s.logged
+}
+
+/// The copy may have what is on the disk now. A cursor beside the log says that it wants the rest of it too.
+priv fn Shard.want(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if s.synced == 0 { return }
+    if !s.wanted {
+        if !is_wanted(dir, i, s.gen)? { save_cursor(log_cursor_path(dir, "${two(i)}-${s.gen}.log"), LogCursor {})? }
+        s.wanted = true
+    }
+    s.settled = s.synced
+}
+
+priv fn is_wanted(dir: str, shard: u64, gen: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(log_cursor_path(dir, "${two(shard)}-$gen.log"))?
 }
 
 /// Closes the tables with at least this many rows that were quiet for this long.

@@ -57,7 +57,7 @@ docker run -d --restart always -p 127.0.0.1:7777:7777 -v bloodstat:/data bloodst
 
 ## A copy in Postgres
 
-Bloodstat needs no database. If you have a Postgres, it can [keep a copy of everything there](postgres.md).
+Bloodstat needs no database. If you have a Postgres, it can [keep a copy of your events there](postgres.md).
 
 ## The token and the key
 

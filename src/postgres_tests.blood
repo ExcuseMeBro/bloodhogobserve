@@ -148,6 +148,57 @@ test "a person keeps the number that the copy has" {
     }
 }
 
+test "a merge waits until its numbers can't change any more" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/d")?
+        provide { People.Disk("/d") } {
+            assert People.settled() is .Some(none) && none.len() == 0
+            let (a, b, c) = (People.person(1), People.person(2), People.person(3))
+            People.join(a, b, false)
+            assert People.settled() is .Some(none) && none.len() == 0 && People.merged().len() == 1
+            People.save()?
+            assert People.settled() == .Some([(a, b)])
+            // The person of the first one moved on, but that isn't on the disk yet.
+            People.join(b, c, true)
+            assert People.settled() == .Some([(a, b)]) && People.merged() == [(a, c), (b, c)]
+            People.save()?
+            assert People.settled() == .Some([(a, c), (b, c)])
+        }
+    }
+}
+
+test "what a copy waits for stays, also while the copy is off" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = Arrival { now: 1, tokens: ["phc_a"] }
+        let body = "{\"api_key\":\"phc_a\",\"event\":\"one\",\"distinct_id\":\"ada\"}"
+        provide { People.Disk("/d"), Store.Disk("/d", true) } {
+            assert Store.add(body, a, false)?.events == 1
+            Store.sync()?
+            assert read_cursor("/d/postgres/00-1.log.cursor")?.offset == 0 && std.sys.Fs.exists("/d/postgres/00-1.log.cursor")?
+        }
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
+            Store.flush()?
+            assert std.sys.Fs.exists("/d/postgres/00-1.log")?
+            // This one is from after the copy was switched off.
+            assert Store.add(body.replace("one", "two"), a, false)?.events == 1
+            Store.sync()?
+            Store.flush()?
+            assert !std.sys.Fs.exists("/d/postgres/00-2.log")? && !std.sys.Fs.exists("/d/logs/00-2.log")?
+        }
+    }
+}
+
+test "every trouble is told once, whichever worker has it" {
+    let w = Worries.none(3)
+    assert w.tell(0, "") is .None
+    assert w.tell(1, "no room") == .Some("no room") && w.tell(2, "no room") is .None && w.tell(1, "no room") is .None
+    // Something else is wrong now, so that is news.
+    assert w.tell(1, "no table") == .Some("no table") && w.tell(1, "no room") is .None
+    // It only goes on when all of them can.
+    assert w.tell(1, "") is .None && w.tell(2, "") == .Some("") && w.tell(0, "") is .None
+    assert w.tell(0, "no room") == .Some("no room")
+}
+
 test "a log that waits for Postgres keeps its number to itself" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } {
         let a = Arrival { now: 1, tokens: ["phc_a"] }
@@ -210,7 +261,7 @@ test "a cursor past what survived a power cut starts the log again" {
         // The copy had read a record that the disk never kept.
         save_cursor("/d/postgres/00-1.log.cursor", LogCursor { offset: size + 40, made: 2 })?
         provide { People.Disk("/d"), Store.Disk("/d", true) } { Store.sync()? }
-        assert !std.sys.Fs.exists("/d/postgres/00-1.log.cursor")?
+        assert read_cursor("/d/postgres/00-1.log.cursor")? == LogCursor {}
         // A cursor inside what is there stays.
         save_cursor("/d/postgres/00-1.log.cursor", LogCursor { offset: size, made: 1 })?
         provide { People.Disk("/d"), Store.Disk("/d", true) } { Store.sync()? }

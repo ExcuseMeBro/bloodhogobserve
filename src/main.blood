@@ -16,7 +16,7 @@ const HELP: str = "Bloodstat counts what people do in your app. It takes events 
   --port N        another port than 7777              (or PORT)
   --public        accept connections from outside, not only from this computer
   --keep DAYS     delete events, recordings and heat that are older
-  --postgres URL  keep a copy of everything in this Postgres (or BLOODSTAT_POSTGRES)
+  --postgres URL  copy events, flags and lists to it  (or BLOODSTAT_POSTGRES)
   --events N      how many events the demo makes, 300000 if you leave it out
   --days N        over how many days the demo spreads them, 60 if you leave it out
   --print         write the events of the demo to the terminal, instead of starting a server
@@ -196,15 +196,17 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
 
 ")?
         let stop = std.sync.Atomic.new<bool>(false)
+        let copying: u64 = if o.postgres.len() > 0 { 4 } else { 0 }
+        let worries = std.sync.Mutex.new<Worries>(Worries.none(copying))
+        defer { let _ = std.sync.Mutex.into_inner(move worries) }
         let limits = http.Config { max_body: 32 * 1024 * 1024, max_head: 64 * 1024, max_headers: 100 }
         let how = http.ServeOptions { config: limits, tick_ms: .Some(500), drain_ms: 2000, max_conns: 10_000 }
         let doors = std.num.max(std.tasks.Tasks.width(), 1)
         scope {
             // One door for every core. A visitor may take any of them. Three others have no door, and work in the back.
             let crew = fork {
-                let copying: u64 = if o.postgres.len() > 0 { 4 } else { 0 }
                 std.tasks.run_workers(doors + 2 + copying, { i =>
-                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else if i >= 3 && i < 3 + copying { copy_postgres(stop, o.data.clone(), o.postgres.clone(), i - 3, copying) } else { hold_door(listener, how, stop) }
+                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else if i >= 3 && i < 3 + copying { copy_postgres(stop, worries, o.data, o.postgres, i - 3, copying) } else { hold_door(listener, how, stop) }
                 })
             }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }
