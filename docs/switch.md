@@ -60,14 +60,15 @@ On a server, and in an app for phones, change `host` in the same way.
 
 ## 4. Bring what you have
 
-`bloodstat import` reads PostHog's JSON from a file, with an event or a batch on each line. Stop the server first:
+`bloodstat import` reads PostHog's JSON from a file, with an event or a batch on each line. Stop the server first. On a server that you set up [like this](server.md), that is:
 
 ```bash
-bloodstat import events.jsonl --data /var/lib/bloodstat
-zcat events.jsonl.gz | bloodstat import - --data /var/lib/bloodstat
+sudo systemctl stop bloodstat
+zcat events.jsonl.gz | sudo -u bloodstat bloodstat import - --data /var/lib/bloodstat
+sudo systemctl start bloodstat
 ```
 
-An event with an id that is already there isn't added again, if it is among the last 200,000 events or so.
+You can break an import off and start it again: events that are there already are left out.
 
 ## Things to know
 

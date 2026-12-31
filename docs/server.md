@@ -11,14 +11,19 @@ sudo mv bloodstat /usr/local/bin/
 
 ## 2. Keep it running
 
-On Linux with systemd, put this in `/etc/systemd/system/bloodstat.service`:
+On Linux with systemd, give it a user and a folder of its own:
+
+```bash
+sudo useradd --system --home-dir /var/lib/bloodstat --create-home bloodstat
+```
+
+Put this in `/etc/systemd/system/bloodstat.service`:
 
 ```ini
 [Service]
+User=bloodstat
 ExecStart=/usr/local/bin/bloodstat --data /var/lib/bloodstat --keep 365
 Restart=always
-DynamicUser=yes
-StateDirectory=bloodstat
 
 [Install]
 WantedBy=multi-user.target

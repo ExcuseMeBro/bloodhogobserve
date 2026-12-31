@@ -266,3 +266,26 @@ test "a request with too many events is refused as a whole" {
         assert count_all()? == (0, 0)
     }
 }
+
+test "a file can be imported again, also when its events are long in a file of ours" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let lines: Vec<str> = []
+        for i in 0..30u64 { lines.push(person_event("01a2c93b-9888-731f-8b27-3bb52b4541${10 + i}", "a", if i % 3 == 0 { "01a2c93b-9888-731f-8b27-3bb52b454142" } else { "p$i" }, "")) }
+        provide { People.Disk("/d"), Store.Disk("/d") } {
+            for i in 0..20u64 { assert Store.add(lines[i], arrival(1), false)?.events == 1 }
+            Store.flush()?
+            for i in 20..25u64 { assert Store.add(lines[i], arrival(1), false)?.events == 1 }
+        }
+        provide { People.Disk("/d"), Store.Disk("/d") } {
+            Store.remember()?
+            let fresh: u64 = 0
+            let twice: u64 = 0
+            for line in lines {
+                let added = Store.add(line, arrival(2), false)?
+                fresh += added.events
+                twice += added.twice
+            }
+            assert fresh == 5 && twice == 25 && Store.totals().events == 30
+        }
+    }
+}

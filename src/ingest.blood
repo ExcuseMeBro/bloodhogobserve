@@ -22,6 +22,8 @@ pub struct Added {
     pub ids: Vec<str> = []
     /// Who turned out to be who.
     pub joins: Vec<Join> = []
+    /// How many were here already, and don't count again.
+    pub twice: u64 = 0
 }
 
 /// The visitor with this hash turned out to be this person. `force`: also if that visitor was somebody already.
