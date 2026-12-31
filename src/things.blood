@@ -261,6 +261,14 @@ pub fn read_sent(kind: str, body: str, is_new: bool) -> Result<Fields, str> {
         "survey" => if !is_new && !copy && (says(f, "linked_flag") || says(f, "targeting_flag")) { return .Err("Say it with linked_flag_id, or with targeting_flag_filters.") }
         _ => {}
     }
+    if kind == "flag" {
+        // Older names for the parts of an app.
+        for name in ["evaluation_tags", "evaluation_environments"] {
+            if says(f, name) && !says(f, "evaluation_contexts") { f.set("evaluation_contexts", f.raw(name)) }
+            if says(f, name) && spread_json(f.raw(name), 0) != spread_json(f.raw("evaluation_contexts"), 0) { return .Err("$name is an old name for evaluation_contexts, and says something else. Say it in evaluation_contexts.") }
+            f.all.retain({ x => x.0 != name })
+        }
+    }
     // An old flag from somewhere else can have values for variants that it had once.
     if kind == "flag" && copy && is_new && filters.has("payloads") {
         fit_payloads(mut filters)
@@ -300,6 +308,7 @@ pub fn thing_json(t: Thing, s: Settings) -> str {
                 if "${flag.id}" == f.raw("linked_flag_id") { f.set("linked_flag", thing_json(flag, Settings {})) }
                 if "${flag.id}" == f.raw("targeting_flag_id") { f.set("targeting_flag", thing_json(flag, Settings {})) }
             }
+            f.all.retain({ x => !is_one_of(["targeting_flag_id", "targeting_flag_filters", "remove_targeting_flag"], x.0) })
         }
         _ => {}
     }
@@ -472,8 +481,10 @@ priv fn change_it(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -
             if shape_flag(mut s, f.text("feature_flag_key"), how, now) is .Some(why) { return .Some(why.clone()) }
         }
         drop_flag_config(mut f)
-        if draft && is_running(f) { if change_flag(mut s, f.text("feature_flag_key"), "active", "true", now) is .Some(why) { return .Some(why.clone()) } }
-        if (sent.has("excluded_variants") || sent.has("stats_config") || how.all.len() > 0 || (draft && is_running(f))) && wrong_baseline(f, s) is .Some(why) { return .Some(why.clone()) }
+        // Its flag goes on with the start. If somebody says the end with it, it stays on, as in PostHog.
+        let starts = draft && f.text("start_date").len() > 0
+        if starts { if change_flag(mut s, f.text("feature_flag_key"), "active", "true", now) is .Some(why) { return .Some(why.clone()) } }
+        if (sent.has("excluded_variants") || sent.has("stats_config") || how.all.len() > 0 || starts) && wrong_baseline(f, s) is .Some(why) { return .Some(why.clone()) }
     }
     s.things[i].json = f.json()
     s.things[i].touch(now)

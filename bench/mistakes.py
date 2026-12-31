@@ -1,7 +1,9 @@
 """Makes every mistake: it takes good requests for flags, cohorts, experiments, surveys and questions, and misspells, empties or
 changes each field in turn. First to make something, and then to change something that is for everybody. Bloodstat has to refuse
-that, or do what the good request does. Never something else without a word: python3 bench/mistakes.py ./bloodstat"""
-import atexit, collections, copy, datetime as dt, http.client, json, os, shutil, subprocess, sys, tempfile, time
+that, or do what the good request does. Never something else without a word. Then it asks for each of them, changes one thing in
+the answer, and sends all of it back, or makes a copy of it. That has to do the same as sending only the change. At last it opens
+the page of each and presses Save, and nothing may change: python3 bench/mistakes.py ./bloodstat"""
+import atexit, collections, copy, datetime as dt, html.parser, http.client, json, os, shutil, subprocess, sys, tempfile, time, urllib.parse
 BIN, PORT, D = sys.argv[1], int(os.environ.get('PORT', 7881)), tempfile.mkdtemp()
 server = subprocess.Popen([BIN, '--data', D + '/d', '--port', str(PORT)], env={**os.environ, 'BLOODSTAT_KEY': 'k', 'TZ': 'UTC'}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 atexit.register(lambda: (server.kill(), server.wait(), shutil.rmtree(D, True))); wire = http.client.HTTPConnection('127.0.0.1', PORT)
@@ -135,6 +137,70 @@ for g, (kind, body) in enumerate(GOOD):
                 if s >= 300: n['refused'] += 1; continue
                 sense = got != want and fine(kind, body, at, what, change); n['do the same'] += got == want; n['are another request that makes sense'] += sense
                 if got != want and not sense: strange.append((f'{g} {kind}' + (', changed' if change else ''), at, what, bad if len(sys.argv) > 2 else None, want, got))
+# --- Whole answers with one change in them
+third = api('POST', 'feature_flags/', {'key': 'third', **groups({'properties': [person('n', 'lt', 5)], 'rollout_percentage': 100})})[1]['id']; ninety_five = [{'key': 'control', 'rollout_percentage': 95}, {'key': 'test', 'rollout_percentage': 5}]
+CHANGES = {
+    'feature_flags': [{'active': False}, {'active': True}, {'evaluation_contexts': ['app']}, {'evaluation_runtime': 'client'}, groups({'properties': [person('n', 'lt', 7)], 'rollout_percentage': 100}, multivariate=None, payloads={}, aggregation_group_type_index=None, holdout=None)],
+    'cohorts': [within(person('n', 'lt', 5)), within({**deed('performed_event'), 'key': 'read'})],
+    'experiments': [{'update_feature_flag_params': True, 'parameters': {'rollout_percentage': 7}}, {'update_feature_flag_params': True, 'parameters': {'feature_flag_variants': ninety_five}}, {'end_date': since(2)}, {'metrics': [{'kind': 'ExperimentMetric', 'metric_type': 'mean', 'source': event('read')}]}, {'exposure_criteria': {'multiple_variant_handling': 'exclude'}}, {'stats_config': {'method': 'bayesian', 'baseline_variant_key': 'control'}}],
+    'surveys': [{'linked_flag_id': third, 'conditions': {'url': '/a'}}, {'linked_flag_id': None, 'conditions': {'url': '/a'}}, {'targeting_flag_id': third}, {'targeting_flag_filters': {'groups': [{'properties': [person('n', 'lt', 7)], 'rollout_percentage': 100}]}}, {'conditions': {'url': '/b', 'urlMatchType': 'exact'}}, {'responses_limit': 5}, {'schedule': 'once'}],
+}
+def merged(x, change): return {**x, **{k: {**(x.get(k) or {}), **v} if k == 'parameters' else v for k, v in change.items()}}
+def clear(kind, key):
+    for k, find in ((kind, 'search='), ('feature_flags', 'key=')) if kind != 'feature_flags' else ((kind, 'key='),):
+        for x in api('GET', f'{k}/?{find}{key}')[1]['results']: api('DELETE', f'{k}/{x["id"]}/')
+trips = collections.Counter()
+for g, (kind, body) in enumerate(GOOD):
+    if kind == 'query': continue
+    key = f'good{g}'; path = lambda r: f'{kind}/{r["id"]}/'
+    def after(do):
+        """What comes of it if this is done with a new one."""
+        r = api('POST', kind + '/', {**ALSO[kind](key), **body})[1]; s, r = do(r); got = outcome(kind, key, r) if s < 300 else 'refused'; clear(kind, key); return got
+    def again(whole, drop=()): clear(kind, key); return api('POST', kind + '/', {k: v for k, v in whole.items() if k not in drop})
+    for change in CHANGES[kind]:
+        want = after(lambda r: api('PATCH', path(r), change))
+        for how, do in (('all of it back', lambda r: api('PATCH', path(r), merged(api('GET', path(r))[1], change))), ('a copy', lambda r: again(merged(api('GET', path(r))[1], change))), ('a copy without its number', lambda r: again(merged(api('GET', path(r))[1], change), ('id',)))):
+            if want == 'refused': continue
+            got = after(do); trips['whole answers with one change'] += 1
+            if got != want: strange.append((f'{g} {kind}, {how}', tuple(change), 'changed', change, want, got))
+    # Its flag changes by itself. Sending back what the API says about the other one leaves that alone.
+    if kind in ('experiments', 'surveys'):
+        def own(r): f = r.get('feature_flag') or r.get('targeting_flag'); return f and f['id']
+        def less(r):
+            r = api('GET', path(r))[1]
+            # The flag of a survey has its number in its name, so a share would be of other people each time.
+            if own(r): assert api('PATCH', f'feature_flags/{own(r)}/', groups({'properties': [person('n', 'lt', 3)], 'rollout_percentage': 100}))[0] == 200
+            return api('GET', path(r))
+        want, got = after(less), after(lambda r: api('PATCH', path(r), less(r)[1])); trips['flags that changed by themselves'] += 1
+        if got != want: strange.append((f'{g} {kind}, all of it back', ('its flag',), 'changed before', None, want, got))
+# --- The page of everything, saved as it is
+class Form(html.parser.HTMLParser):
+    """What a browser would send for the form with a button that says save."""
+    def __init__(self, page): super().__init__(); self.forms, self.now, self.text, self.choice = [], None, None, None; self.feed(page)
+    def handle_starttag(self, tag, at):
+        at = dict(at); at = {k: v or '' for k, v in at.items()}
+        if tag == 'form': self.now = []; self.forms.append(self.now)
+        elif self.now is None: return
+        elif tag == 'input' and 'name' in at: self.now.append([at['name'], at.get('value', '')])
+        elif tag == 'textarea': self.now.append([at['name'], '']); self.text = self.now[-1]
+        elif tag == 'select': self.now.append([at['name'], None]); self.choice = self.now[-1]
+        elif tag == 'option' and self.choice and (self.choice[1] is None or 'selected' in dict(at)): self.choice[1] = at['value']
+        elif tag == 'button' and at.get('value') == 'save': self.now.append(['do', 'save'])
+    def handle_endtag(self, tag): self.now = None if tag == 'form' else self.now; self.text = None if tag == 'textarea' else self.text; self.choice = None if tag == 'select' else self.choice
+    def handle_data(self, x):
+        if self.text: self.text[1] += x
+def page(method, path, body=None):
+    wire.request(method, path, body, {'Cookie': cookie, 'Content-Type': 'application/x-www-form-urlencoded'}); r = wire.getresponse(); return r.status, r.read().decode()
+wire.request('GET', '/login?key=k'); r = wire.getresponse(); r.read(); cookie = (r.getheader('Set-Cookie') or '').split(';')[0]
+for g, (kind, body) in enumerate(GOOD):
+    if kind not in ('feature_flags', 'cohorts', 'surveys'): continue
+    key, where = f'good{g}', {'feature_flags': '/flag', 'cohorts': '/cohort', 'surveys': '/survey'}[kind]
+    # A survey can only change until it starts.
+    draft = {**ALSO[kind](key), **{k: v for k, v in body.items() if not (kind == 'surveys' and k == 'start_date')}}; begin = lambda r: api('PATCH', f'surveys/{r["id"]}/', {'start_date': since(1)})[1] if kind == 'surveys' else r
+    r = api('POST', kind + '/', draft)[1]; want = outcome(kind, key, begin(r)); clear(kind, key)
+    r = api('POST', kind + '/', draft)[1]; form = next((f for f in Form(page('GET', f'{where}?id={r["id"]}')[1]).forms if ['do', 'save'] in f), None)
+    s, text = page('POST', where, urllib.parse.urlencode([tuple(x) for x in form])) if form else ('no form', ''); got = outcome(kind, key, begin(r)) if s == 303 else (s, text.split('class="wrong">')[1].split('<')[0] if 'class="wrong">' in text else ''); clear(kind, key); trips['pages saved as they are'] += 1
+    if got != want: strange.append((f'{g} {kind}', ('its page',), 'saved', None, want, got))
 short = lambda x: json.dumps(x) if len(json.dumps(x)) < 90 else f'{sum(v not in (None, False) for v in x.values())} people' if isinstance(x, dict) and 'p1' in x else f'{len(x)} people' if isinstance(x, list) and x and isinstance(x[0], str) else ' '.join(short(y) for y in x)[:200] if isinstance(x, (list, tuple)) else json.dumps(x)[:200]
 for x in strange: print('  '.join(map(str, [x[0], '.'.join(map(str, x[1])), x[2], *([f'was {short(x[4])}, now {short(x[5])}'] if len(x) > 5 else x[3:])])), *([json.dumps(x[3])] if len(x) > 5 and x[3] else []))
-print(', '.join(f'{v:,} {k}' for k, v in n.items()) + f'. {len(strange)} do something else without a word. In {time.time() - started:.0f} s.'); sys.exit(bool(strange))
+print(', '.join(f'{v:,} {k}' for k, v in n.items()) + '. Also ' + ', '.join(f'{v:,} {k}' for k, v in trips.items()) + f'. {len(strange)} do something else without a word. In {time.time() - started:.0f} s.'); sys.exit(bool(strange))

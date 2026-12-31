@@ -435,7 +435,7 @@ priv fn runtime_of(says: str, agent: str, site: bool) -> str {
 priv fn is_for(f: Fields, who: Asker) -> bool {
     let only = f.text("evaluation_runtime").ascii_lower_str()
     if (only == "client" || only == "server") && who.runtime != "all" && only != who.runtime { return false }
-    let parts = [plain(x) for x in list_of(f.raw(if f.has("evaluation_contexts") { "evaluation_contexts" } else { "evaluation_tags" }))]
+    let parts = [plain(x) for x in list_of(f.raw("evaluation_contexts"))]
     parts.len() == 0 || who.contexts.len() == 0 || parts.any({ x => who.contexts.contains(x) })
 }
 
@@ -598,8 +598,8 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     for (t, other) in s.of_kind("flag") { if t.id != id && other.text("key") == key { return .Some("There is already a feature flag with this key.") } }
     // `"false"` as text is false too.
     for name in ["active", "archived", "deleted", "ensure_experience_continuity"] { if f.has(name) && f.raw(name) != "[]" && is_yes_or_no(f.raw(name)) { f.set(name, if says_yes(f.raw(name)) { "true" } else { "false" }) } }
-    if wrong_kind(f, [("active", "yes or no"), ("archived", "yes or no"), ("ensure_experience_continuity", "yes or no"), ("evaluation_contexts", "list"), ("evaluation_tags", "list"), ("filters", "object"), ("rollout_percentage", "number")]) is .Some(why) { return .Some(why.clone()) }
-    for name in ["evaluation_contexts", "evaluation_tags"] { if list_of(f.raw(name)).any({ x => !x.starts_with("\"") || plain(x).trim().len() == 0 }) { return .Some("$name is a list of names.") } }
+    if wrong_kind(f, [("active", "yes or no"), ("archived", "yes or no"), ("ensure_experience_continuity", "yes or no"), ("evaluation_contexts", "list"), ("filters", "object"), ("rollout_percentage", "number")]) is .Some(why) { return .Some(why.clone()) }
+    if list_of(f.raw("evaluation_contexts")).any({ x => !x.starts_with("\"") || plain(x).trim().len() == 0 }) { return .Some("evaluation_contexts is a list of names.") }
     if !is_one_of(["", "all", "client", "server"], f.text("evaluation_runtime")) { return .Some("evaluation_runtime is all, client or server.") }
     if !is_one_of(["", "distinct_id", "device_id"], f.text("bucketing_identifier")) { return .Some("bucketing_identifier is distinct_id or device_id.") }
     if f.yes("archived") && f.raw("active") != "false" { return .Some("An archived flag has to be off.") }

@@ -232,14 +232,16 @@ pub fn make_flag_for(mut s: Settings, mut f: Fields, sent: Fields, now: i64) -> 
         drop_flag_config(mut f)
         return wrong_baseline(f, s)
     }
-    let how = match flag_config(sent, Fields {}) { .Ok(x) => x.clone(), .Err(why) => return .Some(why.clone()) }
-    // A copy of an experiment from another place has a whole flag in it.
+    // A copy of an experiment has a whole flag in it. What its parameters say differently is what somebody changed.
     let copy = Fields.read(sent.raw("feature_flag")) ?? Fields {}
-    let filters = Fields {}
-    if copy.num("id") is .Some(_) && copy.raw("filters").starts_with("{") { filters = Fields.read(copy.raw("filters")) ?? Fields {} } else {
-        filters = Fields.read(how.raw("filters")) ?? Fields {}
-        if !filters.raw("groups").starts_with("[") { filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]") }
-    }
+    let copied = copy.num("id") is .Some(_) && copy.raw("filters").starts_with("{")
+    let told = if copied { told_in_parameters(copy) } else { Fields {} }
+    let how = match flag_config(sent, told) { .Ok(x) => x.clone(), .Err(why) => return .Some(why.clone()) }
+    let wanted = Fields.read(how.raw("filters")) ?? Fields {}
+    let filters = if copied { Fields.read(copy.raw("filters")) ?? Fields {} } else { Fields {} }
+    for (k, v) in wanted.all { if copied && k == "groups" { set_share(mut filters, v) } else { filters.set(k, v) } }
+    if list_of(filters.raw("groups")).len() == 0 { filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":${if copied { told.raw("rollout_percentage") } else { "100" }}}]") }
+    if copied && !wanted.has("payloads") { fit_payloads(mut filters) }
     if variants_of(filters).len() == 0 { filters.set("multivariate", "{\"variants\":$HALF_AND_HALF}") }
     if variants_of(filters).len() < 2 { return .Some("An experiment needs two variants or more.") }
     if for_groups(filters) { return .Some(ONLY_PEOPLE) }
@@ -247,7 +249,8 @@ pub fn make_flag_for(mut s: Settings, mut f: Fields, sent: Fields, now: i64) -> 
     flag.set("key", js(key))
     flag.set("name", js("Feature Flag for Experiment ${f.text("name")}"))
     flag.set("filters", filters.json())
-    flag.set("active", if is_running(f) { "true" } else { "false" })
+    // As in PostHog, it is on from the start of the experiment, and stays on after its end.
+    flag.set("active", if f.text("start_date").len() > 0 { "true" } else { "false" })
     flag.set("creation_context", "\"experiments\"")
     if how.has("ensure_experience_continuity") || copy.has("ensure_experience_continuity") { flag.set("ensure_experience_continuity", if how.has("ensure_experience_continuity") { how.raw("ensure_experience_continuity") } else { copy.raw("ensure_experience_continuity") }) }
     if check_flag(mut flag, s, 0, true) is .Some(why) { return .Some(why.clone()) }
@@ -260,23 +263,24 @@ const ONLY_PEOPLE: str = "This flag is for groups. An experiment can only compar
 
 priv fn for_groups(filters: Fields) -> bool { filters.num("aggregation_group_type_index") is .Some(_) || list_of(filters.raw("groups")).any({ g => (Fields.read(g) ?? Fields {}).num("aggregation_group_type_index") is .Some(_) }) }
 
+/// Gives a flag the share that these groups have. Of its conditions only the share of the first one changes.
+priv fn set_share(mut filters: Fields, wanted: str) {
+    let share = (Fields.read(list_of(wanted).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage") ?? return
+    let groups = list_of(filters.raw("groups"))
+    if groups.len() == 0 { groups.push("{\"properties\":[]}") }
+    let g = Fields.read(groups[0]) ?? Fields {}
+    g.set("rollout_percentage", show_num(share))
+    groups[0] = g.json()
+    filters.set("groups", "[${std.text.join(groups, ",")}]")
+}
+
 /// Changes the flag of an experiment. What isn't said stays as it is.
 pub fn shape_flag(mut s: Settings, key: str, how: Fields, now: i64) -> Option<str> {
     for (_, flag) in s.of_kind("flag") {
         if flag.text("key") != key { continue }
         let filters = Fields.read(flag.raw("filters")) ?? Fields {}
         for (k, v) in (Fields.read(how.raw("filters")) ?? Fields {}).all {
-            if k == "groups" {
-                // Of the conditions only the share of the first one changes.
-                let groups = list_of(filters.raw("groups"))
-                let share = (Fields.read(list_of(v).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage")
-                if groups.len() > 0 && share is .Some(n) {
-                    let g = Fields.read(groups[0]) ?? Fields {}
-                    g.set("rollout_percentage", show_num(n))
-                    groups[0] = g.json()
-                    filters.set("groups", "[${std.text.join(groups, ",")}]")
-                }
-            } else if k != "multivariate" || list_of((Fields.read(v) ?? Fields {}).raw("variants")).len() > 0 { filters.set(k, v) }
+            if k == "groups" { set_share(mut filters, v) } else if k != "multivariate" || list_of((Fields.read(v) ?? Fields {}).raw("variants")).len() > 0 { filters.set(k, v) }
         }
         if variants_of(filters).len() < 2 { return .Some("An experiment needs two variants or more.") }
         if for_groups(filters) { return .Some(ONLY_PEOPLE) }

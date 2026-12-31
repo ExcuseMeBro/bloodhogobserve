@@ -434,7 +434,7 @@ pub fn cohort_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
             // The form gives back the same condition, or it isn't one for the form.
             let times = p.num("operator_value") ?? 0.0
             let days = p.num("time_value") ?? 0.0
-            let is_deed = p.text("type") == "behavioral" && (p.text("value") == "performed_event" || (p.text("value") == "performed_event_multiple" && p.text("operator") == "gte" && times >= 2.0 && times == times.round())) && p.text("event_type") != "actions" && !says(p, "event_filters") && !says(p, "explicit_datetime") && p.text("time_interval") == "day" && days >= 1.0 && days <= 3650.0 && days == days.round()
+            let is_deed = p.text("type") == "behavioral" && (p.text("value") == "performed_event" || (p.text("value") == "performed_event_multiple" && p.text("operator") == "gte" && times >= 2.0 && times == times.round())) && p.text("event_type") != "actions" && !says(p, "event_filters") && !says(p, "explicit_datetime") && !says(p, "explicit_datetime_to") && p.text("time_interval") == "day" && days >= 1.0 && days <= 3650.0 && days == days.round()
             if is_trait { traits.push(p.clone()) } else if is_deed { deeds.push(p.clone()) } else { simple = false }
         }
     } else { simple = false }
@@ -716,6 +716,9 @@ pub fn surveys_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
 
 const ASK_KINDS: [(str, str); 6] = [("open", "Their own words"), ("rating10", "A number from 0 to 10"), ("rating5", "One of five faces"), ("single_choice", "One of these"), ("multiple_choice", "Some of these"), ("link", "A link to click")]
 
+/// How the address of a page is compared, in words.
+const URL_FITS: [(str, str); 6] = [("icontains", "with this in the address"), ("not_icontains", "without this in the address"), ("exact", "with exactly this address"), ("is_not", "with any address but this"), ("regex", "with an address that matches"), ("not_regex", "with an address that doesn't match")]
+
 /// The kind of a question as the form names it. A rating that the form doesn't have stays what it is.
 priv fn kind_shown(q: Fields) -> str {
     if q.text("type") != "rating" { return if q.text("type").len() == 0 { "open" } else { q.text("type") } }
@@ -759,9 +762,11 @@ pub fn survey_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
             rows.push("<div class=\"cond wide\"><input name=\"q_text\" value=\"${esc(q.text("question"))}\"${if i == 0 { " required" } else { "" }} placeholder=\"${if i == 0 { "How likely are you to recommend us?" } else { "Next question, if you like" }}\" aria-label=\"Question ${i + 1}\"><select name=\"q_kind\" aria-label=\"Kind of answer\">${choices(kinds, kind)}</select><input name=\"q_more\" value=\"${esc(more_shown(q))}\" placeholder=\"Choices with commas, or the link\" aria-label=\"Choices\"><input type=\"hidden\" name=\"q_id\" value=\"${esc(q.text("id"))}\"></div>")
         }
         let flags: Vec<(str, str)> = [("", "everybody")]
-        for (t, x) in s.of_kind("flag") { flags.push(("${t.id}", "people with the flag ${x.text("key")}")) }
-        let where_to = (Fields.read(f.raw("conditions")) ?? Fields {}).text("url")
-        form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Name, only for you<input name=\"name\" required value=\"${esc(f.text("name"))}\"${if id.len() == 0 { " autofocus" } else { "" }}></label><fieldset><legend>Questions</legend>$rows</fieldset><label class=\"field\">Only on pages with this in the address<input name=\"url\" value=\"${esc(where_to)}\" placeholder=\"/pricing\"></label><label class=\"field\">For<select name=\"flag\">${choices(flags, f.raw("linked_flag_id"))}</select></label><div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this survey" } else { "Save" }}</button></div></form>"
+        let when = Fields.read(f.raw("conditions")) ?? Fields {}
+        let (where_to, fits, variant) = (when.text("url"), when.text("urlMatchType"), when.text("linkedFlagVariant"))
+        for (t, x) in s.of_kind("flag") { flags.push(("${t.id}", "people with the flag ${x.text("key")}${if variant.len() > 0 && variant != "any" && "${t.id}" == f.raw("linked_flag_id") { ", variant $variant" } else { "" }}")) }
+        let ways = [(w.0.clone(), w.1.clone()) for w in URL_FITS]
+        form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Name, only for you<input name=\"name\" required value=\"${esc(f.text("name"))}\"${if id.len() == 0 { " autofocus" } else { "" }}></label><fieldset><legend>Questions</legend>$rows</fieldset><fieldset><legend>Only on pages</legend><div class=\"cond half\"><select name=\"url_fits\" aria-label=\"Compare the address\">${choices(ways, if fits.len() == 0 { "icontains" } else { fits })}</select><input name=\"url\" value=\"${esc(where_to)}\" placeholder=\"/pricing\" aria-label=\"Address\"></div></fieldset><label class=\"field\">For<select name=\"flag\">${choices(flags, f.raw("linked_flag_id"))}</select></label><div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this survey" } else { "Save" }}</button></div></form>"
     }
     if id.len() == 0 { return page("New survey", "/surveys", "<div class=\"top\"><h1>New survey</h1></div>$form") }
     let t = s.things[at ?? 0].clone()
@@ -863,11 +868,11 @@ pub fn change_survey_page(req: http.Request, ask: Ask) -> http.Response needs { 
         sent.set("questions", "[${std.text.join(out, ",")}]")
         let url = form_value(req, "url").trim()
         let when = Fields.read(old.raw("conditions")) ?? Fields {}
-        if url != when.text("url") {
-            when.set("url", js(url))
-            if !when.has("urlMatchType") { when.set("urlMatchType", "\"icontains\"") }
-        }
+        when.set("url", js(url))
+        if form_value(req, "url_fits").len() > 0 { when.set("urlMatchType", js(form_value(req, "url_fits"))) } else if !when.has("urlMatchType") { when.set("urlMatchType", "\"icontains\"") }
         if url.len() == 0 { when.all.retain({ x => x.0 != "url" && x.0 != "urlMatchType" }) }
+        // A variant belongs to one flag, and goes when somebody chooses another.
+        if form_value(req, "flag") != plain(old.raw("linked_flag_id")).replace("null", "") { when.all.retain({ x => x.0 != "linkedFlagVariant" }) }
         sent.set("conditions", if when.all.len() == 0 { "null" } else { when.json() })
         let flag: Option<u64> = try std.num.parse_u64(form_value(req, "flag"))
         if flag is .None && form_value(req, "flag").len() > 0 { why = "There is no flag ${form_value(req, "flag")}." }

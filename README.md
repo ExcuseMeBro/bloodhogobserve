@@ -33,7 +33,7 @@ Bloodstat answers the same questions about the same 10 million events over 80x f
 
 | | Bloodstat | PostHog on your own server |
 | --- | --- | --- |
-| Download | **1.9 MB** | 7.1 GB |
+| Download | **2 MB** | 7.1 GB |
 | Runs as | **1 process** | 50 containers |
 | Memory when nothing happens | **4 MB** | 10.8 GB |
 | Events a second, until you can count them | **570,000** | 1,100 |

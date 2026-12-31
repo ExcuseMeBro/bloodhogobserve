@@ -84,6 +84,7 @@ pub fn running_surveys(s: Settings) -> Vec<str> {
         let one = Fields {}
         one.set("id", js(t.uuid()))
         for key in ["name", "type", "schedule", "questions", "conditions", "appearance", "start_date", "end_date", "current_iteration", "current_iteration_start_date", "enable_partial_responses", "translations"] { one.set(key, if f.has(key) { f.raw(key) } else { "null" }) }
+        if !says(one, "schedule") { one.set("schedule", "\"once\"") }
         // A survey can be only for people with a flag. If that is gone, it is for nobody.
         let lost = false
         for (name, to) in [("linked_flag_id", "linked_flag_key"), ("targeting_flag_id", "targeting_flag_key")] {
@@ -120,16 +121,21 @@ priv fn unset(key: str) -> str { "{\"key\":${js(key)},\"type\":\"person\",\"oper
 /// The flags of all surveys that are running.
 pub fn survey_flags(s: Settings) -> Vec<(Thing, Fields)> { [(x.0.clone(), unanswered_flag(x.0, x.1)) for x in running(s)] }
 
+/// Whether somebody chose another flag than the one that is shown with it. An answer has both, and somebody changes the number.
+priv fn chose_another(sent: Fields, name: str, shown: Fields) -> bool { sent.has(name) && shown.has("id") && plain(sent.raw(name)) != plain(shown.raw("id")) }
+
 /// Reads what PostHog's API says about a survey. Its flags have other numbers there.
 pub fn adopt_survey(mut f: Fields, s: Settings, sent: Fields) -> Option<str> {
     let id = sent.text("id").ascii_lower_str()
     if pack_uuid(id) is .Some(_) && s.find_thing("survey", id) is .None { f.set("id", js(id)) }
     let theirs = Fields.read(sent.raw("targeting_flag")) ?? Fields {}
-    if theirs.raw("filters").starts_with("{") {
+    if chose_another(sent, "targeting_flag_id", theirs) {} else if theirs.raw("filters").starts_with("{") {
         if !f.raw("targeting_flag_filters").starts_with("{") { f.set("targeting_flag_filters", theirs.raw("filters")) }
         f.set("targeting_flag_id", "null")
     } else if says(sent, "targeting_flag") && !says(sent, "targeting_flag_filters") && !says(sent, "targeting_flag_id") { return .Some("Say for whom it is in targeting_flag_filters.") }
-    let key = (Fields.read(sent.raw("linked_flag")) ?? Fields {}).text("key")
+    let linked = Fields.read(sent.raw("linked_flag")) ?? Fields {}
+    if chose_another(sent, "linked_flag_id", linked) { return .None }
+    let key = linked.text("key")
     if key.len() == 0 { return if says(sent, "linked_flag") && !says(sent, "linked_flag_id") { .Some("Say in linked_flag_id which flag it is.") } else { .None } }
     for (t, flag) in s.of_kind("flag") {
         if flag.text("key") != key { continue }
@@ -160,33 +166,44 @@ pub fn close_full_surveys(now: i64) needs { Store, People, Desk, std.sys.Fs, std
     })
 }
 
-/// A survey that is only for some people has a flag of its own, which says who they are.
+/// A survey that is only for some people has a flag of its own, which says who they are. The flag has the conditions from then
+/// on: if somebody changes it, the survey doesn't bring back the old ones.
 pub fn aim_survey(mut s: Settings, i: u64, now: i64) -> Option<str> {
     let f = s.things[i].fields()
-    if f.yes("remove_targeting_flag") {
-        if s.find_thing("flag", f.raw("targeting_flag_id")) is .Some(at) { let _ = s.things.try_remove(at) }
-        let j = s.things.find_index({ t => t.kind == "survey" && t.json == f.json() }) ?? return .None
-        f.set("remove_targeting_flag", "null")
+    let id = s.things[i].id
+    let (gone, wanted) = (f.yes("remove_targeting_flag"), Fields.read(f.raw("targeting_flag_filters")))
+    f.all.retain({ x => x.0 != "remove_targeting_flag" && x.0 != "targeting_flag_filters" })
+    // Another flag that somebody chose stays as it is.
+    let at = s.find_thing("flag", f.raw("targeting_flag_id"))
+    if at is .Some(k) && !s.things[k].fields().text("key").starts_with(AIMED) { at = .None }
+    if gone {
         f.set("targeting_flag_id", "null")
-        f.set("targeting_flag_filters", "null")
-        s.things[j].json = f.json()
+        s.things[i].json = f.json()
+        if at is .Some(k) { let _ = s.things.try_remove(k) }
         return .None
     }
-    if !f.raw("targeting_flag_filters").starts_with("{") { return .None }
-    let at = s.find_thing("flag", f.raw("targeting_flag_id"))
+    let .Some(want) = wanted else {
+        s.things[i].json = f.json()
+        return .None
+    }
     let flag = if at is .Some(k) { s.things[k].fields() } else { Fields {} }
     if at is .None {
-        flag.set("key", js("$AIMED${s.things[i].id}"))
+        let key = "$AIMED$id"
+        if s.flag_called(key) is .Some(_) { key = "$key-${s.last_thing + 1}" }
+        flag.set("key", js(key))
         flag.set("name", js("Targeting flag for survey ${f.text("name")}"))
         flag.set("active", "true")
+        flag.set("filters", want.json())
+    } else {
+        // As with every flag, what isn't sent stays as it is.
+        let rules = Fields.read(flag.raw("filters")) ?? Fields {}
+        for (k, v) in want.all { rules.set(k, v) }
+        flag.set("filters", rules.json())
     }
-    flag.set("filters", f.raw("targeting_flag_filters"))
     let own: u64 = if at is .Some(k) { s.things[k].id } else { 0 }
     if check_flag(mut flag, s, own, true) is .Some(why) { return .Some(why.clone()) }
-    if at is .Some(k) { s.things[k].json = flag.json() } else {
-        f.set("targeting_flag_id", "${s.add_thing("flag", flag, now)}")
-        s.things[i].json = f.json()
-    }
+    if at is .Some(k) { s.things[k].json = flag.json() } else { f.set("targeting_flag_id", "${s.add_thing("flag", flag, now)}") }
+    s.things[i].json = f.json()
     .None
 }
 

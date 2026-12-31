@@ -12,7 +12,7 @@ On 31 December 2026, on one machine: a virtual machine with 4 cores of an Apple 
 | Ten questions about 10 million events | 19.96 s | 0.24 s |
 | 10 million events on disk | 2.4 GB | 0.95 GB |
 
-We measured version 0.1.0. Versions 0.2.0 and 0.3.0 are as fast. On a Mac with an M1 Max, each of them takes 34 ms for the ten questions about a million events, and gets those events in at 900,000 a second. The program grew: the download is now 1.9 MB.
+We measured version 0.1.0. Versions 0.2.0 and 0.3.0 are as fast. On a Mac with an M1 Max, each of them takes 34 ms for the ten questions about a million events, and gets those events in at 900,000 a second. The program grew: the download is now 2 MB.
 
 ## The ten questions
 

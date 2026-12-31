@@ -693,3 +693,63 @@ test "a form with something missing in it isn't saved, and keeps what somebody t
         assert http.call(.Post, "/flag", me, "$flag&share=7$person&t_key=&t_op=exact&t_val=&v_key=&v_share=&v_payload=").status == 303 && s_flags()[0].1.raw("filters").contains("\"value\":[\"pro\"]}],\"rollout_percentage\":7")
     }
 }
+
+test "what somebody changes in a whole answer counts, and what they didn't change stays" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let me = "Authorization: Bearer ${s.key}\r\n"
+        let api = "/api/projects/1"
+        let pro = "{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\"}],\"rollout_percentage\":100}"
+        for (key, share) in [("many", 100u64), ("few", 1)] { assert made_by("feature_flags", s.key, "{\"key\":\"$key\",\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":$share}],\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":100}]}}}").contains("\"key\":\"$key\"") }
+        // A survey for some people. Its flag gets smaller on its own page, and the survey doesn't bring back how it was.
+        let made = Fields.read(made_by("surveys", s.key, "{\"name\":\"S\",\"linked_flag_id\":1,\"questions\":[{\"type\":\"open\",\"question\":\"Why?\"}],\"targeting_flag_filters\":{\"groups\":[$pro]}}")) ?? Fields {}
+        let id = made.text("id")
+        let own = (Fields.read(made.raw("targeting_flag")) ?? Fields {}).raw("id")
+        assert !made.has("targeting_flag_filters") && http.call(.Patch, "$api/feature_flags/$own/", me, "{\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":5}]}}").status == 200
+        let whole = get_json("$api/surveys/$id/", s.key)
+        assert http.call(.Patch, "$api/surveys/$id/", me, whole).status == 200 && get_json("$api/feature_flags/$own/", s.key).contains("\"rollout_percentage\":5}")
+        // A copy with another flag has that one, and one from somewhere else finds its flag by the name.
+        let copy = Fields.read(whole) ?? Fields {}
+        copy.all.retain({ x => x.0 != "id" })
+        copy.set("name", "\"Copy\"")
+        copy.set("linked_flag_id", "2")
+        assert made_by("surveys", s.key, copy.json()).contains("\"linked_flag_id\":2")
+        copy.set("name", "\"From far\"")
+        copy.set("linked_flag_id", "77")
+        copy.set("linked_flag", "{\"id\":77,\"key\":\"many\"}")
+        assert made_by("surveys", s.key, copy.json()).contains("\"linked_flag_id\":1")
+        // A flag that somebody chose isn't the survey's own. Other conditions make a new one, and taking them away leaves it.
+        assert http.call(.Patch, "$api/surveys/$id/", me, "{\"targeting_flag_id\":2}").status == 200 && http.call(.Patch, "$api/surveys/$id/", me, "{\"targeting_flag_filters\":{\"groups\":[$pro]}}").status == 200 && get_json("$api/feature_flags/2/", s.key).contains("\"rollout_percentage\":1}")
+        assert http.call(.Patch, "$api/surveys/$id/", me, "{\"targeting_flag_id\":2}").status == 200 && http.call(.Patch, "$api/surveys/$id/", me, "{\"remove_targeting_flag\":true}").status == 200 && get_json("$api/feature_flags/2/", s.key).contains("\"key\":\"few\"") && get_json("$api/surveys/$id/", s.key).contains("\"targeting_flag\":null")
+
+        // An experiment made of another one, with another share.
+        let first = Fields.read(made_by("experiments", s.key, "{\"name\":\"One\",\"feature_flag_key\":\"one\"}")) ?? Fields {}
+        let second = first.clone()
+        second.set("name", "\"Two\"")
+        second.set("feature_flag_key", "\"two\"")
+        second.set("parameters", first.raw("parameters").replace("\"rollout_percentage\":100", "\"rollout_percentage\":7"))
+        let made = made_by("experiments", s.key, second.json())
+        assert made.contains("\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":7}]") && made.contains("\"rollout_percentage\":7,")
+
+        // The old name for the parts of an app.
+        for name in ["evaluation_tags", "evaluation_environments"] {
+            let old = Fields.read(made_by("feature_flags", s.key, "{\"key\":\"$name\",\"$name\":[\"docs\"],\"filters\":{\"groups\":[{\"properties\":[]}]}}")) ?? Fields {}
+            assert old.raw("evaluation_contexts") == "[\"docs\"]" && http.call(.Patch, "$api/feature_flags/${old.raw("id")}/", me, old.json()).status == 200
+            assert given(flags_of(s.token, "\"distinct_id\":\"ada\",\"evaluation_contexts\":[\"app\"]", ""), name) == "" && given(flags_of(s.token, "\"distinct_id\":\"ada\",\"evaluation_contexts\":[\"docs\"]", ""), name) == "on"
+        }
+        assert says_no("feature_flags", s.key, "{\"key\":\"x\",\"evaluation_tags\":[\"docs\"],\"evaluation_contexts\":[\"app\"],\"filters\":{\"groups\":[{\"properties\":[]}]}}", "an old name for evaluation_contexts")
+
+        // A page says how it compares the address, and a variant goes with its flag.
+        let draft = Fields.read(made_by("surveys", s.key, "{\"name\":\"Draft\",\"linked_flag_id\":1,\"questions\":[{\"type\":\"open\",\"question\":\"Why?\"}],\"conditions\":{\"urlMatchType\":\"not_icontains\",\"linkedFlagVariant\":\"a\"}}")) ?? Fields {}
+        let html = body_of(http.call(.Get, "/survey?id=${draft.text("id")}", signed_in(s.key)))
+        assert html.contains("<option value=\"not_icontains\" selected>without this in the address</option>") && html.contains("people with the flag many, variant a")
+        let question = (Fields.read(list_of(draft.raw("questions"))[0]) ?? Fields {}).text("id")
+        assert http.call(.Post, "/survey", signed_in(s.key), "do=save&id=${draft.text("id")}&name=Draft&url_fits=exact&url=%2Fpricing&flag=&q_text=Why%3F&q_kind=open&q_more=&q_id=$question").status == 303
+        let now = Fields.read(get_json("$api/surveys/${draft.text("id")}/", s.key)) ?? Fields {}
+        assert now.raw("conditions") == "{\"urlMatchType\":\"exact\",\"url\":\"/pricing\"}" && now.raw("linked_flag_id") == "null"
+        // An end without a start has no place in the form of a cohort.
+        let odd = Fields.read(made_by("cohorts", s.key, "{\"name\":\"Until\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"explicit_datetime_to\":\"-5d\"}]}}}")) ?? Fields {}
+        assert body_of(http.call(.Get, "/cohort?id=${odd.raw("id")}", signed_in(s.key))).contains("<textarea name=\"filters\"")
+    }
+}
