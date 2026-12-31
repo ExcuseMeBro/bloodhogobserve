@@ -15,6 +15,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 | --- | --- |
 | `logs` | The newest events, as they came in |
 | `parts` | Older events, in columns |
+| `postgres` | If Postgres copy is on: rows waiting to be sent, and how far it got |
 | `people.ids`, `people.merges`, `sessions.ids` | Who is who |
 | `replays` | Recordings, one file for each visit |
 | `heat` | Where people clicked, moved and scrolled, one file for each day |

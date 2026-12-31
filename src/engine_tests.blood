@@ -33,7 +33,7 @@ priv fn say(sql: str) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Cl
 }
 
 test "answers, from memory and from files" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         load(shop())?
         for _ in 0..2u64 {
             let cases = [
@@ -106,7 +106,7 @@ test "answers, from memory and from files" {
 }
 
 test "one number is one group, however it was written" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         for n in ["10", "10.0", "1e1", "\"10\"", "\"010\"", "2"] { load("{\"api_key\":\"phc_a\",\"event\":\"a\",\"distinct_id\":\"b\",\"properties\":{\"n\":$n,\"zip\":\"1012\"}}")? }
         for _ in 0..2u64 {
             assert say("SELECT properties.n, count() FROM events GROUP BY 1 ORDER BY 2 DESC, 1") == "10|4\n2|1\n010|1"
@@ -120,7 +120,7 @@ test "one number is one group, however it was written" {
 }
 
 test "visits are measured as a whole" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         load(shop())?
         for _ in 0..2u64 {
             let all = visit_stats("", NOW)
@@ -134,7 +134,7 @@ test "visits are measured as a whole" {
 }
 
 test "what is forgotten is gone from every answer" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         load(shop())?
         Store.flush()?
         // The file has newer events as well, so it stays.
@@ -147,7 +147,7 @@ test "what is forgotten is gone from every answer" {
 }
 
 test "questions that look in other questions, and funnels" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         let json = "["
         // a goes all the way, b too late, c in the wrong order, d stops after one, and e takes the second way.
         for (who, event, hour) in [("a", "look", 1u64), ("a", "add", 2), ("a", "pay", 3), ("b", "look", 1), ("b", "add", 4), ("c", "add", 1), ("c", "look", 2), ("d", "look", 1), ("e", "look", 1), ("e", "look", 3), ("e", "add", 4), ("e", "pay", 5)] {
@@ -174,7 +174,7 @@ test "questions that look in other questions, and funnels" {
 }
 
 test "a long list has everybody once, also in pages and among equals" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         let events: Vec<str> = []
         // 3,000 people with one, two or three events.
         for i in 0..3000u64 { for k in 0..i % 3 + 1 { events.push("{\"event\":\"e\",\"distinct_id\":\"p$i\",\"timestamp\":\"2026-12-01T10:00:0$k.000Z\"}") } }
@@ -199,7 +199,7 @@ test "a long list has everybody once, also in pages and among equals" {
 }
 
 test "days follow the clock on the wall" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         load(shop())?
         let q = parse_sql("SELECT toDate(timestamp), count() FROM events GROUP BY 1 ORDER BY 1")?
         assert as_text(answer(q, NOW)?) == "2026-12-29|4\n2026-12-30|1\n2026-12-31|3"
@@ -214,7 +214,7 @@ test "days follow the clock on the wall" {
 }
 
 test "the fast way and the plain way agree" (seed: u64, mut random: std.Tape) {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         // Some events, in memory and in up to three files.
         for _ in 0..random.pick(4) + 1 {
             let json = "["

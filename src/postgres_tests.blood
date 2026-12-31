@@ -1,0 +1,126 @@
+namespace bloodstat
+
+test "COPY text keeps every byte apart from a null, which Postgres text can't hold" {
+    let row = EventRow {
+        uuid: "01a2c93b-9888-731f-8b27-3bb52b454142"
+        event: "a\tb\n\\c☃"
+        distinct_id: "before\0after"
+        person_id: 42
+        timestamp: 0
+        properties: "{\"tab\":\"a\\tb\",\"line\":\"x\\ny\",\"slash\":\"a\\\\b\",\"unicode\":\"🩸\",\"nul\":\"a\\u0000b\"}"
+        received_at: 1_000
+    }
+    let out = std.bytes.Bytes.new()
+    push_copy_row(mut out, row)
+    let want = "01a2c93b-9888-731f-8b27-3bb52b454142\ta\\tb\\n\\\\c☃\tbefore�after\t42\t1970-01-01T00:00:00.000Z\t{\"tab\":\"a\\\\tb\",\"line\":\"x\\\\ny\",\"slash\":\"a\\\\\\\\b\",\"unicode\":\"🩸\",\"nul\":\"a\\\\u0000b\"}\t1970-01-01T00:00:01.000Z\n"
+    assert std.bytes.eq(out.view_of(), want)
+}
+
+test "Postgres rows come from the events Bloodstat parsed" {
+    provide { People.Memory } {
+        let t = Hot.new(7)
+        let a = Arrival { now: 1_798_679_103_004, trusted: true }
+        let body = r#"{"batch":[{"event":"first","distinct_id":"ada","timestamp":"2026-12-30T23:14:15.816Z","properties":{"nul":"a\u0000b","n":3}},{"uuid":"01a2c93b-9888-731f-8b27-3bb52b454142","event":"second","distinct_id":"ada"}]}"#
+        let added = t.read(body, a, false)?
+        assert added.events == 2
+        let out = copy_rows(t, 0, a.now)
+        let text = std.text.from_utf8_lossy(out)
+        let lines = text.lines()
+        assert lines.len() == 2
+        let first = lines[0].split("\t")
+        assert first.len() == 7 && first[1] == "first" && first[2] == "ada" && first[3] == "0"
+        assert first[4] == "2026-12-30T23:14:15.816Z" && first[5] == "{\"nul\":\"a\\\\u0000b\",\"n\":3}"
+        assert first[6] == "2026-12-31T01:05:03.004Z"
+        assert first[0].len() == 36 && first[0] != "00000000-0000-0000-0000-000000000000"
+        assert lines[1].starts_with("01a2c93b-9888-731f-8b27-3bb52b454142\tsecond\tada\t0\t2026-12-31T01:05:03.004Z\t{}\t")
+    }
+}
+
+test "a spool resumes from its durable cursor and leaves a torn record for repair" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/p")?
+        let one = spool_record(0, "one\n")
+        let two = spool_record(28, "two\n")
+        append("/p/00-1.spool", one)?
+        append("/p/00-1.spool", two)?
+        save_cursor("/p/00-1.spool.cursor", 0)?
+        let data = std.sys.Fs.read("/p/00-1.spool")?
+        let first = read_spool(data, read_cursor("/p/00-1.spool.cursor")?, 1, std.u64.MAX)
+        assert std.bytes.eq(first.rows, "one\n") && first.records == 1 && first.next == one.len() && !first.done
+        save_cursor("/p/00-1.spool.cursor", first.next)?
+        let second = read_spool(data, read_cursor("/p/00-1.spool.cursor")?, 1, std.u64.MAX)
+        assert std.bytes.eq(second.rows, "two\n") && second.records == 1 && second.next == data.len() && second.done
+        let torn = one.slice(0, one.len())
+        torn.push_bytes(two.view_range(0, 7))
+        std.sys.Fs.write("/p/torn.spool", torn)?
+        let seen = spool_offsets("/p/torn.spool", true)?
+        assert seen.contains(0) && !seen.contains(28) && std.sys.Fs.read("/p/torn.spool")? == one
+    }
+}
+
+test "a spool batch has a byte bound, and one large record still goes" {
+    let one = spool_record(0, "12345")
+    let two = spool_record(1, "67890")
+    let data = one.slice(0, one.len())
+    data.push_bytes(two)
+    let first = read_spool(data, 0, 100, 5)
+    assert first.records == 1 && first.next == one.len() && std.bytes.eq(first.rows, "12345")
+    let large = read_spool(data, 0, 100, 1)
+    assert large.records == 1 && large.next == one.len()
+}
+
+test "the store spools kept events and rebuilds a missing spool from its log" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let body = "{\"api_key\":\"phc_a\",\"batch\":[{\"uuid\":\"01a2c93b-9888-731f-8b27-3bb52b454142\",\"event\":\"one\",\"distinct_id\":\"ada\"},{\"uuid\":\"01a2c93b-9888-731f-8b27-3bb52b454143\",\"event\":\"two\",\"distinct_id\":\"ada\"}]}"
+        let a = Arrival { now: 1_798_679_103_004, tokens: ["phc_a"] }
+        provide { People.Disk("/d"), Store.Disk("/d", true) } {
+            assert Store.add(body, a, false)?.events == 2
+            let data = std.sys.Fs.read("/d/postgres/00-1.spool")?
+            let batch = read_spool(data, 0, 1, std.u64.MAX)
+            assert batch.records == 1 && std.text.from_utf8_lossy(batch.rows).lines().len() == 2
+        }
+        // This is the crash window after the log write and before the spool write.
+        std.sys.Fs.remove("/d/postgres/00-1.spool")?
+        provide { People.Disk("/d"), Store.Disk("/d", true) } {
+            assert Store.totals().events == 2
+            let data = std.sys.Fs.read("/d/postgres/00-1.spool")?
+            assert read_spool(data, 0, 1, std.u64.MAX).records == 1
+            assert Store.add(body, a, false)?.events == 0
+            assert std.sys.Fs.read("/d/postgres/00-1.spool")? == data
+        }
+        provide { People.Disk("/off"), Store.Disk("/off", false) } {
+            assert Store.add(body, a, false)?.events == 2
+            assert !std.sys.Fs.exists("/off/postgres")?
+        }
+    }
+}
+
+test "a fully sent spool goes only while its shard stays still" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d", true) } {
+        let a = Arrival { now: 1, tokens: ["phc_a"] }
+        let body = "{\"api_key\":\"phc_a\",\"uuid\":\"01a2c93b-9888-731f-8b27-3bb52b454142\",\"event\":\"one\",\"distinct_id\":\"ada\"}"
+        assert Store.add(body, a, false)?.events == 1
+        let data = std.sys.Fs.read("/d/postgres/00-1.spool")?
+        assert !Store.spool_sent("00-1.spool", data.len() + 1)?
+        assert std.sys.Fs.exists("/d/postgres/00-1.spool")?
+        save_cursor("/d/postgres/00-1.spool.cursor", data.len())?
+        assert Store.spool_sent("00-1.spool", data.len())?
+        assert !std.sys.Fs.exists("/d/postgres/00-1.spool")?
+        assert read_cursor("/d/postgres/00-1.spool.cursor")? == 0
+        Store.sync()?
+        assert Store.add(body.replace("454142", "454143").replace("one", "two"), a, false)?.events == 1
+        let fresh = std.sys.Fs.read("/d/postgres/00-1.spool")?
+        assert std.text.from_utf8_lossy(read_spool(fresh, 0, 1, std.u64.MAX).rows).contains("\ttwo\t")
+    }
+}
+
+test "spool records past a torn log are removed" {
+    provide { std.sys.MemFs } {
+        let one = spool_record(0, "one\n")
+        let two = spool_record(28, "two\n")
+        std.sys.Fs.write("/p.spool", one)?
+        append("/p.spool", two)?
+        trim_spool("/p.spool", 28)?
+        assert std.sys.Fs.read("/p.spool")? == one
+    }
+}

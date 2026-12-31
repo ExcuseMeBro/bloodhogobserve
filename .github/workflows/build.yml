@@ -60,6 +60,39 @@ jobs:
       - uses: actions/upload-artifact@v7
         with: { name: "bloodstat-${{ matrix.name }}", path: dist/*.tar.gz }
 
+  postgres:
+    name: Postgres copy (linux-x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:16
+        env: { POSTGRES_PASSWORD: test-password, POSTGRES_DB: bloodstat }
+        ports: ["127.0.0.1:5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d bloodstat"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood, and a compiler for it
+        run: |
+          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang-18 lld-18 llvm-18
+          echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"
+          echo BLOOD_CC=/usr/lib/llvm-18/bin/clang >> "$GITHUB_ENV"
+          echo BLOOD_CPU=x86-64 >> "$GITHUB_ENV"
+      - name: Build
+        run: blood build -o bloodstat --opt z --lto full
+      - name: Crash Bloodstat and stop Postgres while events pour in
+        env:
+          BLOODSTAT_POSTGRES: postgresql://postgres:test-password@127.0.0.1:5432/bloodstat?sslmode=disable
+        run: |
+          export BLOODSTAT_POSTGRES_CONTAINER="$(docker ps --filter ancestor=postgres:16 --format '{{.ID}}' | head -1)"
+          python3 bench/postgres.py ./bloodstat
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build

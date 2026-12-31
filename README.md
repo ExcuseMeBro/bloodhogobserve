@@ -20,7 +20,7 @@
 
 > It's 100% yours.
 
-- One program and one folder, on your own machine. Nothing is sent anywhere else.
+- One program and one folder, on your own machine. By default, nothing is sent anywhere else.
 - Change anything you want. Bloodstat is open source.
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.png"><img src="docs/overview.png" alt="The overview of a made-up shop, with visitors per day as a pool of blood"></picture>

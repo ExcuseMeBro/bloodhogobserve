@@ -55,6 +55,35 @@ docker build -t bloodstat https://github.com/ogentoai/bloodstat.git
 docker run -d --restart always -p 127.0.0.1:7777:7777 -v bloodstat:/data bloodstat
 ```
 
+## Copy events to Postgres
+
+This is off by default. Give Bloodstat a connection URL to turn it on:
+
+```bash
+bloodstat --postgres 'postgresql://user:password@localhost/bloodstat'
+# Or use BLOODSTAT_POSTGRES for the same URL.
+bloodstat import events.jsonl --postgres 'postgresql://user:password@localhost/bloodstat'
+```
+
+Bloodstat's own files stay the source of truth. A worker copies each event it keeps. It makes this table and index if they aren't there:
+
+```sql
+CREATE TABLE bloodstat_events (
+    uuid uuid primary key,
+    event text not null,
+    distinct_id text,
+    person_id integer, -- Bloodstat's own number for the person
+    timestamp timestamptz not null,
+    properties jsonb not null,
+    received_at timestamptz not null
+);
+CREATE INDEX bloodstat_events_timestamp ON bloodstat_events (timestamp);
+```
+
+The worker writes batches with `COPY`, and inserts them with `ON CONFLICT (uuid) DO NOTHING`. So trying a batch again can't count an event twice. The `postgres` folder in the data folder holds rows until they are sent, and a cursor that is saved only after Postgres commits. Bloodstat repairs and reads this spool again after a crash.
+
+If Postgres is down, Bloodstat still takes events and tries again with a pause between tries. Leave room on the disk for the spool. `--keep` deletes old events from Bloodstat, but never deletes rows from Postgres. Bloodstat doesn't print the password from the URL.
+
 ## The token and the key
 
 | Starts with | What it is | Where you use it |

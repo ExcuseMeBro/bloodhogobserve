@@ -1,0 +1,151 @@
+"""Copies events to a real Postgres while Bloodstat and Postgres are stopped in turn.
+Locally this starts postgres:16 in Docker. CI can set BLOODSTAT_POSTGRES and
+BLOODSTAT_POSTGRES_CONTAINER to a service container instead.
+python3 bench/postgres.py ./bloodstat
+"""
+import http.client, json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid
+
+binary = os.path.abspath(sys.argv[1])
+folder = tempfile.mkdtemp(prefix='bloodstat-postgres-')
+port = int(os.environ.get('PORT', '7874'))
+name = os.environ.get('BLOODSTAT_POSTGRES_CONTAINER', 'agent-bloodstat-postgres')
+url = os.environ.get('BLOODSTAT_POSTGRES')
+owned = not url
+p = None
+
+def run(*args):
+    return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+def sql(query):
+    out = run('docker', 'exec', name, 'psql', '-U', 'postgres', '-d', 'bloodstat', '-tA', '-c', query)
+    return out.strip()
+
+def wait_postgres():
+    for _ in range(300):
+        try:
+            if sql('SELECT 1') == '1': return
+        except subprocess.CalledProcessError:
+            pass
+        time.sleep(.1)
+    raise RuntimeError('Postgres did not start')
+
+def start_postgres():
+    global url
+    if owned:
+        with socket.socket() as s:
+            s.bind(('127.0.0.1', 0))
+            pg_port = s.getsockname()[1]
+        run('docker', 'run', '-d', '--name', name, '-e', 'POSTGRES_PASSWORD=test-password', '-e', 'POSTGRES_DB=bloodstat', '-p', f'127.0.0.1:{pg_port}:5432', 'postgres:16')
+        url = f'postgresql://postgres:test-password@127.0.0.1:{pg_port}/bloodstat?sslmode=disable'
+    else:
+        run('docker', 'start', name)
+    wait_postgres()
+
+def start():
+    global p
+    out = open(folder + '/out', 'a')
+    p = subprocess.Popen([binary, '--data', folder + '/data', '--port', str(port), '--postgres', url], stdout=out, stderr=subprocess.STDOUT, env={**os.environ, 'BLOODSTAT_KEY': 'key_postgres'})
+    for _ in range(500):
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', port)
+            c.request('GET', '/health')
+            c.getresponse().read()
+            return re.search(r'phc_\w+', open(folder + '/out').read())[0]
+        except (OSError, TypeError):
+            if p.poll() is not None: raise RuntimeError('Bloodstat did not start: ' + open(folder + '/out').read())
+            time.sleep(.02)
+    raise RuntimeError('Bloodstat did not become ready')
+
+def stop_kill():
+    global p
+    p.send_signal(signal.SIGKILL)
+    p.wait()
+    p = None
+
+def stop_clean():
+    global p
+    if p is not None:
+        p.terminate()
+        assert p.wait() == 0, 'Bloodstat did not stop cleanly'
+        p = None
+
+def bloodstat_count():
+    c = http.client.HTTPConnection('127.0.0.1', port)
+    c.request('POST', '/api/projects/1/query/', json.dumps({'query': 'SELECT count(), uniq(uuid) FROM events'}), {'Authorization': 'Bearer key_postgres'})
+    return tuple(json.loads(c.getresponse().read())['results'][0])
+
+sent = yes = 0
+lock = threading.Lock()
+def send(stop, token):
+    global sent, yes
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
+    while not stop.is_set():
+        events = [{'uuid': str(uuid.uuid4()), 'event': 'e', 'distinct_id': f'p{i % 20}', 'properties': {'i': i, 'text': 'x\t\\\n🩸'}} for i in range(50)]
+        with lock: sent += len(events)
+        try:
+            c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events}))
+            if c.getresponse().read() and True:
+                with lock: yes += len(events)
+        except (OSError, http.client.HTTPException):
+            return
+
+def pour(seconds, token):
+    stop = threading.Event()
+    crew = [threading.Thread(target=send, args=(stop, token)) for _ in range(4)]
+    for t in crew: t.start()
+    time.sleep(seconds)
+    stop.set()
+    for t in crew: t.join()
+
+def wait_copied(expected):
+    for _ in range(int(os.environ.get('PG_WAIT', '600'))):
+        try:
+            rows = tuple(map(int, sql('SELECT count(*), count(DISTINCT uuid) FROM bloodstat_events').split('|')))
+            if rows == (expected, expected): return rows
+        except (subprocess.CalledProcessError, ValueError):
+            pass
+        time.sleep(.1)
+    raise RuntimeError(f'Postgres has {sql("SELECT count(*), count(DISTINCT uuid) FROM bloodstat_events")}, expected {expected} twice')
+
+try:
+    start_postgres()
+    token = start()
+    pour(1.5, token)
+    stop_kill()
+
+    token = start()
+    pour(.5, token)
+    run('docker', 'stop', '-t', '1', name)
+    pour(1.0, token)
+    run('docker', 'start', name)
+    wait_postgres()
+    pour(.5, token)
+    stop_kill()
+
+    token = start()
+    pour(.5, token)
+    for _ in range(600):
+        if bloodstat_count() == (yes, yes): break
+        time.sleep(.1)
+    assert bloodstat_count() == (yes, yes), (bloodstat_count(), yes)
+    wait_copied(yes)
+    stop_clean()
+
+    # An import uses the same spool and copies it before the command exits.
+    imported = [{'uuid': str(uuid.uuid4()), 'event': 'imported', 'distinct_id': 'file', 'properties': {'n': n}} for n in range(5)]
+    with open(folder + '/import.jsonl', 'w') as f:
+        for event in imported: f.write(json.dumps(event) + '\n')
+    run(binary, '--data', folder + '/data', 'import', folder + '/import.jsonl', '--postgres', url)
+    expected = yes + len(imported)
+    wait_copied(expected)
+    token = start()
+    assert bloodstat_count() == (expected, expected)
+    stop_clean()
+    output = open(folder + '/out').read()
+    assert 'test-password' not in output, 'the Postgres password was printed'
+    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows in Postgres after import, each once.')
+finally:
+    stop_clean()
+    if owned:
+        subprocess.run(['docker', 'rm', '-f', name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    shutil.rmtree(folder, ignore_errors=True)

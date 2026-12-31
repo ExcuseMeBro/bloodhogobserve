@@ -16,7 +16,7 @@ priv fn signed_in(key: str) -> str { "Cookie: other=1; $COOKIE${cookie_value(key
 const PAGES_ALL: [str; 27] = ["/", "/?range=24h&metric=views", "/?range=7d&f=%24pathname%3D%2F", "/?range=all", "/events", "/events?event=paid", "/events/new", "/people", "/people?find=ad%25a", "/person?id=ada", "/replays", "/errors", "/sql", "/setup", "/funnels", "/funnels?s=paid&s=%2F&range=all&by=%24browser", "/retention", "/retention?every=Month&first=paid", "/heatmaps", "/cohorts", "/cohort", "/feature-flags", "/flag", "/experiments", "/experiment", "/surveys", "/ai"]
 
 test "nothing but the front door is open without the key" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         let s = Desk.read()
         for p in PAGES_ALL {
             let r = http.call(.Get, p)
@@ -46,7 +46,7 @@ test "nothing but the front door is open without the key" {
 }
 
 test "every page shows, and what visitors type stays text" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         let s = Desk.read()
         let evil = "<script>alert(1)</script>'\\\"--"
         let json = std.json.encode(evil)
@@ -81,7 +81,7 @@ test "every page shows, and what visitors type stays text" {
 }
 
 test "buttons" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         let me = signed_in(Desk.read().key)
         assert http.call(.Post, "/setup", me, "record=off").status == 303 && !Desk.read().record
         assert http.call(.Post, "/setup", me, "token=phc_old").status == 303
@@ -98,7 +98,7 @@ test "buttons" {
 }
 
 test "what SDKs ask for" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         let s = Desk.read()
         let from_site = "Origin: https://shop.example\r\nAccess-Control-Request-Headers: content-type, posthog-sdk-info\r\n"
         let pre = http.call(.Options, "/i/v0/e/?ip=1", from_site)
@@ -122,7 +122,7 @@ test "what SDKs ask for" {
 }
 
 test "agents" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
         let _ = http.call(.Post, "/e/", "", event(s.token, "paid", ",\"amount\":5"))
@@ -166,7 +166,7 @@ priv fn sum(xs: [f64]) -> f64 {
 }
 
 test "charts count everybody once and leave nothing out" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
         let now = days_from_civil(2026, 12, 31) * DAY_MS + 9 * 3_600_000
         // The same person every hour of two days, and once a week for half a year before that.
         let list: Vec<str> = []
@@ -196,7 +196,7 @@ test "charts count everybody once and leave nothing out" {
 priv fn get_json(path: str, key: str) -> str needs { http.App } { body_of(http.call(.Get, path, "Authorization: Bearer $key\r\nHost: stats.example\r\n")) }
 
 test "the API of PostHog" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let key = s.key.clone()
@@ -326,7 +326,7 @@ test "the API of PostHog" {
 }
 
 test "recordings over the API" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
         let s = Desk.read()
         let snap = r#"[{"event":"$snapshot","properties":{"token":"TOKEN","distinct_id":"v1","$session_id":"s-1","$window_id":"w","$snapshot_data":[{"type":4,"data":{"href":"https://a.example/x"},"timestamp":1000},{"type":3,"data":{"source":2,"type":2},"timestamp":4500}]}}]"#
         assert http.call(.Post, "/s/", "", snap.replace("TOKEN", s.token)).status == 200

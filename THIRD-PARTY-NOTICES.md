@@ -8,7 +8,7 @@ Bloodstat itself is under the MIT license, in `LICENSE`. These parts are packed 
 | [PostHog's price list](https://github.com/PostHog/posthog/tree/master/nodejs/src/ingestion/pipelines/ai/costs) | What calls to AI models cost, and the rules to work it out | MIT |
 | [@rrweb/replay](https://github.com/rrweb-io/rrweb) 2.4.2 | Plays recordings in the dashboard | MIT |
 | [Gabarito](https://github.com/naipefoundry/gabarito) | The font of the dashboard and the film | SIL Open Font License 1.1 |
-| [Blood](https://github.com/anomalyco/blood) 0.0.28 | The language, its library and its `http` package | MIT |
+| [Blood](https://github.com/anomalyco/blood) 0.0.28 | The language, its library and its `http`, `pg`, `crypto` and `tls` packages | MIT |
 
 Bloodstat isn't made by PostHog, and PostHog has nothing to do with it.
 
