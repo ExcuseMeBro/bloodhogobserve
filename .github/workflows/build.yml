@@ -66,7 +66,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:16
+        image: postgres:17
         env: { POSTGRES_PASSWORD: test-password, POSTGRES_DB: bloodstat }
         ports: ["127.0.0.1:5432:5432"]
         options: >-
@@ -90,7 +90,7 @@ jobs:
         env:
           BLOODSTAT_POSTGRES: postgresql://postgres:test-password@127.0.0.1:5432/bloodstat?sslmode=disable
         run: |
-          export BLOODSTAT_POSTGRES_CONTAINER="$(docker ps --filter ancestor=postgres:16 --format '{{.ID}}' | head -1)"
+          export BLOODSTAT_POSTGRES_CONTAINER="$(docker ps --filter ancestor=postgres:17 --format '{{.ID}}' | head -1)"
           python3 bench/postgres.py ./bloodstat
 
   release:

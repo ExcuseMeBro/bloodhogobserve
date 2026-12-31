@@ -1,4 +1,4 @@
-/// An optional copy of every event in Postgres. The column files stay the source of truth.
+/// An optional copy of every event in Postgres. The column files and logs stay the source of truth.
 namespace bloodstat
 
 /// One parsed event, ready for Postgres.
@@ -14,16 +14,22 @@ pub struct EventRow {
 
 /// Writes a field in Postgres COPY text form. Postgres text can't hold a null byte.
 priv fn push_copy_text(mut out: std.bytes.Bytes, text: str) {
-    for b in std.bytes.of_str(text) {
+    let bytes = std.bytes.of_str(text)
+    let from: u64 = 0
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b != '\\' && b != '\t' && b != '\n' && b != '\r' && b != 0 { continue }
+        out.push_bytes(bytes[from..i])
         match b {
             '\\' => out.push_str("\\\\")
             '\t' => out.push_str("\\t")
             '\n' => out.push_str("\\n")
             '\r' => out.push_str("\\r")
-            0 => out.push_str("�")
-            _ => out.push_byte(b)
+            _ => out.push_str("�")
         }
+        from = i + 1
     }
+    out.push_bytes(bytes[from..])
 }
 
 /// Writes one row for COPY FROM STDIN.
@@ -44,19 +50,23 @@ pub fn push_copy_row(mut out: std.bytes.Bytes, row: EventRow) {
     out.push_byte('\n')
 }
 
-/// All properties of one event, as Bloodstat keeps them.
-priv fn properties_of(t: Hot, r: u64) -> str {
+/// All properties of one event, as Bloodstat keeps them. Postgres jsonb rejects a null escaped in a JSON string too.
+priv fn properties_of(t: Hot, r: u64, mut keys: Vec<str>) -> str {
+    while keys.len() < t.cols.len() {
+        let c = keys.len()
+        keys.push(if c < 2 { "" } else { std.json.encode(t.cols[c].key.replace("\0", "�")) })
+    }
     let out = "{"
     for c in 2..t.cols.len() {
         if r >= t.cols[c].codes.len() { continue }
         let code = t.cols[c].codes[r].to_u64()
         if code == 0 { continue }
         if out.len() > 1 { out.push(",") }
-        out.push(std.json.encode(t.cols[c].key).replace("\0", "\\u0000"))
+        out.push(keys[c])
         out.push(":")
         let entry = t.cols[c].dict.entry(code)
         if entry[0] == TAG_STR || entry[0] == TAG_UUID {
-            out.push(std.json.encode(entry_text(entry)).replace("\0", "\\u0000"))
+            out.push(std.json.encode(entry_text(entry).replace("\0", "�")))
         } else {
             push_entry_json(mut out, entry)
         }
@@ -66,7 +76,7 @@ priv fn properties_of(t: Hot, r: u64) -> str {
 }
 
 /// Reads one event back out of the columns.
-priv fn event_row(t: Hot, r: u64, received_at: i64) -> EventRow {
+priv fn event_row(t: Hot, r: u64, received_at: i64, mut keys: Vec<str>) -> EventRow {
     let uuid = std.bytes.Bytes.with_capacity(36)
     push_uuid(mut uuid, t.uuids.view_range(r * 16, r * 16 + 16))
     let event_code = t.cols[COL_EVENT].codes[r].to_u64()
@@ -77,122 +87,104 @@ priv fn event_row(t: Hot, r: u64, received_at: i64) -> EventRow {
         distinct_id: entry_text(t.cols[COL_PERSON].dict.entry(person_code))
         person_id: if person_code == 0 { 0 } else { t.cols[COL_PERSON].numbers[person_code - 1] }
         timestamp: t.ts[r]
-        properties: properties_of(t, r)
+        properties: properties_of(t, r, mut keys)
         received_at
     }
 }
 
 /// Turns the events from `first` onwards into COPY text.
-pub fn copy_rows(t: Hot, first: u64, received_at: i64) -> Vec<u8> {
+pub fn copy_rows(t: Hot, first: u64, received_at: i64, mut keys: Vec<str>) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
-    for r in first..t.rows() { push_copy_row(mut out, event_row(t, r, received_at)) }
+    for r in first..t.rows() { push_copy_row(mut out, event_row(t, r, received_at, mut keys)) }
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// A spool record points at the log record it came from. The checksum finds a torn write.
-pub const SPOOL_HEAD: u64 = 16
-
-pub fn spool_path(dir: str, shard: u64, gen: u64) -> str {
-    let name = if shard < 10 { "0$shard" } else { "$shard" }
-    "$dir/postgres/$name-$gen.spool"
+/// Where a log is read, and how many UUIDs its table made before that point.
+@derive(Copy)
+pub struct LogCursor {
+    pub offset: u64 = 0
+    pub made: u64 = 0
 }
 
-pub fn spool_record(log_at: u64, payload: [u8]) -> Vec<u8> {
-    let out = Vec.with_capacity(SPOOL_HEAD + payload.len())
-    out.push_u64_le(log_at)
-    out.push_u32_le(payload.len().to_u32())
-    out.push_u32_le(std.hash.crc32c(payload))
-    out.push_bytes(payload)
-    out
-}
-
-pub struct SpoolBatch {
+pub struct LogBatch {
     pub rows: Vec<u8> = []
-    pub next: u64
+    pub next: LogCursor
     pub records: u64 = 0
     pub done: bool = false
 }
 
-/// Reads complete records, at most `limit` and `max_bytes`. One large record still goes. A partial or damaged record is left for repair.
-pub fn read_spool(data: [u8], cursor: u64, limit: u64, max_bytes: u64) -> SpoolBatch {
-    let out = SpoolBatch { next: cursor }
-    while out.records < limit && out.next + SPOOL_HEAD <= data.len() {
-        let len = std.bytes.load_u32_le(data, out.next + 8).to_u64()
-        if out.records > 0 && out.rows.len() + len > max_bytes { break }
-        let end = out.next + SPOOL_HEAD + len
-        if end > data.len() { break }
-        let payload = data[out.next + SPOOL_HEAD..end]
-        if std.hash.crc32c(payload) != std.bytes.load_u32_le(data, out.next + 12) { break }
-        out.rows.push_bytes(payload)
-        out.next = end
-        out.records += 1
-    }
-    out.done = out.next == data.len()
-    out
-}
-
-/// A cursor is only saved after Postgres commits. Damage to it simply sends a record again.
-pub fn read_cursor(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return 0 }
+/// A cursor is only saved after Postgres commits. Damage to it simply sends records again.
+pub fn read_cursor(path: str) -> LogCursor needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return LogCursor {} }
     let bytes = std.sys.Fs.read(path)?
-    if bytes.len() == 8 { std.bytes.load_u64_le(bytes, 0) } else { 0 }
+    if bytes.len() != 16 { return LogCursor {} }
+    LogCursor { offset: std.bytes.load_u64_le(bytes, 0), made: std.bytes.load_u64_le(bytes, 8) }
 }
 
-pub fn save_cursor(path: str, at: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn save_cursor(path: str, cursor: LogCursor) needs { std.sys.Fs } fails { std.sys.IoError } {
     let bytes: Vec<u8> = []
-    bytes.push_u64_le(at)
+    bytes.push_u64_le(cursor.offset)
+    bytes.push_u64_le(cursor.made)
     std.sys.Fs.write_durable(path, bytes, .Ordered)?
 }
 
-/// The log offsets that have a complete spool record. A torn end is cut off when `repair` is true.
-pub fn spool_offsets(path: str, repair: bool) -> Set<u64> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let seen = Set.new<u64>()
-    if !std.sys.Fs.exists(path)? { return seen }
-    let data = std.sys.Fs.read(path)?
-    let at: u64 = 0
-    while at + SPOOL_HEAD <= data.len() {
-        let len = std.bytes.load_u32_le(data, at + 8).to_u64()
-        let end = at + SPOOL_HEAD + len
-        if end > data.len() || std.hash.crc32c(data[at + SPOOL_HEAD..end]) != std.bytes.load_u32_le(data, at + 12) { break }
-        let _ = seen.insert(std.bytes.load_u64_le(data, at))
-        at = end
-    }
-    if repair && at < data.len() {
-        let fd = std.sys.Fs.open(path, .ReadWrite)?
-        defer std.sys.Fs.close(move fd) ?? ()
-        std.sys.Fs.truncate(fd, at)?
-    }
-    seen
+pub fn postgres_log_path(dir: str, shard: u64, gen: u64) -> str {
+    let name = if shard < 10 { "0$shard" } else { "$shard" }
+    "$dir/postgres/$name-$gen.log"
 }
 
-/// Removes spool records whose log record didn't survive.
-pub fn trim_spool(path: str, log_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return }
-    let data = std.sys.Fs.read(path)?
-    let at: u64 = 0
-    while at + SPOOL_HEAD <= data.len() {
-        if std.bytes.load_u64_le(data, at) >= log_bytes { break }
-        let len = std.bytes.load_u32_le(data, at + 8).to_u64()
-        let end = at + SPOOL_HEAD + len
-        if end > data.len() || std.hash.crc32c(data[at + SPOOL_HEAD..end]) != std.bytes.load_u32_le(data, at + 12) { break }
-        at = end
+priv fn log_cursor_path(dir: str, name: str) -> str { "$dir/postgres/$name.cursor" }
+
+/// Reads complete log records from the cursor onwards. The table's salt and `made` make UUIDs exactly as the store did.
+pub fn read_log_batch(fd: std.os.Fd, seed: u64, shard: u64, gen: u64, cursor: LogCursor, limit: u64, max_bytes: u64) -> LogBatch needs { People, std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    let hot = new_table(seed, shard, gen)
+    hot.made = cursor.made
+    let out = LogBatch { next: cursor }
+    let json: Vec<u8> = []
+    let keys: Vec<str> = []
+    let head = std.bytes.Bytes.new()
+    let record = std.bytes.Bytes.new()
+    while out.records < limit && out.next.offset + LOG_HEAD <= size {
+        head.clear()
+        if std.sys.Fs.read_at(fd, out.next.offset, LOG_HEAD, mut head)? < LOG_HEAD { break }
+        let len = std.bytes.load_u32_le(head, 0).to_u64()
+        let end = out.next.offset + LOG_HEAD + len
+        if end > size { break }
+        record.clear()
+        if std.sys.Fs.read_at(fd, out.next.offset, LOG_HEAD + len, mut record)? < LOG_HEAD + len { break }
+        if std.hash.crc32c(record.view_range(8, record.len())) != std.bytes.load_u32_le(record, 4) { break }
+        let now = std.bytes.load_u64_le(record, 8).to_i64()
+        let sent = std.bytes.load_u64_le(record, 16).to_i64()
+        let mark = std.bytes.load_u32_le(record, 24)
+        let n = (mark & (FROM_FILE - 1)).to_u64()
+        let a = Arrival { now, sent: if sent == std.i64.MIN { .None } else { .Some(sent) }, trusted: true, past: mark & FROM_FILE != 0 }
+        if body_json(record.view_range(LOG_HEAD + n * 4, record.len()), mut json) {
+            let rows = hot.rows()
+            let added: Option<Added> = try hot.read(json, a, false)
+            if added is .Some(_) {
+                hot.leave_out([rows + std.bytes.load_u32_le(record, LOG_HEAD + k * 4).to_u64() for k in 0..n])
+                let payload = copy_rows(hot, rows, now, mut keys)
+                if out.records > 0 && out.rows.len() + payload.len() > max_bytes { break }
+                out.rows.push_bytes(payload)
+            }
+            // Values may stay in the dictionaries. Only the rows go, and `made` stays as it was after the request.
+            hot.truncate(rows)
+        }
+        out.next.offset = end
+        out.next.made = hot.made
+        out.records += 1
     }
-    if at < data.len() {
-        let fd = std.sys.Fs.open(path, .ReadWrite)?
-        defer std.sys.Fs.close(move fd) ?? ()
-        std.sys.Fs.truncate(fd, at)?
-    }
+    out.done = out.next.offset == size
+    out
 }
 
-const SET_UP_POSTGRES: str = "CREATE TABLE IF NOT EXISTS bloodstat_events (uuid uuid primary key, event text not null, distinct_id text, person_id integer, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null); CREATE INDEX IF NOT EXISTS bloodstat_events_timestamp ON bloodstat_events (timestamp)"
-const MAKE_STAGE: str = "CREATE TEMP TABLE bloodstat_stage (uuid uuid, event text, distinct_id text, person_id integer, timestamp timestamptz, properties jsonb, received_at timestamptz) ON COMMIT DROP"
+const SET_UP_POSTGRES: str = "CREATE TABLE IF NOT EXISTS bloodstat_events (uuid uuid primary key, event text not null, distinct_id text, person_id bigint, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null); CREATE INDEX IF NOT EXISTS bloodstat_events_timestamp ON bloodstat_events (timestamp)"
+const MAKE_STAGE: str = "CREATE TEMP TABLE bloodstat_stage (uuid uuid, event text, distinct_id text, person_id bigint, timestamp timestamptz, properties jsonb, received_at timestamptz) ON COMMIT DROP"
 const COPY_STAGE: str = "COPY bloodstat_stage (uuid, event, distinct_id, person_id, timestamp, properties, received_at) FROM STDIN"
 const KEEP_STAGE: str = "INSERT INTO bloodstat_events (uuid, event, distinct_id, person_id, timestamp, properties, received_at) SELECT uuid, event, distinct_id, person_id, timestamp, properties, received_at FROM bloodstat_stage ON CONFLICT (uuid) DO NOTHING"
 const COPY_AT_ONCE: u64 = 1000
 const COPY_BYTES: u64 = 8_000_000
-
-@derive(Copy)
-priv enum CopyStep { Progress, Waiting, Retry }
 
 /// COPY goes into a temporary table. The insert and its transaction finish before the cursor moves.
 priv fn send_batch(mut c: pg.Conn, payload: [u8]) -> u64 needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
@@ -204,38 +196,113 @@ priv fn send_batch(mut c: pg.Conn, payload: [u8]) -> u64 needs { std.sys.Net, st
     })?
 }
 
-/// Sends one batch, or removes one spool that is all sent. The store checks again under the shard's lock.
-priv fn copy_once(mut c: pg.Conn, dir: str) -> CopyStep needs { Store, std.sys.Fs, std.sys.Net, std.sys.Poll, tls.Tls } {
-    let files = std.sys.Fs.list("$dir/postgres") catch { std.sys.IoError { .. } => return .Retry }
-    let names: Vec<str> = []
-    for f in files { if f.name.ends_with(".spool") { names.push(f.name.clone()) } }
-    names.sort()
-    for name in names {
-        let path = "$dir/postgres/$name"
-        let cursor_path = "$path.cursor"
-        let saved = read_cursor(cursor_path) catch { std.sys.IoError { .. } => return .Retry }
-        let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .Retry }
-        let at = if saved <= data.len() { saved } else { 0 }
-        let batch = read_spool(data, at, COPY_AT_ONCE, COPY_BYTES)
+/// SQLSTATE class 22 is data, and class 23 is a constraint. Other errors may be a lost connection or a server problem.
+pub fn pg_data_error(e: pg.Error) -> bool {
+    match e {
+        .Server(s) => s.code.starts_with("22") || s.code.starts_with("23")
+        _ => false
+    }
+}
+
+priv fn append_rejected(dir: str, row: [u8], e: pg.Error) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (code, message) = match e {
+        .Server(s) => (s.code.clone(), s.message.clone())
+        _ => ("", std.text.show(e))
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("-- $code ${message.replace("\n", " ").replace("\r", " ")}\n")
+    out.push_bytes(row)
+    append("$dir/postgres/rejected", out.view_of())?
+}
+
+@derive(Copy)
+priv enum CopyStep { Progress, Waiting, Retry }
+
+/// One bad row can't hold back the others. Each row gets its own transaction after a batch has a data error.
+priv fn send_rows(mut c: pg.Conn, dir: str, payload: [u8]) -> CopyStep needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    let at: u64 = 0
+    let rejected: u64 = 0
+    while at < payload.len() {
+        let end = std.bytes.find_byte(payload, at, payload.len(), '\n')
+        let next = if end < payload.len() { end + 1 } else { payload.len() }
+        let row = payload[at..next]
+        let sent: Result<u64, pg.Error> = try send_batch(mut c, row)
+        if sent is .Err(e) {
+            if !pg_data_error(e) { return .Retry }
+            append_rejected(dir, row, e) catch { std.sys.IoError { .. } => return .Retry }
+            rejected += 1
+        }
+        at = next
+    }
+    if rejected > 0 { std.sys.Stdio.eprintln("Postgres rejected $rejected rows. They are in $dir/postgres/rejected.") }
+    .Progress
+}
+
+priv struct LogFile { name: str, path: str, closed: bool }
+
+priv fn log_files(dir: str) -> Vec<LogFile> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<LogFile> = []
+    for (sub, closed) in [("logs", false), ("postgres", true)] {
+        for f in std.sys.Fs.list("$dir/$sub")? {
+            if f.name.ends_with(".log") { out.push(LogFile { name: f.name.clone(), path: "$dir/$sub/${f.name}", closed }) }
+        }
+    }
+    out
+}
+
+/// Sends one batch, or removes one closed log that is all sent. Live logs stay for Bloodstat's own crash recovery.
+priv fn copy_once(mut c: pg.Conn, dir: str, part: u64, parts: u64) -> CopyStep needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } {
+    let files = log_files(dir) catch { std.sys.IoError { .. } => return .Retry }
+    for file in files {
+        let name: Option<(u64, u64)> = parse_name(file.name, ".log")
+        let .Some((shard, gen)) = name else { continue }
+        if shard % parts != part { continue }
+        let cursor_path = log_cursor_path(dir, file.name)
+        let cursor = read_cursor(cursor_path) catch { std.sys.IoError { .. } => return .Retry }
+        let fd = std.sys.Fs.open(file.path, .Read) catch { e => if e.kind is .NotFound { continue } else { return .Retry } }
+        defer std.sys.Fs.close(move fd) ?? ()
+        let batch = read_log_batch(fd, Store.seed(), shard, gen, cursor, COPY_AT_ONCE, COPY_BYTES) catch { std.sys.IoError { .. } => return .Retry }
         if batch.records > 0 {
-            let sent: Result<u64, pg.Error> = try send_batch(mut c, batch.rows)
-            if sent is .Err(_) { return .Retry }
+            if batch.rows.len() > 0 {
+                let sent: Result<u64, pg.Error> = try send_batch(mut c, batch.rows)
+                if sent is .Err(e) {
+                    if !pg_data_error(e) { return .Retry }
+                    if send_rows(mut c, dir, batch.rows) is .Retry { return .Retry }
+                }
+            }
             let saved: Result<(), std.sys.IoError> = try save_cursor(cursor_path, batch.next)
             if saved is .Err(_) { return .Retry }
             return .Progress
         }
-        if !batch.done { continue }
-        let removed = Store.spool_sent(name, data.len()) catch { std.sys.IoError { .. } => return .Retry }
-        if removed {
-            std.sys.Fs.remove(cursor_path) ?? ()
-            return .Progress
+        if batch.done {
+            let size = std.sys.Fs.size(fd) catch { std.sys.IoError { .. } => return .Retry }
+            let removed = Store.log_sent(file.name, size, file.closed) catch { std.sys.IoError { .. } => return .Retry }
+            if removed {
+                std.sys.Fs.remove(cursor_path) ?? ()
+                return .Progress
+            }
         }
     }
     .Waiting
 }
 
-priv fn report_wait(reported: bool) needs { std.sys.Stdio } {
-    if !reported { std.sys.Stdio.eprintln("Postgres copy is waiting for Postgres. Events are still accepted and kept.") }
+priv fn waiting_in(dir: str, sub: str) -> u64 needs { std.sys.Fs } {
+    let files = std.sys.Fs.list("$dir/$sub") ?? []
+    let bytes: u64 = 0
+    for f in files {
+        if !f.name.ends_with(".log") { continue }
+        let info: Option<std.sys.Stat> = try std.sys.Fs.stat("$dir/$sub/${f.name}")
+        if info is .Some(stat) {
+            let cursor = read_cursor(log_cursor_path(dir, f.name)) ?? LogCursor {}
+            bytes += stat.len - std.num.min(stat.len, cursor.offset)
+        }
+    }
+    bytes
+}
+
+priv fn report_wait(dir: str, reported: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let mb = (waiting_in(dir, "logs") + waiting_in(dir, "postgres") + 999_999) / 1_000_000
+    if !reported { std.sys.Stdio.eprintln("Postgres copy is waiting for Postgres ($mb MB waiting). Events are still accepted and kept.") }
 }
 
 priv fn wait_a_while(stop: std.sync.Atomic<bool>, seconds: u64) needs { std.tasks.Tasks } {
@@ -246,7 +313,7 @@ priv fn wait_a_while(stop: std.sync.Atomic<bool>, seconds: u64) needs { std.task
 }
 
 /// Keeps the copy going without ever holding up the doors that take events.
-pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { Store, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
+pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str, part: u64, parts: u64) needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks } {
     provide { crypto.Unaudited, tls.Unaudited } {
         let config = pg.Config.from_url(url) catch { _ => {
             std.sys.Stdio.eprintln("The Postgres URL is not valid. Events are still accepted and kept, but no copy is running.")
@@ -257,7 +324,7 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { St
         while !stop.load(.Relaxed) {
             let connected: Option<pg.Conn> = try pg.connect(config)
             let .Some(conn) = move connected else {
-                report_wait(reported)
+                report_wait(dir, reported)
                 reported = true
                 wait_a_while(stop, backoff)
                 backoff = std.num.min(backoff * 2, 30)
@@ -266,7 +333,7 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { St
             let ready: Result<Vec<pg.QueryResult>, pg.Error> = try conn.simple_query(SET_UP_POSTGRES)
             if ready is .Err(_) {
                 conn.close()
-                report_wait(reported)
+                report_wait(dir, reported)
                 reported = true
                 wait_a_while(stop, backoff)
                 backoff = std.num.min(backoff * 2, 30)
@@ -277,7 +344,7 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { St
             backoff = 1
             let retry = false
             while !stop.load(.Relaxed) {
-                match copy_once(mut conn, dir) {
+                match copy_once(mut conn, dir, part, parts) {
                     .Progress => {}
                     .Waiting => std.tasks.sleep(std.time.millis(200)) ?? ()
                     .Retry => { retry = true; break }
@@ -285,7 +352,7 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { St
             }
             conn.close()
             if retry {
-                report_wait(reported)
+                report_wait(dir, reported)
                 reported = true
                 wait_a_while(stop, backoff)
                 backoff = std.num.min(backoff * 2, 30)
@@ -294,30 +361,30 @@ pub fn copy_postgres(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { St
     }
 }
 
-/// An import has no background workers, so it drains what it can before it exits. Anything left is spooled for the next server.
-pub fn copy_import(dir: str, url: str) needs { Store, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
+/// An import has no background workers, so it drains what it can before it exits. Anything left stays in the logs for the next server.
+pub fn copy_import(dir: str, url: str) needs { Store, People, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio } {
     provide { crypto.Unaudited, tls.Unaudited } {
         let config = pg.Config.from_url(url) catch { _ => {
-            std.sys.Stdio.eprintln("The Postgres URL is not valid. The imported events are spooled for the next server.")
+            std.sys.Stdio.eprintln("The Postgres URL is not valid. The imported events stay in the logs for the next server.")
             return
         } }
         let connected: Option<pg.Conn> = try pg.connect(config)
         let .Some(conn) = move connected else {
-            std.sys.Stdio.eprintln("Postgres is not reachable. The imported events are spooled for the next server.")
+            std.sys.Stdio.eprintln("Postgres is not reachable. The imported events stay in the logs for the next server.")
             return
         }
         defer conn.close()
         let ready: Result<Vec<pg.QueryResult>, pg.Error> = try conn.simple_query(SET_UP_POSTGRES)
         if ready is .Err(_) {
-            std.sys.Stdio.eprintln("Postgres did not accept the events table. The imported events are spooled for the next server.")
+            std.sys.Stdio.eprintln("Postgres did not accept the events table. The imported events stay in the logs for the next server.")
             return
         }
         loop {
-            match copy_once(mut conn, dir) {
+            match copy_once(mut conn, dir, 0, 1) {
                 .Progress => continue
                 .Waiting => break
                 .Retry => {
-                    std.sys.Stdio.eprintln("Postgres copy stopped early. The rest is spooled for the next server.")
+                    std.sys.Stdio.eprintln("Postgres copy stopped early. The rest stays in the logs for the next server.")
                     break
                 }
             }

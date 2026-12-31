@@ -35,8 +35,8 @@ pub shareable service Store {
     fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look
     /// Puts what came in on the disk for good. The server does this every second.
     fn sync() fails { std.sys.IoError }
-    /// Removes a fully sent Postgres spool if it hasn't grown since it was read.
-    fn spool_sent(name: str, size: u64) -> bool fails { std.sys.IoError }
+    /// Removes a fully sent Postgres log if it hasn't grown since it was read.
+    fn log_sent(name: str, size: u64, closed: bool) -> bool fails { std.sys.IoError }
     /// Remembers every event that is here, so that an import doesn't add one again.
     fn remember() fails { std.sys.IoError }
     /// Closes tables that filled up in a rush and are quiet now. The server asks this every second as well.
@@ -214,14 +214,14 @@ priv fn Shard.add(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want_
     let o = Outcome { added: try s.take(t, i, body, a, want_ids) }
     // It may only have been too much for what was left of this table.
     if o.added is .Err(AddError.Upload(.TooMany)) && s.hot.rows() > 0 {
-        if s.close_into(t.dir, i, mut o) { o.added = try s.take(t, i, body, a, want_ids) } else { o.added = .Err(AddError.Disk(std.sys.IoError { path: t.dir.clone(), kind: .Invalid })) }
+        if s.close_into(t.dir, i, t.postgres, mut o) { o.added = try s.take(t, i, body, a, want_ids) } else { o.added = .Err(AddError.Disk(std.sys.IoError { path: t.dir.clone(), kind: .Invalid })) }
     }
-    if s.hot.rows() > 0 && (s.hot.is_full() || s.logged >= LOG_BYTES) { let _ = s.close_into(t.dir, i, mut o) }
+    if s.hot.rows() > 0 && (s.hot.is_full() || s.logged >= LOG_BYTES) { let _ = s.close_into(t.dir, i, t.postgres, mut o) }
     o
 }
 
-priv fn Shard.close_into(mut s: Shard, dir: str, i: u64, mut o: Outcome) -> bool needs { std.sys.Fs, People } {
-    let info: Option<PartInfo> = try s.close(dir, i)
+priv fn Shard.close_into(mut s: Shard, dir: str, i: u64, postgres: bool, mut o: Outcome) -> bool needs { std.sys.Fs, People } {
+    let info: Option<PartInfo> = try s.close(dir, i, postgres)
     let .Some(p) = move info else { return false }
     o.closed.push(move p)
     true
@@ -263,20 +263,6 @@ priv fn Shard.take(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want
         t.recent.with({ mut r => for k in 0..numbers.len() { if !twice.contains(k) { r.forget(numbers[k]) } } })
         fail AddError.Disk(e)
     } }
-    if t.postgres {
-        let copy = spool_record(s.logged, copy_rows(s.hot, rows, a.now))
-        append(spool_path(t.dir, i, s.gen), copy) catch { e => {
-            // Put the log back too. A crash before this is repaired when the log is read again.
-            let opened: Option<std.os.Fd> = try std.sys.Fs.open(log_path(t.dir, i, s.gen), .ReadWrite)
-            if move opened is .Some(fd) {
-                std.sys.Fs.truncate(fd, s.logged) ?? ()
-                std.sys.Fs.close(move fd) ?? ()
-            }
-            s.hot.undo(before)
-            t.recent.with({ mut r => for k in 0..numbers.len() { if !twice.contains(k) { r.forget(numbers[k]) } } })
-            fail AddError.Disk(e)
-        } }
-    }
     for j in added.joins { People.join(People.person(j.id), j.person, j.force) }
     added.events -= twice.len()
     t.sift(mut added, twice)
@@ -308,7 +294,7 @@ pub fn append(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoErr
 }
 
 /// Writes the table as a part file and starts an empty one.
-priv fn Shard.close(mut s: Shard, dir: str, i: u64) -> PartInfo needs { std.sys.Fs, People } fails { std.sys.IoError, BadPart } {
+priv fn Shard.close(mut s: Shard, dir: str, i: u64, postgres: bool) -> PartInfo needs { std.sys.Fs, People } fails { std.sys.IoError, BadPart } {
     // The part has the numbers of its people, so those have to be on disk first.
     People.save()?
     let path = part_path(dir, i, s.gen)
@@ -324,8 +310,12 @@ priv fn Shard.close(mut s: Shard, dir: str, i: u64) -> PartInfo needs { std.sys.
     let info = open_part(path)?
     info.shard = i
     info.gen = s.gen
-    // From here on the part counts. If the log stays behind, the next start removes it.
-    std.sys.Fs.remove(log_path(dir, i, s.gen)) ?? ()
+    // From here on the part counts. Postgres keeps the closed log until its copy is sent.
+    if postgres {
+        std.sys.Fs.rename(log_path(dir, i, s.gen), postgres_log_path(dir, i, s.gen)) ?? ()
+    } else {
+        std.sys.Fs.remove(log_path(dir, i, s.gen)) ?? ()
+    }
     s.gen += 1
     s.hot = new_table(s.hot.seed, i, s.gen)
     s.logged = 0
@@ -343,9 +333,8 @@ priv fn new_table(seed: u64, shard: u64, gen: u64) -> Hot {
 priv struct Replayed { joins: Vec<(i64, Join)> = [], recent: Recent = Recent {} }
 
 /// Reads a log back into the table. A record that was cut off by a crash ends it.
-priv fn Shard.replay(mut s: Shard, path: str, spool: str, mut all: Replayed, write: bool, copy: bool) needs { std.sys.Fs, People } fails { std.sys.IoError } {
+priv fn Shard.replay(mut s: Shard, path: str, mut all: Replayed, write: bool) needs { std.sys.Fs, People } fails { std.sys.IoError } {
     let log = std.sys.Fs.read(path)?
-    let seen = if copy && write { spool_offsets(spool, true)? } else { Set.new() }
     let at: u64 = 0
     while at + LOG_HEAD <= log.len() {
         let len = std.bytes.load_u32_le(log, at).to_u64()
@@ -360,9 +349,6 @@ priv fn Shard.replay(mut s: Shard, path: str, spool: str, mut all: Replayed, wri
             let rows = s.hot.rows()
             let r: Option<Added> = try s.hot.read(s.json, a, false)
             s.hot.leave_out([rows + std.bytes.load_u32_le(log, at + LOG_HEAD + k * 4).to_u64() for k in 0..n])
-            if copy && write && s.hot.rows() > rows && !seen.contains(at) {
-                append(spool, spool_record(at, copy_rows(s.hot, rows, now)))?
-            }
             if r is .Some(added) { for j in added.joins { all.joins.push((now, j)) } }
             for r in rows..s.hot.rows() { let _ = all.recent.again(number_of(s.hot, r)) }
         }
@@ -373,7 +359,6 @@ priv fn Shard.replay(mut s: Shard, path: str, spool: str, mut all: Replayed, wri
         defer std.sys.Fs.close(move fd) ?? ()
         std.sys.Fs.truncate(fd, at)?
     }
-    if copy && write { trim_spool(spool, at)? }
     s.logged = at
 }
 
@@ -424,7 +409,7 @@ priv fn open_tables(dir: str, write: bool, postgres: bool) -> Shared<Tables> nee
     errdefer drop_shards(move shards)
     for i in 0..SHARDS {
         let s = Shard { hot: new_table(seed, i, gens[i]), gen: gens[i] }
-        if logs.contains((i, gens[i])) { s.replay(log_path(dir, i, s.gen), spool_path(dir, i, s.gen), mut all, write, postgres)? }
+        if logs.contains((i, gens[i])) { s.replay(log_path(dir, i, s.gen), mut all, write)? }
         shards.push_linear(std.sync.CachePadded.new(std.sync.Mutex.new(move s)))
     }
     // An older log was only waiting to be removed, because its events are in a part. If that part was damaged and
@@ -432,12 +417,16 @@ priv fn open_tables(dir: str, write: bool, postgres: bool) -> Shared<Tables> nee
     if write { for (shard, gen) in logs {
         if gen >= gens[shard] { continue }
         if parts.any({ p => p.shard == shard && p.gen == gen }) {
-            std.sys.Fs.remove(log_path(dir, shard, gen))?
+            if postgres {
+                std.sys.Fs.rename(log_path(dir, shard, gen), postgres_log_path(dir, shard, gen)) ?? ()
+            } else {
+                std.sys.Fs.remove(log_path(dir, shard, gen))?
+            }
             continue
         }
         let s = Shard { hot: new_table(seed, shard, gen), gen }
-        s.replay(log_path(dir, shard, gen), spool_path(dir, shard, gen), mut all, true, postgres)?
-        if s.hot.rows() > 0 { parts.push(s.close(dir, shard)?) }
+        s.replay(log_path(dir, shard, gen), mut all, true)?
+        if s.hot.rows() > 0 { parts.push(s.close(dir, shard, postgres)?) }
     } }
     // Who is who, in the order in which it was said.
     all.joins.sort_by { a, b => a.0.cmp(b.0) }
@@ -490,21 +479,24 @@ priv fn Tables.look(t: Tables, keys: [str], from: i64, to: i64, extras: Extras) 
     Look { hot, plans }
 }
 
-priv fn Tables.spool_sent(t: Tables, name: str, size: u64) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some((shard, gen)) = parse_name(name, ".spool") else { return false }
+priv fn Tables.log_sent(t: Tables, name: str, size: u64, closed: bool) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some((shard, gen)) = parse_name(name, ".log") else { return false }
     if shard >= SHARDS { return false }
     let done = t.with(shard, { mut s => try {
-        if gen > s.gen {
+        if !closed && gen >= s.gen {
             false
         } else {
-            let path = spool_path(t.dir, shard, gen)
-            if std.sys.Fs.stat(path)?.len != size {
-                false
-            } else {
-                // A new file with this name must start at zero, even if removing the cursor fails later.
-                save_cursor("$path.cursor", 0)?
-                std.sys.Fs.remove(path)?
-                true
+            let path = if closed { postgres_log_path(t.dir, shard, gen) } else { log_path(t.dir, shard, gen) }
+            let info: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.stat(path)
+            match info {
+                .Err(e) if e.kind is .NotFound => false
+                .Err(e) => fail e
+                .Ok(stat) => if stat.len != size {
+                    false
+                } else {
+                    std.sys.Fs.remove(path)?
+                    true
+                }
             }
         }
     } })
@@ -513,26 +505,16 @@ priv fn Tables.spool_sent(t: Tables, name: str, size: u64) -> bool needs { std.s
 
 priv fn Tables.sync(t: Tables) needs { std.sys.Fs } fails { std.sys.IoError } {
     for i in 0..SHARDS {
-        let done = t.with(i, { mut s => try s.sync(t.dir, i, t.postgres) })
+        let done = t.with(i, { mut s => try s.sync(t.dir, i) })
         done?
     }
 }
 
-priv fn Shard.sync(mut s: Shard, dir: str, i: u64, postgres: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Shard.sync(mut s: Shard, dir: str, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     if !s.dirty { return }
-    if true {
-        let fd = std.sys.Fs.open(log_path(dir, i, s.gen), .ReadWrite)?
-        defer std.sys.Fs.close(move fd) ?? ()
-        std.sys.Fs.sync(fd, .Ordered)?
-    }
-    if postgres {
-        let copy_path = spool_path(dir, i, s.gen)
-        if std.sys.Fs.exists(copy_path)? {
-            let copy = std.sys.Fs.open(copy_path, .ReadWrite)?
-            defer std.sys.Fs.close(move copy) ?? ()
-            std.sys.Fs.sync(copy, .Ordered)?
-        }
-    }
+    let fd = std.sys.Fs.open(log_path(dir, i, s.gen), .ReadWrite)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    std.sys.Fs.sync(fd, .Ordered)?
     s.dirty = false
 }
 
@@ -541,7 +523,7 @@ priv fn Tables.flush(t: Tables, rows: u64, quiet: u64) needs { std.sys.Fs, Peopl
     for i in 0..SHARDS {
         let closed: Option<PartInfo> = t.with(i, { mut s =>
             s.quiet += 1
-            if s.hot.rows() < rows || s.quiet < quiet { .None } else { try s.close(t.dir, i) }
+            if s.hot.rows() < rows || s.quiet < quiet { .None } else { try s.close(t.dir, i, t.postgres) }
         })
         if move closed is .Some(info) { t.parts.with({ mut ps => ps.push(move info) }) }
     }
@@ -615,8 +597,8 @@ pub layer Store.Disk(move dir: str, postgres: bool): Store needs { std.sys.Fs, s
         let done = std.sync.Shared.with(tables, { t => try t.sync() })
         done?
     }
-    fn spool_sent(name: str, size: u64) -> bool fails { std.sys.IoError } {
-        let done = std.sync.Shared.with(tables, { t => try t.spool_sent(name, size) })
+    fn log_sent(name: str, size: u64, closed: bool) -> bool fails { std.sys.IoError } {
+        let done = std.sync.Shared.with(tables, { t => try t.log_sent(name, size, closed) })
         done?
     }
     fn remember() fails { std.sys.IoError } {
@@ -649,7 +631,7 @@ pub layer Store.Look(move dir: str): Store needs { std.sys.Fs, std.sys.Random, P
     fn add(_body: [u8], _a: Arrival, _want_ids: bool) -> Added fails { AddError } { fail AddError.Upload(.Malformed) }
     fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look { std.sync.Shared.with(tables, { t => t.look(keys, from, to, extras) }) }
     fn sync() fails { std.sys.IoError } {}
-    fn spool_sent(_name: str, _size: u64) -> bool fails { std.sys.IoError } { false }
+    fn log_sent(_name: str, _size: u64, _closed: bool) -> bool fails { std.sys.IoError } { false }
     fn remember() fails { std.sys.IoError } {}
     fn rest() fails { std.sys.IoError, BadPart } {}
     fn flush() fails { std.sys.IoError, BadPart } {}

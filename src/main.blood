@@ -190,9 +190,9 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
         scope {
             // One door for every core. A visitor may take any of them. Three others have no door, and work in the back.
             let crew = fork {
-                let copying: u64 = if o.postgres.len() > 0 { 1 } else { 0 }
+                let copying: u64 = if o.postgres.len() > 0 { 4 } else { 0 }
                 std.tasks.run_workers(doors + 2 + copying, { i =>
-                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else if i == 3 && copying == 1 { copy_postgres(stop, o.data.clone(), o.postgres.clone()) } else { hold_door(listener, how, stop) }
+                    if i == 0 { look_after(stop, o.keep) } else if i == 1 { read_maps(stop) } else if i == 2 { keep_up(stop) } else if i >= 3 && i < 3 + copying { copy_postgres(stop, o.data.clone(), o.postgres.clone(), i - 3, copying) } else { hold_door(listener, how, stop) }
                 })
             }
             provide { Front } { http.serve_on_signals(listener, signals, how, { _ => .Continue }) ?? () }

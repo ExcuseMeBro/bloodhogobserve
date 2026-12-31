@@ -72,7 +72,7 @@ CREATE TABLE bloodstat_events (
     uuid uuid primary key,
     event text not null,
     distinct_id text,
-    person_id integer, -- Bloodstat's own number for the person
+    person_id bigint, -- Bloodstat's own number for the person
     timestamp timestamptz not null,
     properties jsonb not null,
     received_at timestamptz not null
@@ -80,9 +80,11 @@ CREATE TABLE bloodstat_events (
 CREATE INDEX bloodstat_events_timestamp ON bloodstat_events (timestamp);
 ```
 
-The worker writes batches with `COPY`, and inserts them with `ON CONFLICT (uuid) DO NOTHING`. So trying a batch again can't count an event twice. The `postgres` folder in the data folder holds rows until they are sent, and a cursor that is saved only after Postgres commits. Bloodstat repairs and reads this spool again after a crash.
+The worker reads Bloodstat's own logs, away from the path that takes events. It writes batches with `COPY`, and inserts them with `ON CONFLICT (uuid) DO NOTHING`. So trying a batch again can't count an event twice. A closed log moves to the `postgres` folder until its copy is sent. The cursor there is saved only after Postgres commits.
 
-If Postgres is down, Bloodstat still takes events and tries again with a pause between tries. Leave room on the disk for the spool. `--keep` deletes old events from Bloodstat, but never deletes rows from Postgres. Bloodstat doesn't print the password from the URL.
+A row that Postgres rejects goes in `postgres/rejected`, with its error, and the worker carries on with the rows after it. The worker prints one line when this happens.
+
+If Postgres is down, Bloodstat still takes events and tries again with a pause between tries. The logs waiting for Postgres grow without bound, so watch the free disk space. The waiting message says how many MB are waiting. `--keep` deletes old events from Bloodstat, but never deletes rows from Postgres or logs still waiting to be copied. Bloodstat doesn't print the password from the URL.
 
 ## The token and the key
 

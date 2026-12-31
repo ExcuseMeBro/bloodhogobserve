@@ -1,5 +1,5 @@
 """Copies events to a real Postgres while Bloodstat and Postgres are stopped in turn.
-Locally this starts postgres:16 in Docker. CI can set BLOODSTAT_POSTGRES and
+Locally this starts postgres:17 in Docker. CI can set BLOODSTAT_POSTGRES and
 BLOODSTAT_POSTGRES_CONTAINER to a service container instead.
 python3 bench/postgres.py ./bloodstat
 """
@@ -35,7 +35,7 @@ def start_postgres():
         with socket.socket() as s:
             s.bind(('127.0.0.1', 0))
             pg_port = s.getsockname()[1]
-        run('docker', 'run', '-d', '--name', name, '-e', 'POSTGRES_PASSWORD=test-password', '-e', 'POSTGRES_DB=bloodstat', '-p', f'127.0.0.1:{pg_port}:5432', 'postgres:16')
+        run('docker', 'run', '-d', '--name', name, '-e', 'POSTGRES_PASSWORD=test-password', '-e', 'POSTGRES_DB=bloodstat', '-p', f'127.0.0.1:{pg_port}:5432', 'postgres:17')
         url = f'postgresql://postgres:test-password@127.0.0.1:{pg_port}/bloodstat?sslmode=disable'
     else:
         run('docker', 'start', name)
@@ -69,10 +69,18 @@ def stop_clean():
         assert p.wait() == 0, 'Bloodstat did not stop cleanly'
         p = None
 
-def bloodstat_count():
+def bloodstat_sql(query):
     c = http.client.HTTPConnection('127.0.0.1', port)
-    c.request('POST', '/api/projects/1/query/', json.dumps({'query': 'SELECT count(), uniq(uuid) FROM events'}), {'Authorization': 'Bearer key_postgres'})
-    return tuple(json.loads(c.getresponse().read())['results'][0])
+    c.request('POST', '/api/projects/1/query/', json.dumps({'query': query}), {'Authorization': 'Bearer key_postgres'})
+    return json.loads(c.getresponse().read())['results']
+
+def bloodstat_count():
+    return tuple(bloodstat_sql('SELECT count(), uniq(uuid) FROM events')[0])
+
+def post_events(token, events):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
+    c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events}))
+    assert c.getresponse().status == 200
 
 sent = yes = 0
 lock = threading.Lock()
@@ -80,7 +88,11 @@ def send(stop, token):
     global sent, yes
     c = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
     while not stop.is_set():
-        events = [{'uuid': str(uuid.uuid4()), 'event': 'e', 'distinct_id': f'p{i % 20}', 'properties': {'i': i, 'text': 'x\t\\\n🩸'}} for i in range(50)]
+        events = []
+        for i in range(50):
+            event = {'event': 'no-uuid' if i % 10 == 0 else 'e', 'distinct_id': f'p{i % 20}', 'properties': {'i': i, 'text': 'x\t\\\n🩸'}}
+            if i % 10 != 0: event['uuid'] = str(uuid.uuid4())
+            events.append(event)
         with lock: sent += len(events)
         try:
             c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events}))
@@ -131,8 +143,9 @@ try:
     wait_copied(yes)
     stop_clean()
 
-    # An import uses the same spool and copies it before the command exits.
+    # An import reads the same logs and copies them before the command exits.
     imported = [{'uuid': str(uuid.uuid4()), 'event': 'imported', 'distinct_id': 'file', 'properties': {'n': n}} for n in range(5)]
+    imported.append({'uuid': str(uuid.uuid4()), 'event': 'nul-event', 'distinct_id': 'file', 'properties': {'nul': 'a\0b'}})
     with open(folder + '/import.jsonl', 'w') as f:
         for event in imported: f.write(json.dumps(event) + '\n')
     run(binary, '--data', folder + '/data', 'import', folder + '/import.jsonl', '--postgres', url)
@@ -140,10 +153,34 @@ try:
     wait_copied(expected)
     token = start()
     assert bloodstat_count() == (expected, expected)
+    assert sql("SELECT properties->>'nul' FROM bloodstat_events WHERE event='nul-event'") == 'a�b'
+    ours = sorted(r[0] for r in bloodstat_sql("SELECT uuid FROM events WHERE event = 'no-uuid' LIMIT 1000000"))
+    theirs = sql("SELECT uuid FROM bloodstat_events WHERE event='no-uuid' ORDER BY 1").splitlines()
+    if ours != theirs:
+        only_ours = sorted(set(ours) - set(theirs))
+        only_theirs = sorted(set(theirs) - set(ours))
+        raise AssertionError(f'UUIDs differ: Bloodstat {len(ours)}, Postgres {len(theirs)}, only Bloodstat {only_ours[:5]}, only Postgres {only_theirs[:5]}, first Bloodstat {ours[:3]}, first Postgres {theirs[:3]}')
+    # The Blood unit test encodes person 3,000,000,000. Real Postgres must use a wide enough column for it.
+    assert sql("SELECT data_type FROM information_schema.columns WHERE table_name='bloodstat_events' AND column_name='person_id'") == 'bigint'
+    big = str(uuid.uuid4())
+    assert sql(f"WITH x AS (INSERT INTO bloodstat_events (uuid, event, person_id, timestamp, properties, received_at) VALUES ('{big}', 'big-person', 3000000000, now(), '{{}}', now()) RETURNING person_id) SELECT person_id FROM x") == '3000000000'
+    assert sql(f"WITH x AS (DELETE FROM bloodstat_events WHERE uuid='{big}' RETURNING person_id) SELECT person_id FROM x") == '3000000000'
+
+    # A constraint makes one row bad on purpose. Rows after it must still arrive.
+    sql("ALTER TABLE bloodstat_events ADD CONSTRAINT bloodstat_reject_poison CHECK (event <> 'poison')")
+    bad = str(uuid.uuid4())
+    after = [{'uuid': str(uuid.uuid4()), 'event': 'after-poison', 'distinct_id': 'file'} for _ in range(2)]
+    post_events(token, [{'uuid': bad, 'event': 'poison', 'distinct_id': 'file'}] + after)
+    wait_copied(expected + 2)
+    assert bloodstat_count() == (expected + 3, expected + 3)
+    assert sql("SELECT count(*) FROM bloodstat_events WHERE event='poison'") == '0'
     stop_clean()
+    rejected = open(folder + '/data/postgres/rejected').read()
+    assert bad in rejected and '23514' in rejected
     output = open(folder + '/out').read()
+    assert re.search(r'waiting for Postgres \(\d+ MB waiting\)', output), 'the waiting line has no MB count'
     assert 'test-password' not in output, 'the Postgres password was printed'
-    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows in Postgres after import, each once.')
+    print(f'{sent:,} events sent, {yes:,} accepted through crashes and a Postgres outage. {expected:,} rows matched after import. Two rows after a poison row copied; the poison row was rejected.')
 finally:
     stop_clean()
     if owned:
