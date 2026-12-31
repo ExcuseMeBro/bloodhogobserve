@@ -1,0 +1,581 @@
+/// Where people click, move and scroll. What comes in waits in memory for a second at most, and then goes to the file
+/// of its day. Later a day is packed: all visits to one page stand together, so a question only reads that page.
+namespace bloodstat
+
+/// What a place on a page can be, by the names that SDKs use.
+pub const HEAT_KINDS: [str; 5] = ["click", "rageclick", "mousemove", "scrolldepth", "deadclick"]
+pub const SCROLLED: u64 = 3
+/// A screen that is narrower than this is a phone.
+pub const PHONE_WIDTH: u64 = 768
+
+/// Anybody can send heat with the token of a site, so all of it has a limit. This is the most of one day …
+const DAY_BYTES: u64 = 32_000_000
+/// … of all days, after which the oldest one goes …
+const ALL_BYTES: u64 = 1_000_000_000
+/// … and of what waits in memory.
+const WAITING_BYTES: u64 = 4_000_000
+/// A log of this size is packed at once.
+const PACK_BYTES: u64 = 4_000_000
+/// A packed day has at most this many pages: those with the most heat.
+const DAY_PAGES: u64 = 3_000
+/// An app may be offline for this many days before it sends what it has.
+const LATE_DAYS: i64 = 7
+/// The most places in one event, and the longest address. posthog-js sends 1000 at most.
+const MAX_TOUCHES: u64 = 2_000
+const MAX_ADDRESS: u64 = 500
+
+/// One place. `fixed`: on something that stays when the page scrolls, so `y` is counted from the top of the screen.
+@derive(Copy, Eq)
+pub struct Touch { pub kind: u64, pub fixed: bool = false, pub x: u64, pub y: u64 }
+
+/// What one visitor did on one page in a few seconds.
+pub struct Warm {
+    pub page: str
+    /// When, in milliseconds. If it isn't `exact`, it is by the clock of the visitor.
+    pub at: i64 = 0
+    pub exact: bool = false
+    /// Tells visitors apart.
+    pub who: u32 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub touches: Vec<Touch> = []
+    /// The number of the event if it only brought heat, and else its place in the request.
+    pub id: u64 = 0
+    pub row: u64 = 0
+}
+
+/// How often a page has every kind of heat, first on phones and then on computers.
+pub struct PageHeat { pub page: str, pub counts: [u64; 10] = [0; 10] }
+
+pub shareable service Heat {
+    /// Takes places in. They are on the disk after the next `sync`. Late ones only count if they are from a file.
+    fn add(list: [Warm], now: i64, past: bool)
+    /// Puts what waits on the disk. The server does this every second.
+    fn sync() fails { std.sys.IoError }
+    /// The days between two days that have heat. A day is a number, counted from 1970.
+    fn days(from: i64, to: i64) -> Vec<i64>
+    fn pages(day: i64) -> Vec<PageHeat> fails { std.sys.IoError }
+    /// The heat of one day on one page, or on all pages with an address like the pattern. A `Hand` goes over it.
+    fn read(day: i64, page: str, like_this: Option<Pattern>) -> Vec<u8> fails { std.sys.IoError }
+    /// Packs the days before `today`, and forgets those before `first`.
+    fn tidy(today: i64, first: i64) fails { std.sys.IoError }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// What SDKs send
+
+/// The address that heat is kept under: without the question mark and what comes after it, because that is about the
+/// visit and not about the page. What comes after `#/` is a page in some apps. Empty if it isn't an address.
+@overflow(wrap)
+pub fn heat_page(url: str) -> str {
+    let s = std.bytes.of_str(url)
+    let start: Option<u64> = try url.find("://")
+    let .Some(i) = start else { return "" }
+    let path = std.bytes.find_byte3(s, i + 3, s.len(), '/', '?', '#')
+    if i == 0 || path == i + 3 { return "" }
+    let end = std.bytes.find_byte2(s, path, s.len(), '?', '#')
+    let mark = std.bytes.find_byte(s, end, s.len(), '#')
+    while end > path + 1 && s[end - 1] == '/' { end -= 1 }
+    let out = url[0..end].clone()
+    if end == path { out.push("/") }
+    if mark + 1 < s.len() && (s[mark + 1] == '/' || s[mark + 1] == '!') {
+        let last = std.bytes.find_byte(s, mark, s.len(), '?')
+        while last > mark + 2 && s[last - 1] == '/' { last -= 1 }
+        if last > mark + 2 { out.push(url[mark..last]) }
+    }
+    if out.len() > MAX_ADDRESS { "" } else { out }
+}
+
+/// The same address with another path.
+pub fn heat_page_at(url: str, path: str, hash: bool) -> str {
+    let s = std.bytes.of_str(url)
+    let start: Option<u64> = try url.find("://")
+    let .Some(i) = start else { return "" }
+    if !path.starts_with("/") { return "" }
+    let end = std.bytes.find_byte3(s, i + 3, s.len(), '/', '?', '#')
+    let mark = if hash { std.bytes.find_byte(s, end, s.len(), '#') } else { s.len() }
+    heat_page("${url[0..end]}$path${url[mark..]}")
+}
+
+/// Reads `$heatmap_data`: a list of places for every address. What makes no sense is left out.
+pub fn read_heat(json: [u8], base: Warm, mut left: u64, mut out: Vec<Warm>) {
+    let _: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(f) {
+            if !(f.value.kind()? is .Array) { continue }
+            let w = Warm { page: heat_page(std.json.key_str(f.key_raw)?), touches: [], ..base.clone() }
+            if w.page.len() == 0 { continue }
+            let list = f.value
+            while w.touches.len() < MAX_TOUCHES && left > 0 && list.next_elem()? is .Some(e) {
+                left -= 1
+                if read_touch(e)? is .Some(t) { w.touches.push(t) }
+            }
+            if w.touches.len() > 0 { out.push(move w) }
+        }
+    }
+}
+
+priv fn read_touch(e: std.json.Cursor) -> Option<Touch> fails { std.json.Bad } {
+    if !(e.kind()? is .Object) { return .None }
+    let fields = e
+    let kind = HEAT_KINDS.len()
+    let fixed = false
+    let x: Option<u64> = .None
+    let y: Option<u64> = .None
+    while fields.next_field()? is .Some(f) {
+        let is = f.value.kind()?
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "x" if is is .Number => x = pixels(f.value.as_f64()?, 65_535.0)
+            "y" if is is .Number => y = pixels(f.value.as_f64()?, 1_000_000.0)
+            "target_fixed" if is is .Bool => fixed = f.value.as_bool()?
+            "type" if is is .Str => {
+                let name = f.value.as_str()?
+                for i in 0..HEAT_KINDS.len() { if HEAT_KINDS[i] == name { kind = i } }
+            }
+            _ => {}
+        }
+    }
+    if kind < HEAT_KINDS.len() && x is .Some(a) && y is .Some(b) { .Some(Touch { kind, fixed, x: a, y: b }) } else { .None }
+}
+
+/// A number of pixels, unless it can't be one. Browsers go a little below zero when a page bounces.
+pub fn pixels(x: f64, most: f64) -> Option<u64> { if x > -200.0 && x <= most { .Some(std.f64.max(x, 0.0).round().to_u64()) } else { .None } }
+
+// ---------------------------------------------------------------------------------------------------------
+// How it is written
+
+/// A number in as few bytes as it needs.
+priv fn put_num(mut out: Vec<u8>, n: u64) {
+    let x = n
+    while x >= 128 {
+        out.push((x & 127 | 128).to_u8())
+        x = x >> 7
+    }
+    out.push(x.to_u8())
+}
+
+/// The next number. Past the end, everything is 0.
+@overflow(wrap)
+priv fn take_num(b: [u8], mut at: u64) -> u64 {
+    let x: u64 = 0
+    let shift: u32 = 0
+    while at < b.len() && shift < 63 {
+        let c = b[at]
+        at += 1
+        x = x | (c & 127).to_u64() << shift
+        if c < 128 { break }
+        shift += 7
+    }
+    x
+}
+
+/// Goes over the places in some heat, one by one.
+pub struct Hand { at: u64 = 0, end: u64 = 0, pub who: u32 = 0, pub width: u64 = 0, pub height: u64 = 0, pub touch: Touch = Touch { kind: 0, x: 0, y: 0 } }
+
+pub fn Hand.next(mut h: Hand, b: [u8]) -> bool {
+    while h.at >= h.end { if !h.visit(b) { return false } }
+    h.touch = take_touch(b, mut h.at)
+    true
+}
+
+/// The start of what one visitor did.
+@overflow(wrap)
+priv fn Hand.visit(mut h: Hand, b: [u8]) -> bool {
+    if h.at + 4 > b.len() { return false }
+    h.who = std.bytes.load_u32_le(b, h.at)
+    h.at += 4
+    h.width = take_num(b, mut h.at)
+    h.height = take_num(b, mut h.at)
+    let len = take_num(b, mut h.at)
+    h.end = h.at + std.num.min(len, b.len() - h.at)
+    true
+}
+
+priv fn take_touch(b: [u8], mut at: u64) -> Touch {
+    let head = take_num(b, mut at)
+    Touch { kind: head & 7, fixed: head & 8 != 0, x: head >> 4, y: take_num(b, mut at) }
+}
+
+/// What came in since the last time, for one day. It says the name of a page once.
+priv struct Drip { day: i64, bytes: Vec<u8> = [], pages: Map<str, u64> = Map.new() }
+
+@overflow(wrap)
+priv fn Drip.add(mut p: Drip, w: Warm) {
+    if p.pages.get_cloned(w.page) is .Some(n) { put_num(mut p.bytes, n) } else {
+        p.pages.insert(w.page.clone(), p.pages.len() + 1)
+        put_num(mut p.bytes, 0)
+        put_num(mut p.bytes, w.page.len())
+        p.bytes.push_bytes(std.bytes.of_str(w.page))
+    }
+    let body: Vec<u8> = Vec.with_capacity(w.touches.len() * 5)
+    for t in w.touches {
+        put_num(mut body, t.kind | (if t.fixed { 8 } else { 0 }) | t.x << 4)
+        put_num(mut body, t.y)
+    }
+    p.bytes.push_u32_le(w.who)
+    put_num(mut p.bytes, w.width)
+    put_num(mut p.bytes, w.height)
+    put_num(mut p.bytes, body.len())
+    p.bytes.push_bytes(body)
+}
+
+/// The heat of one page on one day.
+priv struct Block { sum: PageHeat, bytes: Vec<u8> = [] }
+
+@overflow(wrap)
+priv fn Block.count(mut b: Block, bytes: [u8]) {
+    let h = Hand {}
+    while h.next(bytes) { if h.touch.kind < 5 { b.sum.counts[h.touch.kind + (if h.width < PHONE_WIDTH { 0 } else { 5 })] += 1 } }
+}
+
+/// Reads a log into blocks, and says how far it could be read. A piece that was cut off by a crash ends it.
+@overflow(wrap)
+priv fn read_log(log: [u8], mut blocks: Vec<Block>, mut by_page: Map<str, u64>) -> u64 {
+    let at: u64 = 0
+    while at + 8 <= log.len() {
+        let end = at + 8 + std.bytes.load_u32_le(log, at).to_u64()
+        if end > log.len() || std.hash.crc32c(log[at + 8..end]) != std.bytes.load_u32_le(log, at + 4) { break }
+        read_drip(log[at + 8..end], mut blocks, mut by_page)
+        at = end
+    }
+    at
+}
+
+@overflow(wrap)
+priv fn read_drip(b: [u8], mut blocks: Vec<Block>, mut by_page: Map<str, u64>) {
+    let names: Vec<u64> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let n = take_num(b, mut at)
+        if n == 0 {
+            let len = std.num.min(take_num(b, mut at), b.len() - at)
+            names.push(block_of(std.text.from_utf8_lossy(b[at..at + len]), mut blocks, mut by_page))
+            at += len
+            n = names.len()
+        }
+        let h = Hand { at }
+        if n > names.len() || !h.visit(b) { return }
+        let i = names[n - 1]
+        let entry = b[at..h.end]
+        blocks[i].bytes.push_bytes(entry)
+        blocks[i].count(entry)
+        at = h.end
+    }
+}
+
+priv fn block_of(page: str, mut blocks: Vec<Block>, mut by_page: Map<str, u64>) -> u64 {
+    if by_page.get_cloned(page) is .Some(i) { return i }
+    by_page.insert(page.clone(), blocks.len())
+    blocks.push(Block { sum: PageHeat { page: page.clone() } })
+    blocks.len() - 1
+}
+
+/// Numbers with their counts, the highest count first, and no more than `limit`.
+@overflow(wrap)
+pub fn most_first(move counts: Map<u64, u64>, limit: u64) -> Vec<(u64, u64)> {
+    let rows: Vec<(u64, u64)> = counts.into_entries()
+    // The count and the place of a row in one number, because sorting numbers is in the program already.
+    let order: Vec<u64> = [std.num.min(rows[i].1, 0xff_ffff_ffff) << 24 | (0xff_ffff - i) for i in 0..std.num.min(rows.len(), 0xff_ffff)]
+    order.sort()
+    order.reverse()
+    [rows[0xff_ffff - (order[i] & 0xff_ffff)] for i in 0..std.num.min(limit, order.len())]
+}
+
+const PACK_MARK: [u8; 4] = b"BSH1"
+const PACK_HEAD: u64 = 16
+
+/// A packed day: which log comes after it, a list of its pages with their counts, and then their heat.
+@overflow(wrap)
+priv fn pack_blocks(blocks: [Block], gen: u64) -> Vec<u8> {
+    let sizes: Map<u64, u64> = Map.new()
+    for i in 0..blocks.len() { sizes.insert(i, blocks[i].bytes.len()) }
+    let order = most_first(move sizes, DAY_PAGES)
+    let index: Vec<u8> = []
+    let size: u64 = 0
+    put_num(mut index, order.len())
+    for (i, _) in order {
+        let b = blocks[i]
+        put_num(mut index, b.sum.page.len())
+        index.push_bytes(std.bytes.of_str(b.sum.page))
+        put_num(mut index, b.bytes.len())
+        for n in b.sum.counts { put_num(mut index, n) }
+        size += b.bytes.len()
+    }
+    let out: Vec<u8> = Vec.with_capacity(PACK_HEAD + index.len() + size)
+    out.push_bytes(PACK_MARK)
+    out.push_u32_le(gen.to_u32())
+    out.push_u32_le(index.len().to_u32())
+    out.push_u32_le(std.hash.crc32c(index))
+    out.push_bytes(index)
+    for (i, _) in order { out.push_bytes(blocks[i].bytes) }
+    out
+}
+
+/// Where the heat of a page is in a packed file.
+priv struct Place { sum: PageHeat, at: u64, len: u64 }
+
+@overflow(wrap)
+priv fn read_index(path: str) -> Vec<Place> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close(move fd) ?? ()
+    let len = pack_head(fd, path)?.1
+    let index = std.sys.Fs.read_exact_at(fd, PACK_HEAD, len)?
+    let out: Vec<Place> = []
+    let at: u64 = 0
+    let from = PACK_HEAD + len
+    for _ in 0..take_num(index, mut at) {
+        if at >= index.len() { break }
+        let n = std.num.min(take_num(index, mut at), index.len() - at)
+        let sum = PageHeat { page: std.text.from_utf8_lossy(index.view_range(at, at + n)) }
+        at += n
+        let size = take_num(index, mut at)
+        for k in 0..10u64 { sum.counts[k] = take_num(index, mut at) }
+        out.push(Place { sum, at: from, len: size })
+        from += size
+    }
+    out
+}
+
+/// Which log comes after a packed file, and how long its list of pages is.
+priv fn pack_head(fd: std.os.Fd, path: str) -> (u64, u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size < PACK_HEAD { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    let head = std.sys.Fs.read_exact_at(fd, 0, PACK_HEAD)?
+    let len = std.bytes.load_u32_le(head, 8).to_u64()
+    if !std.bytes.starts_with(head, PACK_MARK) || PACK_HEAD + len > size || std.hash.crc32c(std.sys.Fs.read_exact_at(fd, PACK_HEAD, len)?) != std.bytes.load_u32_le(head, 12) { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    (std.bytes.load_u32_le(head, 4).to_u64(), len)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The folder
+
+/// The files of one day: the packed one, and the log with what came after it.
+priv struct Day { day: i64, gen: u64 = 1, log: u64 = 0, packed: u64 = 0 }
+
+priv struct Shelf {
+    dir: str
+    days: Vec<Day> = []
+    /// Pieces that are ready for the disk.
+    ready: Vec<(i64, Vec<u8>)> = []
+}
+
+pub fn day_of(ms: i64) -> i64 { floor_div(ms, DAY_MS) }
+priv fn day_text(day: i64) -> str { show_time(day * DAY_MS)[0..10].clone() }
+priv fn Shelf.pack_path(s: Shelf, day: i64) -> str { "${s.dir}/${day_text(day)}.heat" }
+priv fn Shelf.log_path(s: Shelf, d: Day) -> str { "${s.dir}/${day_text(d.day)}-${d.gen}.log" }
+
+priv fn Shelf.place(mut s: Shelf, day: i64) -> u64 {
+    for i in 0..s.days.len() { if s.days[i].day == day { return i } }
+    let at: u64 = 0
+    while at < s.days.len() && s.days[at].day < day { at += 1 }
+    let _ = try s.days.insert(at, Day { day })
+    at
+}
+
+/// Opens the folder. Another start may have been in the middle of something.
+@overflow(wrap)
+priv fn open_shelf(dir: str) -> Shared<Mutex<Shelf>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let s = Shelf { dir: "$dir/heat" }
+    std.sys.Fs.make_dir_all(s.dir)?
+    let logs: Vec<(i64, u64, str)> = []
+    for f in std.sys.Fs.list(s.dir)? {
+        let path = "${s.dir}/${f.name}"
+        if f.name.ends_with(".tmp") {
+            std.sys.Fs.remove(path)?
+            continue
+        }
+        if f.name.len() < 15 || !f.name.is_char_boundary(10) { continue }
+        let .Some(ms) = parse_time(std.bytes.of_str(f.name[0..10])) else { continue }
+        if f.name.ends_with(".heat") {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            let head: Option<(u64, u64)> = try pack_head(fd, path)
+            // Heat is no reason not to start. A damaged file is put aside.
+            if head is .Some((gen, _)) {
+                let i = s.place(day_of(ms))
+                s.days[i].gen = gen
+                s.days[i].packed = std.sys.Fs.size(fd)?
+            } else { std.sys.Fs.rename(path, "$path.damaged")? }
+        } else if f.name.ends_with(".log") && f.name.byte(10) == '-' {
+            let gen: Option<u64> = try std.num.parse_u64(f.name[11..f.name.len() - 4])
+            if gen is .Some(g) { logs.push((day_of(ms), g, path)) }
+        }
+    }
+    for (day, gen, path) in logs {
+        let i = s.place(day)
+        // A log with a lower number is in the packed file already.
+        if s.days[i].packed > 0 && gen < s.days[i].gen {
+            std.sys.Fs.remove(path)?
+            continue
+        }
+        let log = std.sys.Fs.read(path)?
+        let blocks: Vec<Block> = []
+        let by_page: Map<str, u64> = Map.new()
+        let good = read_log(log, mut blocks, mut by_page)
+        if good < log.len() {
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.truncate(fd, good)?
+        }
+        s.days[i].gen = gen
+        s.days[i].log = good
+    }
+    std.sync.Shared.new_mutex<Shelf>(move s)
+}
+
+priv fn empty_hands() -> Shared<Mutex<Waiting>> { std.sync.Shared.new_mutex<Waiting>(Waiting {}) }
+
+/// Writes the pieces that are ready, each to the log of its day.
+@overflow(wrap)
+priv fn Shelf.write(mut s: Shelf) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while s.ready.len() > 0 {
+        let day = s.ready[0].0
+        let i = s.place(day)
+        // A day that is full takes no more.
+        if s.days[i].log + s.days[i].packed + s.ready[0].1.len() <= DAY_BYTES {
+            let path = s.log_path(s.days[i])
+            append(path, s.ready[0].1)?
+            s.days[i].log += s.ready[0].1.len()
+            let _ = try s.ready.remove(0)
+            let fd = std.sys.Fs.open(path, .ReadWrite)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            std.sys.Fs.sync(fd, .Ordered)?
+        } else { let _ = try s.ready.remove(0) }
+        if s.days[i].log >= PACK_BYTES { s.pack_day(i)? }
+    }
+    let sum: u64 = 0
+    for d in s.days { sum += d.log + d.packed }
+    while sum > ALL_BYTES && s.days.len() > 1 {
+        sum -= s.days[0].log + s.days[0].packed
+        s.drop_day(0)?
+    }
+}
+
+priv fn Shelf.blocks(s: Shelf, d: Day) -> Vec<Block> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blocks: Vec<Block> = []
+    let by_page: Map<str, u64> = Map.new()
+    if d.packed > 0 {
+        let path = s.pack_path(d.day)
+        let all = std.sys.Fs.read(path)?
+        for p in read_index(path)? {
+            let i = block_of(p.sum.page, mut blocks, mut by_page)
+            blocks[i].sum = p.sum.clone()
+            if p.at + p.len <= all.len() { blocks[i].bytes.push_bytes(all.view_range(p.at, p.at + p.len)) }
+        }
+    }
+    if d.log > 0 { let _ = read_log(std.sys.Fs.read(s.log_path(d))?, mut blocks, mut by_page) }
+    blocks
+}
+
+priv fn Shelf.pack_day(mut s: Shelf, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = s.days[i].clone()
+    if d.log == 0 { return }
+    let bytes = pack_blocks(s.blocks(d)?, d.gen + 1)
+    let path = s.pack_path(d.day)
+    std.sys.Fs.write_durable(path, bytes, .Ordered)?
+    // From here on the log is in the packed file. If it stays behind, the next start removes it.
+    std.sys.Fs.remove(s.log_path(d)) ?? ()
+    s.days[i] = Day { day: d.day, gen: d.gen + 1, packed: bytes.len() }
+}
+
+priv fn Shelf.drop_day(mut s: Shelf, i: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let d = s.days[i].clone()
+    if d.packed > 0 { std.sys.Fs.remove(s.pack_path(d.day))? }
+    if d.log > 0 { std.sys.Fs.remove(s.log_path(d))? }
+    let _ = try s.days.remove(i)
+}
+
+priv fn Shelf.read(s: Shelf, day: i64, page: str, like_this: Option<Pattern>) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for d in s.days {
+        if d.day != day { continue }
+        if d.packed > 0 {
+            let path = s.pack_path(day)
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close(move fd) ?? ()
+            for p in read_index(path)? { if is_page(p.sum.page, page, like_this) { out.push_bytes(std.sys.Fs.read_exact_at(fd, p.at, p.len)?) } }
+        }
+        if d.log > 0 {
+            let blocks: Vec<Block> = []
+            let by_page: Map<str, u64> = Map.new()
+            let _ = read_log(std.sys.Fs.read(s.log_path(d))?, mut blocks, mut by_page)
+            for b in blocks { if is_page(b.sum.page, page, like_this) { out.push_bytes(b.bytes) } }
+        }
+    }
+    out
+}
+
+/// A pattern may also be about the address as it is with a slash at the end.
+priv fn is_page(p: str, page: str, like_this: Option<Pattern>) -> bool { if like_this is .Some(x) { x.found(p) || x.found("$p/") } else { p == page } }
+
+priv fn Shelf.pages(s: Shelf, day: i64) -> Vec<PageHeat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let blocks: Vec<Block> = []
+    let by_page: Map<str, u64> = Map.new()
+    for d in s.days {
+        if d.day != day { continue }
+        if d.packed > 0 { for p in read_index(s.pack_path(day))? {
+            let i = block_of(p.sum.page, mut blocks, mut by_page)
+            blocks[i].sum = p.sum.clone()
+        } }
+        if d.log > 0 { let _ = read_log(std.sys.Fs.read(s.log_path(d))?, mut blocks, mut by_page) }
+    }
+    [b.sum.clone() for b in blocks]
+}
+
+/// What waits in memory.
+priv struct Waiting { pieces: Vec<Drip> = [], size: u64 = 0 }
+
+priv fn Waiting.add(mut q: Waiting, w: Warm, day: i64) {
+    let i = q.pieces.len()
+    for k in 0..q.pieces.len() { if q.pieces[k].day == day { i = k } }
+    if i == q.pieces.len() { q.pieces.push(Drip { day }) }
+    let had = q.pieces[i].bytes.len()
+    q.pieces[i].add(w)
+    q.size += q.pieces[i].bytes.len() - had
+}
+
+pub layer Heat.Disk(move dir: str): Heat needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The intake only ever waits for the first of these two, which nobody holds while a file is read or written.
+    let waiting: Shared<Mutex<Waiting>> = empty_hands()
+    let shelf: Shared<Mutex<Shelf>> = open_shelf(dir)?
+
+    fn add(list: [Warm], now: i64, past: bool) {
+        if list.len() == 0 { return }
+        std.sync.Shared.with_mutex(waiting, { mut q => for w in list {
+            let day = day_of(w.at)
+            if q.size < WAITING_BYTES && day >= 0 && (past || day >= day_of(now) - LATE_DAYS) { q.add(w, day) }
+        } })
+    }
+    fn sync() fails { std.sys.IoError } {
+        let done: Result<(), std.sys.IoError> = std.sync.Shared.with_mutex(shelf, { mut s =>
+            let size: u64 = 0
+            for (_, b) in s.ready { size += b.len() }
+            // If the disk doesn't take it, it goes on waiting, as long as there is room.
+            if size < WAITING_BYTES { for p in std.sync.Shared.with_mutex(waiting, { mut q => std.mem.replace(mut q, Waiting {}) }).pieces {
+                let piece: Vec<u8> = Vec.with_capacity(p.bytes.len() + 8)
+                piece.push_u32_le(p.bytes.len().to_u32())
+                piece.push_u32_le(std.hash.crc32c(p.bytes))
+                piece.push_bytes(p.bytes)
+                s.ready.push((p.day, move piece))
+            } }
+            try s.write()
+        })
+        done?
+    }
+    fn days(from: i64, to: i64) -> Vec<i64> { std.sync.Shared.with_mutex(shelf, { s => [d.day for d in s.days if d.day >= from && d.day <= to] }) }
+    fn pages(day: i64) -> Vec<PageHeat> fails { std.sys.IoError } {
+        let found: Result<Vec<PageHeat>, std.sys.IoError> = std.sync.Shared.with_mutex(shelf, { s => try s.pages(day) })
+        found?
+    }
+    fn read(day: i64, page: str, like_this: Option<Pattern>) -> Vec<u8> fails { std.sys.IoError } {
+        let found: Result<Vec<u8>, std.sys.IoError> = std.sync.Shared.with_mutex(shelf, { s => try s.read(day, page, like_this) })
+        found?
+    }
+    fn tidy(today: i64, first: i64) fails { std.sys.IoError } {
+        let done: Result<(), std.sys.IoError> = std.sync.Shared.with_mutex(shelf, { mut s => try {
+            while s.days.len() > 0 && s.days[0].day < first { s.drop_day(0)? }
+            for i in 0..s.days.len() { if s.days[i].day < today { s.pack_day(i)? } }
+        } })
+        done?
+    }
+}

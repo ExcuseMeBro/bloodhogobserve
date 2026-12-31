@@ -1,0 +1,329 @@
+/// The page Heatmaps, what it draws, and PostHog's address for the same.
+namespace bloodstat
+
+/// Adds up numbers under a key.
+priv fn count_at(mut m: Map<u64, u64>, key: u64, n: u64) { m.insert(key, (m.get_cloned(key) ?? 0) + n) }
+
+/// Whether this is new. There is a limit to how many are told apart, whatever people send.
+priv fn is_new(mut seen: Set<u64>, key: u64, who: u32) -> bool {
+    let k = std.hash.mix64(std.hash.mix64(key) ^ who.to_u64())
+    if seen.contains(k) { return false }
+    if seen.len() < 3_000_000 { let _ = seen.insert(k) }
+    true
+}
+
+const MAX_CELLS: u64 = 400_000
+
+/// The heat of one page of one day. What can't be read is left out of the picture.
+priv fn heat_on(day: i64, page: str, like_this: Option<Pattern>) -> Vec<u8> needs { Heat } {
+    let bytes: Option<Vec<u8>> = try Heat.read(day, page, like_this)
+    bytes ?? []
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// PostHog's address
+
+/// PostHog divides all numbers by 16 when they come in. Here that happens when somebody asks.
+priv fn sixteenth(n: u64) -> u64 { (n + 8) / 16 }
+
+/// A pattern as PostHog reads it: about the whole address, and a loose star means anything.
+priv fn whole_pattern(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    if !s.starts_with("^") { out.push_byte('^') }
+    let before: u8 = '.'
+    for b in std.bytes.of_str(s) {
+        if b == '*' && before != '.' && before != ']' && before != ')' { out.push_str(".+") } else { out.push_byte(b) }
+        before = b
+    }
+    if !s.ends_with("$$") { out.push_byte('$') }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+/// `GET /api/heatmap/`: how often every place on a page was clicked, or how far people scrolled.
+@overflow(wrap)
+pub fn heat_answer(ask: Ask) -> http.Response needs { Heat } {
+    let kind = HEAT_KINDS.len()
+    let name = ask.get("type")
+    for i in 0..HEAT_KINDS.len() { if HEAT_KINDS[i] == (if name.len() == 0 { "click" } else { name }) { kind = i } }
+    let numbers: Vec<u64> = []
+    for (key, usual) in [("viewport_width_min", 0u64), ("viewport_width_max", 1_000_000u64), ("limit", 500u64), ("offset", 0u64)] {
+        let t = ask.get(key)
+        let n: Option<u64> = try std.num.parse_u64(t)
+        numbers.push(if t.len() == 0 { usual } else if n is .Some(x) { std.num.min(x, 1_000_000) } else { return wrong_input("$key has to be a number, and is '$t'.") })
+    }
+    let days: Vec<i64> = []
+    for (key, usual) in [("date_from", "-7d"), ("date_to", "-0d")] {
+        let t = if ask.get(key).len() == 0 { usual } else { ask.get(key) }
+        days.push(if t == "all" { 0 } else if moment(t, ask.now) is .Some(ms) { day_of(ms) } else { return wrong_input("I can't read '$t' as a day. Write it as 2026-12-31 or -7d.") })
+    }
+    let by = ask.get("aggregation")
+    if by.len() > 0 && by != "total_count" && by != "unique_visitors" { return wrong_input("aggregation is total_count or unique_visitors.") }
+    let once = by == "unique_visitors"
+    let zero = ask.get("hide_zero_coordinates") == "false"
+    // Without an address it is about all pages. With both, the pattern counts, as in PostHog.
+    let exact = ask.get("url_exact")
+    let like_this = ask.get("url_pattern")
+    let pattern: Option<Pattern> = .None
+    if exact.len() == 0 || (like_this.len() > 0 && like_this != exact) {
+        pattern = Pattern.read(if like_this.len() == 0 { "" } else { whole_pattern(like_this) })
+        if pattern is .None { return wrong_input("Enter a valid URL pattern.") }
+    }
+    let page = heat_page(exact)
+    Heat.sync() ?? ()
+
+    let cells: Map<u64, u64> = Map.new()
+    let seen: Set<u64> = Set.new()
+    let heights: Vec<u64> = Vec.filled(1300, 0)
+    let depths: Vec<u64> = Vec.filled(10_300, 0)
+    let all: u64 = 0
+    let below: u64 = 0
+    for day in Heat.days(days[0], days[1]) {
+        let bytes = heat_on(day, page, pattern)
+        let h = Hand {}
+        while h.next(bytes) {
+            let width = sixteenth(h.width)
+            if h.touch.kind != kind || width < sixteenth(numbers[0]) || width > sixteenth(numbers[1]) { continue }
+            let y = sixteenth(h.touch.y)
+            let height = sixteenth(h.height)
+            if kind == SCROLLED {
+                let depth = std.num.min((y + height) * 16 / 100, depths.len() - 1)
+                if !once || is_new(mut seen, depth, h.who) { depths[depth] += 1 }
+            } else {
+                let x = sixteenth(h.touch.x)
+                if x == 0 && y == 0 && !zero { continue }
+                let key = (if h.touch.fixed { 1u64 << 40 } else { 0 }) | (x * 100 + width / 2) / std.num.max(width, 1) << 20 | y
+                if !h.touch.fixed {
+                    all += 1
+                    if y > height { below += 1 }
+                }
+                heights[std.num.min(height, 1299)] += 1
+                if (!once || is_new(mut seen, key, h.who)) && (cells.len() < MAX_CELLS || cells.contains(key)) { count_at(mut cells, key, 1) }
+            }
+        }
+    }
+    if kind == SCROLLED {
+        let left: u64 = 0
+        for n in depths { left += n }
+        let out: Vec<str> = []
+        for i in 0..depths.len() { if depths[i] > 0 {
+            out.push("{\"cumulative_count\":$left,\"bucket_count\":${depths[i]},\"scroll_depth_bucket\":${i * 100}}")
+            left -= depths[i]
+        } }
+        return as_json(200, "{\"results\":[${std.text.join(out, ",")}]}")
+    }
+    let rows = most_first(move cells, MAX_CELLS)
+    let from = std.num.min(numbers[3], rows.len())
+    let to = if numbers[2] == 0 { rows.len() } else { std.num.min(from + numbers[2], rows.len()) }
+    let out = "{\"results\":["
+    for i in from..to {
+        let (key, n) = rows[i]
+        out.push("${if i > from { "," } else { "" }}{\"count\":$n,\"pointer_y\":${(key & 0xfffff) * 16},\"pointer_relative_x\":${show_num((key >> 20 & 0xfffff).to_f64() / 100.0)},\"pointer_target_fixed\":${key >> 40 != 0}}")
+    }
+    // The middle one of all screens, by height.
+    let half: u64 = 0
+    let total: u64 = 0
+    for n in heights { total += n }
+    let middle: u64 = 0
+    for i in 0..heights.len() { if half * 2 < total {
+        half += heights[i]
+        middle = i * 16
+    } }
+    out.push("],\"fold\":{\"total_count\":$all,\"below_fold_count\":$below,\"pct_below_fold\":${show_num(if all == 0 { 0.0 } else { (below.to_f64() * 1000.0 / all.to_f64()).round() / 10.0 })},\"median_viewport_height\":${if total == 0 { "null" } else { "$middle" }}},\"has_more\":${to < rows.len()}}")
+    as_json(200, out)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// The page
+
+/// In the order of HEAT_KINDS.
+const HEAT_NAMES: [(str, str); 4] = [("clicks", "Clicks"), ("rage", "Rage clicks"), ("movement", "Movement"), ("scrolling", "Scrolling")]
+const HEAT_SCREENS: [(str, str); 2] = [("computer", "Computers"), ("phone", "Phones")]
+const HEAT_SPANS: [(str, str); 4] = [("7d", "7 days"), ("30d", "30 days"), ("90d", "90 days"), ("all", "All")]
+
+/// What somebody chose on the page.
+priv struct Choice { kind: str, screen: str, range: str, page: str, index: u64 = 0, from: i64 = 0 }
+
+priv fn choice_of(ask: Ask) -> Choice {
+    let c = Choice { kind: ask.get("kind"), screen: ask.get("screen"), range: ask.get("range"), page: ask.get("page") }
+    let days: i64 = match c.range { "7d" => 7, "90d" => 90, "all" => 0, _ => 30 }
+    if days == 30 { c.range = "30d" }
+    if days > 0 { c.from = day_of(ask.now) - days + 1 }
+    for i in 0..HEAT_NAMES.len() { if HEAT_NAMES[i].0 == c.kind { c.index = i } }
+    c.kind = HEAT_NAMES[c.index].0.clone()
+    if c.screen != "phone" && c.screen != "computer" { c.screen = "" }
+    c
+}
+
+priv fn Choice.query(c: Choice) -> str { "kind=${c.kind}&amp;screen=${c.screen}&amp;range=${c.range}&amp;page=${encode(c.page)}" }
+
+/// Links to the same page with another choice. `what` says which one these are: the kind, the screen or the days.
+priv fn Choice.links(c: Choice, names: [(str, str)], what: u64) -> str {
+    let out = "<div class=\"ranges\">"
+    for (id, name) in names {
+        let to = c.clone()
+        let here = id == (if what == 0 { c.kind } else if what == 1 { c.screen } else { c.range })
+        if what == 0 { to.kind = id.clone() } else if what == 1 { to.screen = id.clone() } else { to.range = id.clone() }
+        out.push("<a href=\"/heatmaps?${to.query()}\"${if here { " aria-current=\"true\"" } else { "" }}>$name</a>")
+    }
+    out.push("</div>")
+    out
+}
+
+/// A page the way people name it. The website is only there if there are several.
+priv fn page_label(page: str, host: bool) -> str {
+    let hash = std.bytes.find_byte(page, 0, page.len(), '#')
+    let path = "${url_path(page)}${page[hash..]}"
+    if host { "${esc(path)} <span class=\"soft\">${esc(url_domain(page).to_owned())}</span>" } else { esc(path) }
+}
+
+@overflow(wrap)
+pub fn heatmaps_page(ask: Ask) -> http.Response needs { Store, Heat } {
+    let c = choice_of(ask)
+    Heat.sync() ?? ()
+    // All days together.
+    let sums: Vec<PageHeat> = []
+    let by_page: Map<str, u64> = Map.new()
+    for day in Heat.days(c.from, std.i64.MAX) {
+        let found: Option<Vec<PageHeat>> = try Heat.pages(day)
+        for p in found ?? [] {
+            let i = by_page.get_cloned(p.page) ?? sums.len()
+            if i == sums.len() {
+                by_page.insert(p.page.clone(), i)
+                sums.push(PageHeat { page: p.page.clone() })
+            }
+            for k in 0..10u64 { sums[i].counts[k] += p.counts[k] }
+        }
+    }
+    let on: [u64; 2] = [0, 0]
+    for p in sums { for k in 0..10u64 { on[k / 5] += p.counts[k] } }
+    if c.screen.len() == 0 { c.screen = if on[0] > on[1] { "phone" } else { "computer" } }
+    let at = c.index + (if c.screen == "phone" { 0 } else { 5 })
+    let counts: Map<u64, u64> = Map.new()
+    for i in 0..sums.len() { if sums[i].counts[at] > 0 { counts.insert(i, sums[i].counts[at]) } }
+    let order = most_first(move counts, 100)
+    if c.page.len() == 0 && sums.len() > 0 { c.page = sums[if order.len() > 0 { order[0].0 } else { 0 }].page.clone() }
+
+    let top = "<div class=\"top\"><h1>Heatmaps</h1>${c.links(HEAT_SPANS, 2)}</div>"
+    if sums.len() == 0 {
+        let body = if c.range == "all" { "<div class=\"stack\" style=\"max-width:620px\"><p>Nobody has clicked yet. With posthog-js on your site, clicks, movement and scrolling come in by themselves.</p><p><a class=\"button\" href=\"/setup\">Set up</a></p></div>" } else { "<p class=\"soft\">Nobody clicked in this period</p>" }
+        return page("Heatmaps", "/heatmaps", "$top$body")
+    }
+    let several = false
+    for p in sums { if url_domain(p.page) != url_domain(sums[0].page) { several = true } }
+    let list = "<ol class=\"rows\">"
+    let shown = false
+    for (i, n) in order {
+        let p = sums[i]
+        let here = p.page == c.page
+        shown = shown || here
+        let label = page_label(p.page, several)
+        list.push("<li><a href=\"/heatmaps?${Choice { page: p.page.clone(), ..c.clone() }.query()}\"${if here { " aria-current=\"true\"" } else { "" }} title=\"${esc(p.page)}\" style=\"--w:${one_decimal(n.to_f64() / order[0].1.to_f64() * 100.0)}%\"><span>${if here { "<b>$label</b>" } else { label }}</span><b>${short(n.to_f64())}</b></a></li>")
+    }
+    if !shown { list.push("<li><div class=\"row\"><span><b>${page_label(c.page, several)}</b></span><b>0</b></div></li>") }
+    list.push("</ol>")
+    page("Heatmaps", "/heatmaps", "$top<div class=\"split heats\"><div class=\"pages\">$list</div><div><div class=\"line\">${c.links(HEAT_NAMES, 0)}${c.links(HEAT_SCREENS, 1)}</div><p class=\"sum\" data-sum>&nbsp;</p><div class=\"heat\" data-kind=\"${c.kind}\" data-from=\"/heatmaps/places?${c.query()}\"><div class=\"sheet\"><div class=\"page\"></div><canvas></canvas></div></div></div></div><script type=\"module\" src=\"/_/$ASSETS/heat.js\"></script>")
+}
+
+/// A recording to take the page from, and the moment in it.
+priv struct Shot { id: str, window: str, at: i64, width: u64, height: u64 }
+
+priv fn Shot.json(s: Shot) -> str { "{\"id\":${js(s.id)},\"window\":${js(s.window)},\"at\":${s.at},\"width\":${s.width},\"height\":${s.height}}" }
+
+/// The newest moments at which this page was on a screen of about this width.
+priv fn shots_of(page: str, width: u64, phone: bool, now: i64) -> Vec<Shot> needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let path = url_path(page).to_owned()
+    let filter = "properties.$$pathname IN (${quote(path)}, ${quote("$path/")}) AND $$session_id IS NOT NULL"
+    let out = shots_in(filter, page, width, phone, now)
+    if out.len() > 0 { return out }
+    // Only some visits may be recorded.
+    let ids: Vec<str> = []
+    for r in Replays.all() { if ids.len() < 500 { ids.push(quote(r.session)) } }
+    if ids.len() == 0 { [] } else { shots_in("$filter AND $$session_id IN (${std.text.join(ids, ",")})", page, width, phone, now) }
+}
+
+@overflow(wrap)
+priv fn shots_in(filter: str, page: str, width: u64, phone: bool, now: i64) -> Vec<Shot> needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT $$session_id, toUnixTimestamp64Milli(timestamp), event, properties.$$current_url, properties.$$viewport_width, properties.$$viewport_height, properties.$$window_id FROM events WHERE $filter ORDER BY timestamp DESC LIMIT 2000", now)
+    let near: Vec<Shot> = []
+    let far: Vec<Shot> = []
+    let known: Set<str> = Set.new()
+    for i in 0..a.rows.len() {
+        let id = cell(a, i, 0).show()
+        if near.len() >= 3 { break }
+        if known.contains(id) || heat_page(cell(a, i, 3).show()) != page { continue }
+        let w = pixels(count_in(a, i, 4), 20_000.0) ?? 0
+        if w == 0 || (w < PHONE_WIDTH) != phone { continue }
+        let .Some(r) = Replays.find(id) else { continue }
+        let at = round_off(count_in(a, i, 1), FAR)
+        if at < r.start - 1000 || at > r.end + 1000 { continue }
+        let _ = known.insert(id.clone())
+        // Just after a page view, the page may still be loading. At any other event it is there.
+        if cell(a, i, 2).show() == "$$pageview" { at += 1500 }
+        let s = Shot { id, window: cell(a, i, 6).show(), at: std.num.min(at, r.end), width: w, height: pixels(count_in(a, i, 5), 20_000.0) ?? 0 }
+        if (if w > width { w - width } else { width - w }) * 100 <= width * 15 { near.push(move s) } else if far.len() < 3 { far.push(move s) }
+    }
+    for s in far { near.push(s.clone()) }
+    near
+}
+
+/// What the page draws: every place with its number, and where to get the website behind it.
+@overflow(wrap)
+pub fn heat_places(ask: Ask) -> http.Response needs { Store, People, Desk, Heat, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let c = choice_of(ask)
+    let phone = c.screen == "phone"
+    let cells: Map<u64, u64> = Map.new()
+    // How often every size of screen was there, and its number in the list.
+    let sizes: Map<u64, u64> = Map.new()
+    let numbers: Map<u64, u64> = Map.new()
+    let list: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+    let people: u64 = 0
+    let all: u64 = 0
+    for day in Heat.days(c.from, std.i64.MAX) {
+        let bytes = heat_on(day, c.page, .None)
+        let h = Hand {}
+        while h.next(bytes) {
+            if h.touch.kind != c.index || (h.width < PHONE_WIDTH) != phone { continue }
+            all += 1
+            if is_new(mut seen, 0, h.who) { people += 1 }
+            let screen = h.width << 20 | h.height
+            let nr = numbers.get_cloned(screen) ?? list.len()
+            if nr == list.len() {
+                // More sizes than there are screens in the world.
+                if nr >= 10_000 { continue }
+                numbers.insert(screen, nr)
+                list.push("[${h.width},${h.height}]")
+            }
+            count_at(mut sizes, screen, 1)
+            // Something at the bottom of the screen is counted from there, because screens differ in height.
+            let low = h.touch.fixed && h.touch.y * 2 > h.height && h.touch.y <= h.height
+            let y = if c.index == SCROLLED { h.touch.y + h.height } else if low { h.height - h.touch.y } else { h.touch.y }
+            let key = (if low { 2u64 } else if h.touch.fixed { 1u64 } else { 0u64 }) << 60 | nr << 40 | h.touch.x / 4 << 20 | std.num.min(y / 4, 0xfffff)
+            if cells.len() < MAX_CELLS || cells.contains(key) { count_at(mut cells, key, 1) }
+        }
+    }
+    let size: u64 = if phone { 402 << 20 | 780 } else { 1440 << 20 | 860 }
+    for (k, _) in most_first(move sizes, 1) { size = k }
+    let rows = most_first(move cells, 20_000)
+    let shots = shots_of(c.page, size >> 20, phone, ask.now)
+    let out = "{\"all\":$all,\"people\":$people,\"width\":${size >> 20},\"height\":${size & 0xfffff},\"record\":${Desk.read().record},\"shots\":[${std.text.join([s.json() for s in shots], ",")}],\"shop\":${if shots.len() == 0 { shop_json(c.page) } else { "null" }},\"sizes\":[${std.text.join(list, ",")}],\"places\":["
+    for i in 0..rows.len() {
+        let (k, n) = rows[i]
+        out.push("${if i > 0 { "," } else { "" }}${(k >> 40) & 0xfffff},${(k >> 20 & 0xfffff) * 4 + 2},${(k & 0xfffff) * 4 + 2},${k >> 60},$n")
+    }
+    out.push("]}")
+    http.Response.text(200, out).with_content_type("application/json").with_added_header("Cache-Control", "no-store")
+}
+
+test "addresses" {
+    assert heat_page("https://a.example") == "https://a.example/"
+    assert heat_page("https://a.example/?utm_source=x#top") == "https://a.example/"
+    assert heat_page("https://a.example/shop/?q=1") == "https://a.example/shop"
+    assert heat_page("http://a.example:81/x.html?q=1#/garlic/?sort=2") == "http://a.example:81/x.html#/garlic"
+    for x in ["", "a", "://", "https://", "https:///", "/shop", "é://", "https://a.example/${"x".repeat(600)}"] { assert heat_page(x) == "" }
+    assert heat_page("https://é.example/é?é#/é") == "https://é.example/é#/é"
+    assert heat_page_at("https://a.example/new?x=1#/b", "/old", false) == "https://a.example/old"
+    assert heat_page_at("https://a.example/new?x=1#/b", "/new", true) == "https://a.example/new#/b"
+    assert heat_page_at("a.example", "/new", true) == "" && heat_page_at("https://a.example/", "new", true) == ""
+    assert whole_pattern("https://a.example/*") == "^https://a.example/.+$$" && whole_pattern("^a.*$$") == "^a.*$$"
+}

@@ -1,4 +1,5 @@
-"""Kills the server while events pour in, starts it again, and checks that every event it said yes to is there, once:
+"""Kills the server while events pour in, starts it again, and checks that every event it said yes to is there, once. The same goes
+for the places that people clicked, except for those of the last second:
 python3 bench/crash.py ./bloodstat [times]"""
 import http.client, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
 port, folder, times = int(os.environ.get('PORT', 7873)), tempfile.mkdtemp(), int((sys.argv[2:] or [5])[0])
@@ -10,22 +11,26 @@ def start():
             if p.poll() is not None: sys.exit('It does not start again: ' + open(folder + '/out').read())
             time.sleep(.02)
 def sql(q): c = http.client.HTTPConnection('127.0.0.1', port); c.request('POST', '/api/projects/1/query/', json.dumps({'query': q}), {'Authorization': 'Bearer key_crash'}); return json.loads(c.getresponse().read())['results']
-sent, yes, lock = 0, 0, threading.Lock(); accepted = []
+sent, yes, lock = 0, 0, threading.Lock(); accepted, clicks, clicked = [], 0, []
 def send(stop, token):
-    global sent, yes; c = http.client.HTTPConnection('127.0.0.1', port)
+    global sent, yes, clicks; c = http.client.HTTPConnection('127.0.0.1', port)
     while not stop.is_set():
         batch = str(uuid.uuid4()); events = [{'uuid': str(uuid.uuid4()), 'event': 'e', 'distinct_id': f'p{random.randrange(500)}', 'properties': {'batch': batch, '$session_id': str(uuid.uuid4()), 'n': i, 'text': 'x' * random.randrange(200)}} for i in range(400)]
-        with lock: sent += len(events)
+        with lock: sent += len(events); clicks += 1; spot = clicks
+        heat = {'uuid': str(uuid.uuid4()), 'event': '$$heatmap', 'distinct_id': 'p', 'properties': {'$viewport_width': 1600, '$viewport_height': 800, '$heatmap_data': {'https://a.example/': [{'x': 160, 'y': spot * 16, 'target_fixed': False, 'type': 'click'}]}}}
         try:
-            c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events}))
+            c.request('POST', '/batch/', json.dumps({'api_key': token, 'batch': events + [heat]}))
             if c.getresponse().read() and True:
-                with lock: yes += len(events); accepted.append(batch)
+                with lock: yes += len(events); accepted.append(batch); clicked.append((time.time(), spot))
         except (OSError, http.client.HTTPException): return
 for round in range(times):
     p = start(); token = re.search(r'phc_\w+', open(folder + '/out').read())[0]; stop = threading.Event()
     crew = [threading.Thread(target=send, args=(stop, token)) for _ in range(6)]; [t.start() for t in crew]
-    time.sleep(random.uniform(.8, 2.2)); p.send_signal(signal.SIGKILL); p.wait(); stop.set(); [t.join() for t in crew]
+    time.sleep(random.uniform(1.4, 2.8)); killed = time.time(); p.send_signal(signal.SIGKILL); p.wait(); stop.set(); [t.join() for t in crew]
+    clicked[:] = [(0, spot) for at, spot in clicked if at < killed - 1.1]
 p = start(); (n, ids), = sql('SELECT count(), uniq(uuid) FROM events'); found = dict(sql('SELECT properties.batch, count() FROM events GROUP BY 1 LIMIT 1000000'))
+c = http.client.HTTPConnection('127.0.0.1', port); c.request('GET', '/api/heatmap/?limit=0&date_from=-1d', headers={'Authorization': 'Bearer key_crash'}); heat = {r['pointer_y'] // 16: r['count'] for r in json.loads(c.getresponse().read())['results']}
+gone = [s for _, s in clicked if s not in heat]; double = [s for s, n in heat.items() if n != 1]
 lost = [b for b in accepted if found.get(b) != 400]; torn = [b for b, k in found.items() if k != 400]
-print(f'{times} crashes. {sent:,} events sent, {yes:,} accepted, {n:,} found. Accepted and lost: {len(lost)}. Counted twice: {n - ids}. Half a request: {len(torn)}.')
-p.terminate(); p.wait(); shutil.rmtree(folder); sys.exit(bool(lost or torn or n != ids))
+print(f'{times} crashes. {sent:,} events sent, {yes:,} accepted, {n:,} found. Accepted and lost: {len(lost)}. Counted twice: {n - ids}. Half a request: {len(torn)}. {len(clicked):,} clicks older than a second, {len(gone)} lost, {len(double)} counted twice.')
+p.terminate(); p.wait(); shutil.rmtree(folder); sys.exit(bool(lost or torn or n != ids or gone or double))

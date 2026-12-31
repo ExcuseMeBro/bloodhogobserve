@@ -13,6 +13,8 @@ const files = [
   ['app.css', 'text/css; charset=utf-8', await small('app.css', { format: undefined, external: ['*.woff2'] })],
   ['app.js', 'text/javascript; charset=utf-8', await small('app.js')],
   ['player.js', 'text/javascript; charset=utf-8', await small('player.js', { format: 'esm' })],
+  ['heat.js', 'text/javascript; charset=utf-8', await small('heat.js', { format: 'esm', external: ['./player.js'] })],
+  ['shop.html', 'text/html; charset=utf-8', fs.readFileSync(web('shop.html'))],
   ['icon.svg', 'image/svg+xml', fs.readFileSync(web('icon.svg'))],
   ['gabarito.woff2', 'font/woff2', fs.readFileSync(web('gabarito.woff2')), false],
 ];

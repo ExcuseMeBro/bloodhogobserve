@@ -6,7 +6,7 @@ priv fn wordmark() -> str { "<svg viewBox=\"3 -69 433 71\" role=\"img\" aria-lab
 priv fn page(title: str, here: str, body: str) -> http.Response needs { Store } {
     let t = Store.totals()
     let nav = ""
-    for (to, name) in [("/", "Overview"), ("/events", "Events"), ("/people", "People"), ("/replays", "Replays"), ("/errors", "Errors"), ("/sql", "SQL"), ("/setup", "Set up")] {
+    for (to, name) in [("/", "Overview"), ("/events", "Events"), ("/people", "People"), ("/replays", "Replays"), ("/heatmaps", "Heatmaps"), ("/errors", "Errors"), ("/sql", "SQL"), ("/setup", "Set up")] {
         nav.push("<a class=\"to\" href=\"$to\"${if to == here { " aria-current=\"page\"" } else { "" }}>$name</a>")
     }
     let size = if t.bytes >= 1_000_000_000 { "${one_decimal(t.bytes.to_f64() / 1_000_000_000.0)} GB" } else { "${with_commas((t.bytes + 999_999) / 1_000_000)} MB" }
@@ -35,7 +35,7 @@ pub fn login_page(wrong: bool) -> http.Response {
     whole("Sign in", "<div class=\"gate\"><form method=\"post\"><div class=\"mark\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</div><label for=\"key\">Your key. The server printed it when it started, and it is in <code>settings.json</code>.</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" autofocus required>${if wrong { "<p class=\"wrong\">That isn't the key.</p>" } else { "" }}<button>Sign in</button></form></div>")
 }
 
-pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, Heat, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match ask.path {
         "/" => overview(ask)
         "/events" => events_page(ask)
@@ -45,6 +45,8 @@ pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, 
         "/replays" => replays_page(ask)
         "/replay" => replay_page(ask)
         "/replay/file" => replay_file(ask)
+        "/heatmaps" => heatmaps_page(ask)
+        "/heatmaps/places" => heat_places(ask)
         "/errors" => errors_page(ask)
         "/error" => if ask.post { settle_error(req, ask) } else { error_page(ask) }
         "/event" => event_page(ask)

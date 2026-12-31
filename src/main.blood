@@ -15,7 +15,7 @@ const HELP: str = "Bloodstat counts what people do in your app. It takes events 
   --data DIR      another folder                      (or BLOODSTAT_DATA)
   --port N        another port than 7777              (or PORT)
   --public        accept connections from outside, not only from this computer
-  --keep DAYS     delete events and recordings that are older
+  --keep DAYS     delete events, recordings and heat that are older
   --events N      how many events the demo makes, 300000 if you leave it out
   --days N        over how many days the demo spreads them, 60 if you leave it out
   --print         write the events of the demo to the terminal, instead of starting a server
@@ -149,7 +149,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let is_demo = o.verb == "demo"
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()) } {
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()) } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
         }
@@ -158,6 +158,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
             let end = now_ms()
             provide { Visitors.Here(end) } { make_demo(o.events, o.days, end, 42) }
             Store.flush()?
+            make_heat(o.events, o.days, end)?
         }
         let addr = if o.public_ { http.ANY_ADDR } else { http.LOOPBACK }
         let listener = http.listen_on(addr, o.port.to_u16())?
@@ -190,23 +191,26 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
             let _ = crew.join_ok()
         }
         Store.sync()?
+        Heat.sync()?
         std.sys.Stdio.eprintln("Stopped. Everything is saved.")
     }
 }
 
-priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, People, Desk, Replays, Heat, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     provide { Front } {
         let _: Option<()> = try http.serve_on(listener, how, { _ => if stop.load(.Relaxed) { .Stop } else { .Continue } })
     }
 }
 
 /// Work that has to be done now and then: putting events on the disk for good, and deleting old ones.
-priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Store, Replays, std.sys.Clock, std.tasks.Tasks } {
+priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Store, Replays, Heat, std.sys.Clock, std.tasks.Tasks } {
     let n: u64 = 0
     while !stop.load(.Relaxed) {
         std.tasks.sleep(std.time.millis(1000)) ?? return
         Store.sync() ?? ()
         Store.rest() ?? ()
+        Heat.sync() ?? ()
+        if n % 3600 == 0 { Heat.tidy(day_of(now_ms()), if keep > 0 { day_of(now_ms()) - keep.to_i64() } else { 0 }) ?? () }
         if keep > 0 && n % 3600 == 0 {
             // Parts are deleted as a whole, so with --keep none may have more than a day.
             if n % 86_400 == 0 { Store.flush() ?? () }
@@ -258,7 +262,7 @@ priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails {
     if o.rest.len() == 0 { fail Usage { why: "Name a file to import" } }
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()) } {
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Heat.Disk(o.data.clone()) } {
         // An import can be broken off and started again, so what is here already is known.
         Store.remember()?
         for path in o.rest {
@@ -266,6 +270,7 @@ priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails {
             std.sys.Stdio.eprintln("$path: ${with_commas(n.events)} events added${if n.twice > 0 { ", ${with_commas(n.twice)} were here already" } else { "" }}${if n.bad > 0 { ", ${if n.bad == 1 { "1 line" } else { "${with_commas(n.bad)} lines" }} I couldn't read" } else { "" }}")
         }
         Store.flush()?
+        Heat.tidy(std.i64.MAX, 0)?
     }
 }
 
@@ -278,7 +283,7 @@ priv struct Imported {
     at: u64 = 0
 }
 
-priv fn import_file(path: str) -> Imported needs { Store, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn import_file(path: str) -> Imported needs { Store, Heat, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, std.sys.Stdio } fails { std.sys.IoError } {
     let done = Imported {}
     let data = std.bytes.Bytes.with_capacity(READ_AT_ONCE)
     let more = true
@@ -353,7 +358,7 @@ priv fn id_in(e: std.json.Cursor, at: u64, i: u64) -> Option<str> fails { std.js
 }
 
 /// Adds the events on every whole line, and takes those lines away. There is no line end before `seen`.
-priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done: Imported) needs { Store, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done: Imported) needs { Store, Heat, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
     let a = Arrival { now: now_ms(), trusted: true, past: true, ids: true }
     let lines: Vec<(u64, u64)> = []
     let from: u64 = 0
@@ -373,6 +378,7 @@ priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done:
         if r is .Err(AddError.Upload(.NoId)) && with_ids(line, done.at + lines[i].0) is .Some(text) { r = try Store.add(text, a, false) }
         match r {
             .Ok(added) => {
+                Heat.add(added.heat, a.now, true)
                 let _ = counts[0].fetch_add(added.events, .Relaxed)
                 let _ = counts[1].fetch_add(added.twice, .Relaxed)
             }
@@ -382,6 +388,7 @@ priv fn import_lines(mut data: std.bytes.Bytes, seen: u64, last: bool, mut done:
         }
     })
     if full.with({ f => f.clone() }) is .Some(e) { fail e }
+    Heat.sync()?
     done.events += counts[0].load(.Relaxed)
     done.twice += counts[1].load(.Relaxed)
     done.bad += counts[2].load(.Relaxed)
@@ -399,7 +406,7 @@ test "options" {
 }
 
 test "a file from PostHog can be imported" {
-    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d") } {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Heat.Disk("/d") } {
         std.sys.write_text("/f", "{\"event\":\"a\",\"distinct_id\":\"x\",\"timestamp\":\"2026-01-01T00:00:00Z\"}\n\nnot json\n{\"batch\":[{\"event\":\"b\",\"distinct_id\":\"y\"},{\"event\":\"c\",\"distinct_id\":\"y\"}]}")?
         let n = import_file("/f")?
         assert n.events == 3 && n.twice == 0 && n.bad == 1 && Store.totals().events == 3

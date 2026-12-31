@@ -231,7 +231,14 @@ priv fn Shard.take(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want
     let rows = s.hot.rows()
     let added = s.hot.read(s.json, a, want_ids) catch { e => fail AddError.Upload(e) }
     if s.json.cap() > 4_000_000 { s.json = [] }
-    if added.events == 0 { return added }
+    if added.events == 0 {
+        // Heat leaves nothing behind in the table.
+        if added.heat.len() > 0 {
+            s.hot.undo(before)
+            t.sift(mut added, [])
+        }
+        return added
+    }
     let numbers: Vec<u64> = [number_of(s.hot, r) for r in rows..s.hot.rows()]
     let twice: Vec<u64> = t.recent.with({ mut r =>
         let twice: Vec<u64> = []
@@ -242,6 +249,7 @@ priv fn Shard.take(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want
     if twice.len() == numbers.len() {
         s.hot.undo(before)
         added.events = 0
+        t.sift(mut added, twice)
         return added
     }
     s.hot.leave_out([rows + k for k in twice])
@@ -254,10 +262,20 @@ priv fn Shard.take(mut s: Shard, t: Tables, i: u64, body: [u8], a: Arrival, want
     } }
     for j in added.joins { People.join(People.person(j.id), j.person, j.force) }
     added.events -= twice.len()
+    t.sift(mut added, twice)
     s.logged += record.len()
     s.dirty = true
     s.quiet = 0
     added
+}
+
+/// Leaves out the heat of events that were here before.
+priv fn Tables.sift(t: Tables, mut added: Added, twice: [u64]) {
+    if added.heat.len() == 0 { return }
+    let ids: Vec<u64> = []
+    t.recent.with({ mut r => for w in added.heat { if w.id != 0 && !ids.contains(w.id) && !r.again(w.id) { ids.push(w.id) } } })
+    let again = twice.to_vec()
+    added.heat.retain({ w => if w.id != 0 { ids.contains(w.id) } else { !again.contains(w.row) } })
 }
 
 /// Adds bytes to the end of a file. If that fails, the file is as it was: a piece of a write would hide what comes

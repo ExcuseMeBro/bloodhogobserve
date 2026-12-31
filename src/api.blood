@@ -19,13 +19,14 @@ priv fn js_moment(ms: i64) -> str { if ms == 0 { "null" } else { "\"${iso(ms)}\"
 priv fn js_time(v: Value) -> str { if v.num() is .Some(ms) { "\"${iso(ms.to_i64())}\"" } else { "null" } }
 
 /// Everything under /api/. `req` has shown the key already.
-pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, Heat, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let at: Vec<str> = []
     for s in ask.path.split("/") { if s.len() > 0 { at.push(s.clone()) } }
     let get = req.method() == .Get
     // Server SDKs with a key ask for all flags. There are none.
     if ask.path.contains("local_evaluation") || ask.path.starts_with("/flags/definitions") { return as_json(200, "{\"flags\":[],\"group_type_mapping\":{},\"cohorts\":{}}") }
     if at.len() == 3 && at[1] == "users" && at[2] == "@me" { return if get { as_json(200, "{\"uuid\":\"${uuid_of("owner")}\",\"distinct_id\":\"owner\",\"first_name\":\"Owner\",\"email\":null,\"is_staff\":false,\"team\":${project_json(ask)},\"organization\":{\"id\":\"${uuid_of("organization")}\",\"name\":\"Bloodstat\",\"teams\":[${project_json(ask)}]}}") } else { wrong_method() } }
+    if at.len() == 2 && at[1] == "heatmap" { return if get { heat_answer(ask) } else { wrong_method() } }
     if at.len() < 2 || !(at[1] == "projects" || at[1] == "environments") { return not_here() }
     if at.len() == 2 { return if get { as_json(200, "{\"count\":1,\"next\":null,\"previous\":null,\"results\":[${project_json(ask)}]}") } else { wrong_method() } }
     // There is one project here, whatever number an app has for it.
@@ -36,6 +37,7 @@ pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, P
         "events" => if !get { wrong_method() } else if id.len() > 0 { one_event(ask, id) } else { events_list(ask) }
         "persons" => if !get { wrong_method() } else { persons_answer(ask, id) }
         "session_recordings" => if !get { wrong_method() } else { recordings_answer(ask, id, at.len() > 5 && at[5] == "snapshots") }
+        "heatmaps" | "heatmap" if id.len() == 0 => if get { heat_answer(ask) } else { wrong_method() }
         "error_tracking" if id == "issues" => issues_answer(req, ask, if at.len() > 5 { issue_of(at[5]) } else { "" })
         "event_definitions" => if get { event_names(ask) } else { wrong_method() }
         "property_definitions" => if get { property_names(ask) } else { wrong_method() }

@@ -2,22 +2,22 @@
 /// Every event has the same properties, in the same order, as one from posthog-js.
 namespace bloodstat
 
-priv struct Dice { x: u64 }
+pub struct Dice { x: u64 }
 
 @overflow(wrap)
-priv fn Dice.roll(mut d: Dice) -> u64 {
+pub fn Dice.roll(mut d: Dice) -> u64 {
     d.x += 0x9e3779b97f4a7c15
     std.hash.mix64(d.x)
 }
 
 /// A number below `n`.
-priv fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
+pub fn Dice.below(mut d: Dice, n: u64) -> u64 { d.roll() % n }
 
 /// Whether something with this chance, in thousandths, happens.
-priv fn Dice.chance(mut d: Dice, per_mille: u64) -> bool { d.below(1000) < per_mille }
+pub fn Dice.chance(mut d: Dice, per_mille: u64) -> bool { d.below(1000) < per_mille }
 
 /// One of a few choices. Each has a weight.
-priv fn Dice.pick(mut d: Dice, weights: [u64]) -> u64 {
+pub fn Dice.pick(mut d: Dice, weights: [u64]) -> u64 {
     let sum: u64 = 0
     for w in weights { sum += w }
     let at = d.below(sum)
