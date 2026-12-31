@@ -14,6 +14,7 @@ const files = [
   ['app.js', 'text/javascript; charset=utf-8', await small('app.js')],
   ['player.js', 'text/javascript; charset=utf-8', await small('player.js', { format: 'esm' })],
   ['icon.svg', 'image/svg+xml', fs.readFileSync(web('icon.svg'))],
+  ['prices.txt', 'text/plain; charset=utf-8', fs.readFileSync(web('prices.txt'))],
   ['gabarito.woff2', 'font/woff2', fs.readFileSync(web('gabarito.woff2')), false],
 ];
 // What posthog-js loads by itself, by the name it asks for.

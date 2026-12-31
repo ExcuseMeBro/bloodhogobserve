@@ -6,7 +6,7 @@ namespace bloodstat
 pub struct Chart {
     pub title: str
     pub sql: str
-    /// `line`, `bars`, `number` or `table`.
+    /// `line`, `bars`, `number` or `table`, or `insight` if `sql` is a trend, a funnel or retention in JSON.
     pub kind: str = "table"
     /// Its number in the API. A new one gets it when it is saved.
     pub id: u64 = 0
@@ -14,6 +14,9 @@ pub struct Chart {
     pub made: i64 = 0
     pub changed: i64 = 0
 }
+
+/// Whether it asks the way PostHog's insights do, and not in SQL.
+pub fn Chart.is_insight(c: Chart) -> bool { c.sql.starts_with("{") }
 
 pub const KINDS: [str; 4] = ["line", "bars", "number", "table"]
 

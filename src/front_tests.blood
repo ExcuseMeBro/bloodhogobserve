@@ -298,7 +298,7 @@ test "the API of PostHog" {
         // SQL with values, in an older and a newer address
         let q = "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event, count() FROM events WHERE event = {e} GROUP BY event\",\"values\":{\"e\":\"paid\"}}}"
         assert body_of(http.call(.Post, "/api/environments/7/query/", me, q)).starts_with("{\"columns\":[\"event\",\"count()\"],\"results\":[[\"paid\",1]],\"types\":[[\"event\",\"String\"],[\"count()\",\"Float64\"]]")
-        assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"TrendsQuery\"}}")).contains("I only answer queries of the kind HogQLQuery")
+        assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"PathsQuery\"}}")).contains("I answer HogQLQuery, TrendsQuery, FunnelsQuery and RetentionQuery, and got PathsQuery")
         // A value is only ever a value: what looks like another name in it, or in quotes, stays text.
         for (sql, values, want) in [
             ("SELECT {a}, {b}", "{\"a\":\"{b}\",\"b\":\" OR '1\"}", "[[\"{b}\",\" OR '1\"]]")

@@ -68,6 +68,8 @@ pub struct Hot {
     /// Some column has more values than it can number. The request that did this has to go.
     pub over: bool = false
     priv by_key: Map<str, u32> = Map.new()
+    /// What AI models cost. It is only read when an app uses one.
+    pub prices: Option<Prices> = .None
 }
 
 /// How a table was before a request, to go back to.

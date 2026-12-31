@@ -91,6 +91,8 @@ priv struct Row {
     /// It is an error, and it says which one.
     failed: bool = false
     trouble: bool = false
+    /// It is about a call to an AI model.
+    thought: bool = false
     anon: Vec<u8> = []
     alias: Vec<u8> = []
 }
@@ -214,6 +216,7 @@ priv fn read_object(mut t: Hot, mut p: std.json.Pull, mut e: Envelope, a: Arriva
                 let _ = t.put(COL_EVENT, TAG_STR, cut(s, 200))
                 row.named = true
                 row.failed = std.bytes.eq(s, "$$exception")
+                row.thought = std.bytes.eq(s, "$$ai_generation") || std.bytes.eq(s, "$$ai_embedding")
             }
             .Person => {
                 open_row(mut t, mut row)
@@ -301,6 +304,7 @@ priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { Peo
     if !row.named { let _ = t.put(COL_EVENT, TAG_STR, "$$set") }
     if !row.timed { e.exact.push((r, a.now)) }
     // Older SDKs only send a type and a message, and some apps send nothing at all.
+    if row.thought { put_costs(mut t, r) }
     if row.failed && !row.trouble {
         let kind = t.text_at(r, "$$exception_type")
         put_issue(mut t, if kind.len() > 0 { kind } else { "Error" }, t.text_at(r, "$$exception_message"), "", std.hash.WyHash.new(9))

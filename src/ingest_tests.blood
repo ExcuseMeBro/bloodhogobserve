@@ -149,3 +149,27 @@ test "a wrong clock can't put an event in the far future" {
         assert t.ts[0] == 7000
     }
 }
+
+priv fn an_ai_call(name: str, more: str) -> str { "{\"event\":\"$name\",\"properties\":{\"distinct_id\":\"a\",$more}}" }
+
+priv fn six(t: Hot, key: str) -> Vec<str> { Vec.from_fn(6, { i => text_at(t, key, i) }) }
+
+test "what a call to a model costs" {
+    provide { People.Memory } {
+        let t = Hot.new(5)
+        let calls = [
+            an_ai_call("$$ai_generation", "\"$$ai_model\":\"gpt-4.1-mini-2025-04-14\",\"$$ai_provider\":\"openai\",\"$$ai_input_tokens\":1000000,\"$$ai_cache_read_input_tokens\":500000,\"$$ai_output_tokens\":250000"),
+            // Anthropic counts what comes out of its cache next to the input.
+            an_ai_call("$$ai_generation", "\"$$ai_model\":\"claude-opus-5\",\"$$ai_provider\":\"anthropic\",\"$$ai_input_tokens\":1000000,\"$$ai_cache_read_input_tokens\":1000000,\"$$ai_output_tokens\":100000"),
+            an_ai_call("$$ai_embedding", "\"$$ai_model\":\"mine\",\"$$ai_input_token_price\":0.000002,\"$$ai_output_token_price\":0,\"$$ai_input_tokens\":500000"),
+            an_ai_call("$$ai_generation", "\"$$ai_model\":\"nobody-knows-it\",\"$$ai_input_tokens\":1000"),
+            an_ai_call("$$ai_generation", "\"$$ai_model\":\"gpt-4.1-mini\",\"$$ai_input_cost_usd\":1,\"$$ai_output_cost_usd\":2,\"$$ai_input_tokens\":1000"),
+            an_ai_call("asked", "\"$$ai_model\":\"gpt-4.1-mini\",\"$$ai_input_tokens\":1000"),
+        ]
+        assert t.read("{\"api_key\":\"phc_a\",\"batch\":[${calls.join(",")}]}", at(1_798_672_460_000), false)?.events == 6
+        assert six(t, "$$ai_model_cost_used") == ["openai/gpt-4.1-mini-2025-04-14", "anthropic/claude-opus-5", "custom", "-", "-", "-"]
+        assert six(t, "$$ai_input_cost_usd") == ["0.25", "5.5", "1", "-", "1", "-"]
+        assert six(t, "$$ai_output_cost_usd") == ["0.4", "2.5", "-", "-", "2", "-"]
+        assert six(t, "$$ai_total_cost_usd") == ["0.65", "8", "1", "-", "3", "-"]
+    }
+}

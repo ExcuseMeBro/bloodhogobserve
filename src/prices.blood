@@ -1,0 +1,311 @@
+/// What the calls of an app to AI models cost, worked out from their tokens by the rules and prices of PostHog.
+namespace bloodstat
+
+/// What a model costs where the app ran it: dollars for a million tokens, in the order of tools/prices.mjs.
+priv struct Cost { model: str, provider: str, rates: Vec<Option<f64>> }
+
+pub struct Prices {
+    /// The lines of web/prices.txt. Only what an app uses is read further.
+    lines: Vec<str> = []
+    at: Map<str, u64> = Map.new()
+    /// The names that every model goes by, once an app uses a name that isn't in the list.
+    names: Vec<(u64, Vec<str>)> = []
+    near: Map<str, Vec<u64>> = Map.new()
+    /// What was found before, by model, provider and speed.
+    known: Map<str, Option<Cost>> = Map.new()
+}
+
+/// Apps use a few models. Looking for the nearest name to thousands of others would only keep the server busy.
+const NEAR_MAX: u64 = 2_000
+const KNOWN_MAX: u64 = 5_000
+
+pub fn Prices.load() -> Prices {
+    let out = Prices {}
+    let .Some(a) = asset("prices.txt") else { return out }
+    out.lines = std.text.from_utf8_lossy(std.compress.gzip.decompress(a.bytes, 1_000_000) ?? []).split("\n")
+    for i in 0..out.lines.len() { if starts_model(out.lines[i]) { out.at.insert(out.lines[i].split("|")[0].clone(), i) } }
+    out
+}
+
+priv fn starts_model(line: str) -> bool { line.len() > 0 && !line.starts_with(" ") && !line.starts_with(",") }
+
+/// A name as it is, without who made the model, and both with only letters and digits.
+priv fn forms_of(name: str) -> Vec<str> {
+    let bare = bare_name(name)
+    let out: Vec<str> = []
+    for s in [name.clone(), only_letters(name), bare.clone(), only_letters(bare)] { if s.len() > 0 && !out.contains(s) { out.push(s.clone()) } }
+    out
+}
+
+priv fn bare_name(name: str) -> str {
+    let parts = name.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn only_letters(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let dash = true
+    for b in std.bytes.of_str(s) {
+        let good = b >= 'a' && b <= 'z' || b >= '0' && b <= '9'
+        if good { out.push_byte(b) } else if !dash { out.push_byte('-') }
+        dash = !good
+    }
+    let text = std.bytes.Bytes.into_str_lossy(move out)
+    if text.ends_with("-") { text[0..text.len() - 1].clone() } else { text }
+}
+
+/// Finds what a model costs, by the names that the app gives to the model and to who ran it.
+priv fn Prices.find(mut p: Prices, model: str, provider: str, speed: str) -> Option<Cost> {
+    let key = "$model\n$provider\n$speed"
+    if p.known.get_cloned(key) is .Some(c) { return c }
+    let i: Option<u64> = p.at.get_cloned("*$model")
+    if i is .None { i = p.at.get_cloned("*${bare_name(model)}") }
+    if i is .None { i = p.at.get_cloned(model) }
+    if i is .None {
+        if !p.near.contains(model) {
+            if p.near.len() >= NEAR_MAX { return .None }
+            let some = p.nearest(model)
+            p.near.insert(model.clone(), some)
+        }
+        // Of names that fit as well, the first that this provider runs.
+        let some: Vec<u64> = p.near.get_cloned(model) ?? []
+        if some.len() > 0 { i = .Some(some[0]) }
+        for x in some {
+            if p.is_run_by(x, provider, speed) {
+                i = .Some(x)
+                break
+            }
+        }
+    }
+    let found: Option<Cost> = if i is .Some(at) { .Some(p.cost_at(at, model, provider, speed)) } else { .None }
+    if p.known.len() < KNOWN_MAX { p.known.insert(key, found.clone()) }
+    found
+}
+
+/// The longest names that are a part of this one, such as gpt-4.1-mini for gpt-4.1-mini-2025, else the first name that this one is a part of.
+priv fn Prices.nearest(mut p: Prices, model: str) -> Vec<u64> {
+    if p.names.len() == 0 {
+        for i in 0..p.lines.len() { if starts_model(p.lines[i]) && !p.lines[i].starts_with("*") { p.names.push((i, forms_of(p.lines[i].split("|")[0]))) } }
+    }
+    let mine = forms_of(model)
+    let inside: Vec<(u64, u64)> = []
+    let longest: u64 = 0
+    let around: Vec<u64> = []
+    let bare = ""
+    for (i, forms) in p.names {
+        let most: u64 = 0
+        for form in forms { if form.len() >= longest && form.len() > most && mine.any({ m => m.contains(form) }) { most = form.len() } }
+        if most > longest {
+            longest = most
+            inside.clear()
+        }
+        // A short name goes before a long one.
+        if most > 0 { inside.push((forms[0].len(), i)) }
+        if longest == 0 && (around.len() == 0 || only_letters(bare_name(forms[0])) == bare) && forms.any({ form => mine.any({ m => form.contains(m) }) }) {
+            if around.len() == 0 { bare = only_letters(bare_name(forms[0])) }
+            around.push(i)
+        }
+    }
+    if inside.len() == 0 { return around }
+    inside.sort()
+    inside.map({ x => x.1 })
+}
+
+/// Who runs a model, with the number of their price.
+priv fn Prices.runners(p: Prices, at: u64) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = [("default", 0u64)]
+    let i = at + 1
+    while i < p.lines.len() && p.lines[i].starts_with(" ") { i += 1 }
+    if i >= p.lines.len() || !p.lines[i].starts_with(",") { return out }
+    let line = p.lines[i].clone()
+    for one in line.split(",") {
+        if one.len() == 0 { continue }
+        let words = one.split(" ")
+        let n: u64 = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+        out.push((words[0].clone(), n))
+    }
+    out
+}
+
+/// The names that a provider goes by, and what the price list calls it.
+const RUNNERS: str = "claude anthropic|anthropic-claude anthropic|oai openai|openai-api openai|open-ai openai|google google-ai-studio|gemini google-ai-studio|google-gemini google-ai-studio|google-ai google-ai-studio|vertex google-vertex|vertex-ai google-vertex|vertex-us google-vertex-us|vertex-europe google-vertex-europe|vertex-global google-vertex-global|amazon amazon-bedrock|bedrock amazon-bedrock|aws amazon-bedrock|aws-bedrock amazon-bedrock|azure-openai azure|azure-ai azure|cohere-ai cohere|mistralai mistral|mistral-ai mistral|grok xai|x-ai xai|grok-fast xai|xai-turbo xai|deep-seek deepseek|fireworks-ai fireworks|groq-cloud groq|perplexity-ai perplexity|pplx perplexity|cloudflare-workers cloudflare|cf-workers cloudflare|openrouter default|or default"
+
+priv fn listed_as(provider: str) -> str {
+    for pair in RUNNERS.split("|") {
+        let words = pair.split(" ")
+        if words[0] == provider { return words[1].clone() }
+    }
+    provider.clone()
+}
+
+/// Picks who ran it: the place in what `runners` gave.
+priv fn pick_runner(all: Vec<(str, u64)>, provider: str, speed: str) -> u64 {
+    if provider.len() == 0 { return 0 }
+    let plain = only_letters(provider)
+    let real = listed_as(plain)
+    let names: Vec<str> = []
+    if speed == "flex" { names.push("$real-flex") }
+    if speed == "priority" {
+        names.push("$real-priority")
+        names.push("$real-fast")
+    }
+    if plain == "openrouter" || plain == "or" { names.push("openrouter") }
+    for s in [real.clone(), plain.clone(), provider.clone()] { names.push(s.clone()) }
+    for name in names { for i in 0..all.len() { if all[i].0 == name { return i } } }
+    for part in [real, plain] { for i in 0..all.len() { if all[i].0.contains(part) { return i } } }
+    0
+}
+
+priv fn Prices.is_run_by(p: Prices, at: u64, provider: str, speed: str) -> bool {
+    if provider.len() == 0 || provider.len() > 128 { return false }
+    let all = p.runners(at)
+    let i = pick_runner(all, provider, speed)
+    if i == 0 { return false }
+    let name = all[i].0.clone()
+    if name.ends_with("-flex") { return speed == "flex" }
+    if name.ends_with("-priority") || name.ends_with("-fast") { return speed == "priority" }
+    true
+}
+
+priv fn Prices.cost_at(p: Prices, at: u64, model: str, provider: str, speed: str) -> Cost {
+    let all = p.runners(at)
+    let i = pick_runner(all, in_region(all, model, provider), speed)
+    let line = p.lines[at + all[i].1].clone()
+    let parts = line.split("|")
+    let rates: Vec<Option<f64>> = []
+    // A price of its own starts with a space, where a model has its name.
+    let first: u64 = if all[i].1 == 0 { 1 } else { 0 }
+    for n in first..first + 12 {
+        let x: Option<f64> = if n < parts.len() && parts[n].trim().len() > 0 { try std.num.parse_f64(parts[n].trim()) } else { .None }
+        rates.push(x)
+    }
+    let name = p.lines[at].split("|")[0].clone()
+    Cost { model: if name.starts_with("*") { name[1..name.len()].clone() } else { name }, provider: all[i].0.clone(), rates }
+}
+
+/// Amazon names the region in the model: us.anthropic.claude-opus-5, or in a long address with colons.
+priv fn in_region(all: Vec<(str, u64)>, model: str, provider: str) -> str {
+    if listed_as(only_letters(provider)) != "amazon-bedrock" { return provider.clone() }
+    let words = model.split(":")
+    if words.len() == 6 && words[0] == "arn" && words[2] == "bedrock" && words[5].starts_with("inference-profile/") {
+        let there = "amazon-bedrock-${words[3]}"
+        if all.any({ x => x.0 == there }) { return there }
+    }
+    let place = "amazon-bedrock-${bare_name(model).split(".")[0]}"
+    if all.any({ x => x.0 == place }) { return place }
+    let inside = all.filter({ x => x.0.starts_with("$place-") })
+    if inside.len() == 1 { inside[0].0.clone() } else { provider.clone() }
+}
+
+/// What one call used, from the properties of its event.
+priv fn Hot.number_at(t: Hot, row: u64, key: str) -> Option<f64> {
+    let s = t.text_at(row, key)
+    if s.len() == 0 { return .None }
+    let x: Option<f64> = try std.num.parse_f64(s)
+    if x is .Some(n) && n.is_finite() { .Some(n) } else { .None }
+}
+
+/// Adds the costs to an event about a call to a model, unless the app said what it cost.
+pub fn put_costs(mut t: Hot, r: u64) {
+    let input = t.number_at(r, "$$ai_input_cost_usd")
+    let output = t.number_at(r, "$$ai_output_cost_usd")
+    let asked = t.number_at(r, "$$ai_request_cost_usd")
+    let searched = t.number_at(r, "$$ai_web_search_cost_usd")
+    let total = t.number_at(r, "$$ai_total_cost_usd")
+    if (input ?? 0.0) != 0.0 && (output ?? 0.0) != 0.0 {
+        if (total ?? 0.0) == 0.0 { put_cost(mut t, "$$ai_total_cost_usd", (input ?? 0.0) + (output ?? 0.0) + (asked ?? 0.0) + (searched ?? 0.0)) }
+        return
+    }
+    if total is .Some(_) && t.text_at(r, "$$ai_cost_passthrough") == "true" { return }
+
+    let provider = t.text_at(r, "$$ai_provider").ascii_lower_str()
+    let model = clip(t.text_at(r, "$$ai_model"), 300).ascii_lower_str()
+    let tokens = t.number_at(r, "$$ai_input_tokens")
+    let cost: Cost = if t.number_at(r, "$$ai_input_token_price") is .Some(a) && t.number_at(r, "$$ai_output_token_price") is .Some(b) {
+        // The app knows better what it pays, for one token.
+        let rates: Vec<Option<f64>> = [.Some(a * 1_000_000.0), .Some(b * 1_000_000.0)]
+        for key in ["$$ai_cache_read_token_price", "$$ai_cache_write_token_price", "$$ai_cache_write_1h_token_price"] { rates.push(if t.number_at(r, key) is .Some(x) { .Some(x * 1_000_000.0) } else { .None }) }
+        for _ in 0..5u64 { rates.push(.None) }
+        for key in ["$$ai_request_price", "$$ai_web_search_price"] { rates.push(t.number_at(r, key)) }
+        Cost { model: "custom", provider: "custom", rates }
+    } else {
+        if model.len() == 0 { return }
+        if t.prices is .None { t.prices = .Some(Prices.load()) }
+        let p = std.mem.replace(mut t.prices, .None) ?? Prices {}
+        // This one has two prices under two names.
+        let name = if model.contains("gemini-2.5-pro-preview") && !model.ends_with("-tts") { if (tokens ?? 0.0) > 200_000.0 { "gemini-2.5-pro-preview:large" } else { "gemini-2.5-pro-preview" } } else { model.clone() }
+        let found = p.find(name, clip(provider, 200), clip(t.text_at(r, "$$ai_service_tier"), 20))
+        t.prices = .Some(move p)
+        let .Some(c) = found else { return }
+        c.clone()
+    }
+    for (key, value) in [("$$ai_model_cost_used", cost.model.clone()), ("$$ai_cost_model_provider", cost.provider.clone())] {
+        let col = t.column(COL_EVENT, key)
+        let _ = t.put(col, TAG_STR, value)
+    }
+    let rates = cost.rates.clone()
+    let custom = cost.provider == "custom"
+
+    let read = t.number_at(r, "$$ai_cache_read_input_tokens") ?? 0.0
+    let write5 = t.number_at(r, "$$ai_cache_creation_5m_input_tokens")
+    let write60 = t.number_at(r, "$$ai_cache_creation_1h_input_tokens")
+    let write = t.number_at(r, "$$ai_cache_creation_input_tokens") ?? 0.0
+    let said = t.number_at(r, "$$ai_output_tokens")
+    let thought = t.number_at(r, "$$ai_reasoning_tokens")
+    let has_input = tokens is .Some(_) || t.number_at(r, "$$ai_cache_read_input_tokens") is .Some(_) || t.number_at(r, "$$ai_cache_creation_input_tokens") is .Some(_) || write5 is .Some(_) || write60 is .Some(_)
+    let has_output = said is .Some(_) || thought is .Some(_)
+    let for_asking = (rates[10] ?? 0.0) * (t.number_at(r, "$$ai_request_count") ?? 1.0)
+    let for_searching = (rates[11] ?? 0.0) * (t.number_at(r, "$$ai_web_search_count") ?? 0.0)
+    if !has_input && !has_output && input is .None && output is .None && total is .None && asked is .None && searched is .None && for_asking <= 0.0 && for_searching <= 0.0 { return }
+
+    // Anthropic counts what comes out of its cache next to the input, and others as a part of it.
+    let anthropic = provider == "anthropic" || model.contains("anthropic") || model.starts_with("claude")
+    let in_two = anthropic && write5 is .Some(_) && write60 is .Some(_)
+    let written = if in_two { (write5 ?? 0.0) + (write60 ?? 0.0) } else { write }
+    let apart = match t.text_at(r, "$$ai_cache_reporting_exclusive") {
+        "true" => true
+        "false" => false
+        _ => (anthropic && !(provider == "gateway" && t.text_at(r, "$$ai_framework").ascii_lower_str() == "vercel")) || (tokens ?? 0.0) < read + write
+    }
+    // Some models cost more when a lot goes in.
+    let context = (tokens ?? 0.0) + (if apart { read + written } else { 0.0 })
+    if rates[5] is .Some(most) && most > 0.0 && context > most {
+        for i in 0..4u64 { if rates[6 + i] is .Some(x) { rates[i] = .Some(x) } }
+        rates[4] = .None
+    }
+    let rate_in = rates[0] ?? 0.0
+    let rate_out = rates[1] ?? 0.0
+    let rate_read = rates[2] ?? rate_in * (if anthropic { 0.1 } else { 0.5 })
+    let rate_write = rates[3] ?? rate_in * (if anthropic { 1.25 } else { 1.0 })
+    let gemini = !custom && bare_name(cost.model).starts_with("gemini-")
+
+    let sum: f64 = (asked ?? for_asking) + (searched ?? for_searching)
+    if has_input {
+        let n = tokens ?? 0.0
+        // Writing in Gemini's cache costs the same as reading the text.
+        let extra = if gemini && !anthropic { 0.0 } else { written }
+        let fresh = if apart { n + (if gemini && !anthropic { written } else { 0.0 }) } else { n - read - extra }
+        let writing = if in_two { (write5 ?? 0.0) * rate_write + (write60 ?? 0.0) * (rates[4] ?? (if custom && rates[3] is .Some(w) { w } else { rate_in * 2.0 })) } else { extra * rate_write }
+        let x = (fresh * rate_in + read * rate_read + writing) / 1_000_000.0
+        if input is .None { put_cost(mut t, "$$ai_input_cost_usd", x) }
+        sum += input ?? x
+    } else { sum += input ?? 0.0 }
+    if has_output {
+        // Gemini counts what it thought apart, and asks money for it.
+        let bare = bare_name(model)
+        let more = if bare.starts_with("gemini-2.5-") || bare.starts_with("gemini-3-") || (bare.starts_with("gemini-3.") && bare.len() > 11) { thought ?? 0.0 } else { 0.0 }
+        let x = ((said ?? 0.0) + more) * rate_out / 1_000_000.0
+        if output is .None { put_cost(mut t, "$$ai_output_cost_usd", x) }
+        sum += output ?? x
+    } else { sum += output ?? 0.0 }
+    if asked is .None && for_asking != 0.0 { put_cost(mut t, "$$ai_request_cost_usd", for_asking) }
+    if searched is .None && for_searching != 0.0 { put_cost(mut t, "$$ai_web_search_cost_usd", for_searching) }
+    if total is .None { put_cost(mut t, "$$ai_total_cost_usd", sum) }
+}
+
+priv fn put_cost(mut t: Hot, key: str, x: f64) {
+    let s = ""
+    s.push_f64_trimmed(x, 12)
+    let col = t.column(COL_EVENT, key)
+    put_number(mut t, col, s)
+}

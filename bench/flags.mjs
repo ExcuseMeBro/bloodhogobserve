@@ -3,7 +3,7 @@
 import { createRequire } from 'node:module'; import { spawn } from 'node:child_process'; import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path';
 const need = createRequire(new URL('../tools/package.json', import.meta.url)), { PostHog } = need('posthog-node');
 const port = +(process.env.PORT ?? 7876), home = `http://localhost:${port}`, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'flags-')), wait = ms => new Promise(r => setTimeout(r, ms));
-const server = spawn(process.argv[2], ['--data', dir + '/d', '--port', String(port)], { env: { ...process.env, BLOODSTAT_KEY: 'k' }, stdio: 'ignore' }); await wait(700);
+const server = spawn(process.argv[2], ['--data', dir + '/d', '--port', String(port)], { env: { ...process.env, BLOODSTAT_KEY: 'k' }, stdio: 'ignore' }); while (!await fetch(home + '/_health').then(r => r.ok, () => false)) await wait(50);
 const api = async (p, body, method = body ? 'POST' : 'GET') => { const r = await fetch(home + '/api/projects/1/' + p, { method, body: body && JSON.stringify(body), headers: { Authorization: 'Bearer k' } }); const t = await r.text(); try { return JSON.parse(t); } catch { return { status: r.status, t }; } };
 const token = JSON.parse(fs.readFileSync(dir + '/d/settings.json')).token;
 const person = (key, operator, value) => ({ key, operator, value, type: 'person' });

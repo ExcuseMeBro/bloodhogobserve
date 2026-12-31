@@ -1,0 +1,2723 @@
+*gpt-4.5|75|150
+*claude-2|8|24
+*gemini-2.5-pro-preview:large|2.5|15|0.25
+*gemini-2.5-pro-preview-tts|1|20
+,google-ai-studio
+*gemini-3.1-flash-tts-preview|1|20
+,google-ai-studio
+*gpt-image-2|5|30|1.25
+*gpt-image-2-2026-04-21|5|30|1.25
+*deepseek-v3-fireworks|0.9|0.9
+*mistral-large-latest|0.7|2.1|0.07
+*mistral-small-3.2|0.1|0.3
+*text-embedding-3-small|0.02|0
+*text-embedding-3-large|0.13|0
+*text-embedding-ada-002|0.1|0
+~anthropic/claude-fable-latest|8|40|0.2|10||||||||0.01
+,openrouter
+~anthropic/claude-haiku-latest|0.1|0.5|0.01|0.125||||||||0.01
+,openrouter
+~anthropic/claude-opus-latest|4|20|0.2|5||||||||0.01
+,openrouter
+~anthropic/claude-sonnet-latest|2|10|0.1|2.5||||||||0.01
+,openrouter
+~deepseek/deepseek-flash-latest|0.02|0.2|0.001
+,openrouter
+~deepseek/deepseek-flash-latest:tee|0.3|1.2|0.006
+,openrouter
+~deepseek/deepseek-pro-latest|0.3|4.4|0.3
+,openrouter
+~deepseek/deepseek-v4-flash-latest|0.0458|0.27|0.035
+,openrouter
+~google/gemini-carbon-latest|4|20|0.2|0.375||||||||0.014
+,openrouter
+~google/gemini-hydrogen-latest|1.5|7.5|0.075|0.0833333333||||||||0.014
+,openrouter
+~google/gemini-neon-latest|3|15|0.15|0.0833333333||||||||0.014
+,openrouter
+~liquid/d1-latest|0.02|0
+,openrouter
+~liquid/d1-ultra-latest|0.042|0
+,openrouter
+~moonshotai/kimi-latest|0.1453|12.2894|0.14
+,openrouter
+~moonshotai/kimi-pro-latest|0.2403|8.1523|0.2
+,openrouter
+~openai/gpt-astra-latest|8|40|0.4|10
+,openrouter
+~openai/gpt-luna-latest|0.1|0.5|0.01|0.125
+,openrouter
+~openai/gpt-mini-latest|0.75|4.5|0.075
+,openrouter
+~openai/gpt-sol-latest|2|10|0.1|2.5
+,openrouter
+~openai/gpt-terra-latest|1|5|0.05|1.25
+,openrouter
+~perplexity/pplx-decider-flash-latest|0.01|0
+,openrouter
+~perplexity/pplx-decider-flash-latest:free|0|0
+,openrouter
+~perplexity/pplx-decider-latest|0.02|0
+,openrouter
+~perplexity/pplx-decider-latest:free|0|0
+,openrouter
+~recursive/flint-latest:free|0|0
+,openrouter
+~typesafe/jev-latest|0.042|0
+,openrouter
+~unbiased/pareto-latest|0|0
+~x-ai/grok-latest|2|6|0.5
+,openrouter
+~z-ai/glm-flash-latest|0.0356|0.0815|0.03
+,openrouter
+~z-ai/glm-flash-latest:tee|0.08|0.5|0.012
+,openrouter
+~z-ai/glm-latest|1.2|4|0.22
+,openrouter
+aion-labs/aion-2.0|0.8|1.6|0.2
+,aion-labs,openrouter
+aion-labs/aion-3.0|3|6|0.75
+,aion-labs,openrouter
+aion-labs/aion-3.0-mini|0.7|1.4|0.18
+,aion-labs,openrouter
+aion-labs/aion-3.5|3|6|0.75
+,aion-labs,openrouter
+aion-labs/aion-3.5-mini|0.7|1.4|0.18
+,aion-labs,openrouter
+aion-labs/aion-rp-llama-3.1-8b|0.8|1.6
+,aion-labs,openrouter
+aisingapore/gemma-sea-lion-v4-27b-it|0.351|0.555
+ 0.2|0.4
+,cloudflare,huggingface 1
+amazon/ergo-1.0|1|3|0.03
+ 1|3|0.03|1.25
+ 1.1|3.3|0.033
+ 0.85|2.65|0.042857
+ 0.8|2.5|0.03
+ 0.9|2.7|0.027
+ 1|3|0.09
+ 1|3|0.1
+,akashml-fp4,amazon-bedrock 1,amazon-bedrock-global 1,amazon-bedrock-us 2,chutes-mxfp4 3,featherless-mxfp4,huggingface 4,inference-net-mxfp4 5,inference-net-mxfp4-us 5,io-net-fp4 6,morph-fp4,openrouter,pareto-inference-mxfp4,primalabs,reka 7,relace-mxfp4 4,wafer-mxfp4
+amazon/nova-2-lite|0.33|2.75|0.0825
+ 0.165|1.375|0.04125
+ 0.3|2.5|0.075
+ 0.5775|4.8125|0.144375
+,amazon-bedrock,amazon-bedrock-flex 1,amazon-bedrock-global 2,amazon-bedrock-priority 3
+amazon/nova-2-lite-v1|0.33|2.75
+,amazon-bedrock,openrouter
+amazon/nova-lite|0.06|0.24|0.015
+,amazon-bedrock
+amazon/nova-lite-v1|0.06|0.24
+,amazon-bedrock,openrouter
+amazon/nova-micro|0.035|0.14|0.00875
+,amazon-bedrock
+amazon/nova-micro-v1|0.035|0.14
+,amazon-bedrock,openrouter
+amazon/nova-premier|2.5|12.5|0.625|2.5
+ 4.375|21.875|1.09375|4.375
+,amazon-bedrock,amazon-bedrock-priority 1
+amazon/nova-premier-v1|2.5|12.5|0.625
+,amazon-bedrock,openrouter
+amazon/nova-pro|0.8|3.2|0.2
+ 0.4|1.6|0.1
+ 1.4|5.6|0.35
+,amazon-bedrock,amazon-bedrock-flex 1,amazon-bedrock-priority 2
+amazon/nova-pro-v1|0.8|3.2
+,amazon-bedrock,openrouter
+amazon/titan-embed-image-v1|0.8|0
+,amazon-bedrock,openrouter
+amazon/titan-embed-text-v1|0.1|0
+,amazon-bedrock,openrouter
+amazon/titan-embed-text-v2|0.02|0
+,amazon-bedrock,openrouter
+antdigital/lingdt-decision-fast-1.0:free|0|0
+,antdigital-fp8,openrouter
+anthropic/claude-fable-5|10|50|1|12.5|20|||||||0.01
+ 10|50|1|12.5|20
+ 10|50|1|12.5||||||||0.01
+ 10|50|||20
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,claude-on-aws 2,deepinfra 3,google-vertex-global 2,openrouter 2
+anthropic/claude-fable-5-1|10|50|0.25|12.5|20|||||||0.01
+ 10|50|0.25|12.5|20
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-fable-5-2|8|40|0.2|10|16|||||||0.01
+ 8|40|0.2|10|16
+ 16|80|0.4|20|32|||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,anthropic-priority 2,azure
+anthropic/claude-fable-5:batch|5|25|0.5|6.25||||||||0.01
+,openrouter
+anthropic/claude-fable-5.1|10|50|0.25|12.5|20|||||||0.01
+ 10|50|0.25|12.5|20
+ 10|50|0.25|12.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,google-vertex-global 2,openrouter 2
+anthropic/claude-fable-5.1:batch|5|25|0.125|6.25||||||||0.01
+,anthropic,openrouter
+anthropic/claude-fable-5.2|8|40|0.2|10|16|||||||0.01
+ 8|40|0.2|10|16
+ 16|80|0.4|20||||||||0.01
+ 16|80|0.4|20|32|||||||0.01
+ 8|40|0.2|10||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,anthropic-fast 2,anthropic-priority 3,azure,google-vertex-global 4,openrouter 4
+anthropic/claude-fable-5.2:batch|4|20|0.1|5||||||||0.01
+,anthropic,openrouter
+anthropic/claude-haiku-4-5|1|5|0.1|1.25|2|||||||0.01
+ 1|5|0.1|1.25|2
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-haiku-4-5-20251001|1|5|0.1|1.25|2|||||||0.01
+ 1|5|0.1|1.25|2
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-haiku-4.5|1|5|0.1|1.25|2|||||||0.01
+ 1|5|0.1|1.25|2
+ 1|5|0.1|1.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,google-vertex-global 2,openrouter 2
+anthropic/claude-haiku-4.5-20251001|1|5|0.1|1.25|2|||||||0.01
+ 1.1|5.5|0.11|1.375|2.2
+,amazon-bedrock 1,anthropic
+anthropic/claude-haiku-4.5:batch|0.5|2.5|0.05|0.625||||||||0.01
+,openrouter
+anthropic/claude-haiku-5-5|0.1|0.5|0.01|0.125|0.2|100000|0.5|2.5|0.05|0.625||0.01
+ 0.1|0.5|0.01|0.125|0.2|100000|0.5|2.5|0.05|0.625
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-haiku-5.5|0.1|0.5|0.01|0.125|0.2|100000|0.5|2.5|0.05|0.625||0.01
+ 0.1|0.5|0.01|0.125|0.2|100000|0.5|2.5|0.05|0.625
+ 0.1|0.5|0.01|0.125||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,claude-on-aws 2,google-vertex-global 2,openrouter 2
+anthropic/claude-haiku-5.5:batch|0.05|0.25|0.005|0.0625||||||||0.01
+,anthropic,openrouter
+anthropic/claude-mythos-5|10|50|1|12.5||||||||0.01
+ 10|50|1|12.5|20
+,azure 1,openrouter
+anthropic/claude-mythos-5.1|10|50|0.25|12.5|20
+ 10|50|0.25|12.5||||||||0.01
+,anthropic,openrouter 1
+anthropic/claude-mythos-5.2|8|40|0.2|10||||||||0.01
+,openrouter
+anthropic/claude-opus-4-5|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-opus-4-5-20251101|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-opus-4-6|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 5|25|0.5|6.25|10|200000|10|37.5|1|12.5||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure 2
+anthropic/claude-opus-4-7|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-opus-4-8|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 5|25|0.5|6.25|10|200000|10|37.5|1|12.5||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure 2
+anthropic/claude-opus-4.1|15|75|1.5|18.75|30
+ 15|75|1.5|18.75||||||||0.01
+,amazon-bedrock,anthropic,azure,openrouter 1
+anthropic/claude-opus-4.1-20250805|15|75|1.5|18.75|30
+,amazon-bedrock,anthropic
+anthropic/claude-opus-4.1:batch|7.5|37.5|0.75|9.375||||||||0.01
+,openrouter
+anthropic/claude-opus-4.5|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 5|25|0.5|6.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,claude-on-aws 2,google-vertex-global 2,openrouter 2
+anthropic/claude-opus-4.5-20251101|5|25|0.5|6.25|10|||||||0.01
+ 5.5|27.5|0.55|6.875|11
+,amazon-bedrock 1,anthropic
+anthropic/claude-opus-4.5:batch|2.5|12.5|0.25|3.125||||||||0.01
+,openrouter
+anthropic/claude-opus-4.6|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 5|25|0.5|6.25|10|200000|10|37.5|1|12.5||0.01
+ 5|25|0.5|6.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure 2,azure-global 3,claude-on-aws 3,google-vertex-global 3,openrouter 3
+anthropic/claude-opus-4.6:batch|2.5|12.5|0.25|3.125||||||||0.01
+,openrouter
+anthropic/claude-opus-4.7|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 5|25|0.5|6.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,claude-on-aws 2,google-vertex-global 2,openrouter 2
+anthropic/claude-opus-4.7:batch|2.5|12.5|0.25|3.125||||||||0.01
+,openrouter
+anthropic/claude-opus-4.8|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 5|25|0.5|6.25|10|200000|10|37.5|1|12.5||0.01
+ 5|25|0.5|6.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure 2,azure-global 3,claude-on-aws 3,google-vertex-global 3,openrouter 3
+anthropic/claude-opus-4.8:batch|2.5|12.5|0.25|3.125||||||||0.01
+,openrouter
+anthropic/claude-opus-5|5|25|0.5|6.25|10|||||||0.01
+ 5|25|0.5|6.25|10
+ 10|50|1|12.5||||||||0.01
+ 10|50|1|12.5|20|||||||0.01
+ 5|25|0.5|6.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,anthropic-fast 2,anthropic-priority 3,azure,azure-global 4,claude-on-aws 4,google-vertex-global 4,openrouter 4
+anthropic/claude-opus-5-5|4|20|0.2|5|8|||||||0.01
+ 4|20|0.2|5|8
+ 8|40|0.4|10|16|||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,anthropic-priority 2,azure
+anthropic/claude-opus-5:batch|2.5|12.5|0.25|3.125||||||||0.01
+,anthropic,openrouter
+anthropic/claude-opus-5.5|4|20|0.2|5|8|||||||0.01
+ 4|20|0.2|5|8
+ 8|40|0.4|10||||||||0.01
+ 8|40|0.4|10|16|||||||0.01
+ 4|20|0.2|5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,anthropic-fast 2,anthropic-priority 3,azure,azure-global 4,claude-on-aws 4,google-vertex-global 4,openrouter 4
+anthropic/claude-opus-5.5:batch|2|10|0.1|2.5||||||||0.01
+,anthropic,openrouter
+anthropic/claude-sonnet-4|3|15|0.3|3.75|6|||||||0.01
+,amazon-bedrock
+anthropic/claude-sonnet-4-20250514|3|15|0.3|3.75|6|||||||0.01
+,amazon-bedrock
+anthropic/claude-sonnet-4-6|3|15|0.3|3.75|6|||||||0.01
+ 3|15|0.3|3.75|6
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-sonnet-4.5|3|15|0.3|3.75|6|||||||0.01
+ 3.3|16.5|0.33|4.125|6.6
+ 3|15|0.3|3.75||||||||0.01
+,amazon-bedrock 1,anthropic,azure,openrouter 2
+anthropic/claude-sonnet-4.5-20250929|3|15|0.3|3.75|6|||||||0.01
+ 3.3|16.5|0.33|4.125|6.6
+,amazon-bedrock 1,anthropic
+anthropic/claude-sonnet-4.6|3|15|0.3|3.75|6|||||||0.01
+ 3|15|0.3|3.75|6
+ 3|15|0.3|3.75||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,claude-on-aws 2,google-vertex-global 2,openrouter 2
+anthropic/claude-sonnet-4.6:batch|1.5|7.5|0.15|1.875||||||||0.01
+,openrouter
+anthropic/claude-sonnet-5|2|10|0.2|2.5|4|||||||0.01
+ 2|10|0.2|2.5|4
+ 2|10|0.2|2.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,claude-on-aws 2,google-vertex-global 2,openrouter 2
+anthropic/claude-sonnet-5-5|2|10|0.1|2.5|4|||||||0.01
+ 2|10|0.1|2.5|4
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure
+anthropic/claude-sonnet-5:batch|1|5|0.1|1.25||||||||0.01
+,openrouter
+anthropic/claude-sonnet-5.5|2|10|0.1|2.5|4|||||||0.01
+ 2|10|0.1|2.5|4
+ 2|10|0.1|2.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,anthropic,azure,azure-global 2,claude-on-aws 2,google-vertex-global 2,openrouter 2
+anthropic/claude-sonnet-5.5:batch|1|5|0.05|1.25||||||||0.01
+,anthropic,openrouter
+baai/bge-base-en-v1.5|0.005|0
+,deepinfra-us,openrouter
+baai/bge-large-en-v1.5|0.01|0
+,deepinfra-us,openrouter
+baai/bge-m3|0.01|0
+,deepinfra-fp32,openrouter,parasail
+baichuan/baichuan-m2-32b|0.07|0.07
+,novita
+baidu/cobuddy|0.28|1.13|0.07
+,novita
+baidu/ernie-4.5-21b-a3b|0.07|0.28
+,novita
+baidu/ernie-5.5-flash-preview|0.28|1.13|0.028
+,baidu,openrouter
+baidu/ernie-light-dt-1.0-intl|1.13|3.94|0.113
+,baidu,openrouter
+baseten/bison-1|0.1|0
+,baseten,openrouter
+baseten/elephant-1|0.035|0
+,baseten,openrouter
+baseten/groundhog-1|0.035|0
+,baseten,openrouter
+baseten/joey-1|0.01|0
+,baseten,openrouter
+baseten/mammoth-1|0.1|0
+,baseten,openrouter
+bytedance-seed/seed-1.8|0.25|2|0.05|||128000|0.5|4|0.1
+,deepinfra
+bytedance-seed/seed-2-1-turbo|0.5|2.5
+,openrouter,seed-fp8
+bytedance-seed/seed-2.0-code|0.5|3|0.1|||128000|1|6|0.2
+,deepinfra
+bytedance-seed/seed-2.0-lite|0.25|2
+,openrouter,seed-fp8
+bytedance-seed/seed-2.0-mini|0.1|0.4
+ 0.1|0.4|0.02|||128000|0.2|0.8|0.2
+,deepinfra 1,openrouter,seed-fp8
+bytedance-seed/seed-2.0-pro|0.5|3|0.1|||128000|1|6|0.2
+,deepinfra
+bytedance/ui-tars-1.5-7b|0.1|0.2|0.1
+,openrouter,parasail-bf16
+cloudflare/clairic|0.1|0
+,cloudflare,openrouter
+cloudflare/clef|0.24|0
+ 0.192|0
+ 0.24|0|0.024
+,cloudflare,deepinfra-fp8,openrouter 1,primeintellect 2
+cloudflare/clef-flash|0.038|0
+ 0.038|0|0.0038
+,cloudflare,deepinfra-fp8,openrouter,primeintellect 1
+cloudflare/clef-omni|0.15|0
+,cloudflare,openrouter
+cognitivecomputations/dolphin-mistral-24b-venice-edition|0.2|0.9
+,openrouter,venice-fp16
+cohere/c4ai-aya-expanse-32b|0.5|1.5
+,cohere
+cohere/command-a|2.5|10
+,cohere,openrouter
+cohere/command-a-03-2025|2.5|10
+,cohere
+cohere/command-a-plus|0.3|1.5|0.15
+,cohere-fp8,openrouter
+cohere/command-a-plus-05-2026|2.5|10
+,cohere
+cohere/command-a-reasoning-08-2025|2.5|10
+,cohere
+cohere/command-a-translate-08-2025|2.5|10
+,cohere
+cohere/command-a-vision-07-2025|2.5|10
+,cohere
+cohere/command-r-08-2024|0.15|0.6
+,cohere,openrouter
+cohere/command-r-plus-08-2024|2.5|10
+,cohere,openrouter
+cohere/command-r7b-12-2024|0.0375|0.15
+,cohere,openrouter
+cohere/command-r7b-arabic-02-2025|0.0375|0.15
+,cohere
+cohere/embed-5-fast|0.08|0
+,cohere,openrouter
+cohere/embed-5-pro|0.12|0
+,cohere,openrouter
+cohere/embed-english-v3.0|0.1|0
+,amazon-bedrock-eu-west-1,openrouter
+cohere/embed-multilingual-v3.0|0.1|0
+,amazon-bedrock-eu-west-1,openrouter
+cohere/embed-v4|0.12|0
+,amazon-bedrock-eu-west-1,openrouter
+deepseek/deepseek-chat|0.32|0.89
+ 0.256|0.712
+ 0.286|1.143
+,deepinfra-fp4,deepinfra-fp4-flex 1,openrouter,streamlake 2
+deepseek/deepseek-chat-v3-0324|0.25|1
+,openrouter,siliconflow-fp8
+deepseek/deepseek-chat-v3.1|0.25|0.95|0.13
+ 0.5|1.5|0.2
+ 0.27|1
+,coreweave-fp8 1,deepinfra-fp4,openrouter,siliconflow-fp8 2
+deepseek/deepseek-flash|0.3|1.2|0.006
+,deepseek
+deepseek/deepseek-ocr-2|0.03|0.03
+,novita
+deepseek/deepseek-r1|0.497|4.881
+ 3|7
+,cloudflare,together 1
+deepseek/deepseek-r1-0528|0.5|2.15|0.35
+ 0.4|1.72|0.28
+ 0.7|2.5|0.35
+ 0.5|2.18
+ 0.571|2.286
+,deepinfra,deepinfra-fp4,deepinfra-fp4-flex 1,huggingface,novita 2,openrouter,siliconflow 3,siliconflow-fp8 3,streamlake 4
+deepseek/deepseek-r1-0528-qwen3-8b|0.06|0.09
+,novita
+deepseek/deepseek-v3|0.785|1.07
+ 0.32|0.89
+ 0.89|0.89
+ 1.25|1.25
+,deepinfra 1,huggingface 1,novita 2,together 3
+deepseek/deepseek-v3-0324|0.24|0.9|0.135
+ 1|2.625
+ 0.25|1
+,deepinfra,huggingface 1,siliconflow 2
+deepseek/deepseek-v3.1|0.425|1.325|0.13
+ 0.58|1.68
+ 0.25|0.95|0.13
+ 0.6|1.7|0.06
+ 0.27|1
+ 0.6|1.7
+,amazon-bedrock 1,deepinfra 2,google-vertex 3,huggingface 2,siliconflow 4,together 5
+deepseek/deepseek-v3.1-terminus|0.27|1
+,openrouter,siliconflow-fp8
+deepseek/deepseek-v3.2|0.28|0.42|0.028
+ 0.62|1.85
+ 0.26|0.38|0.13
+ 0.9|1.6|0.1
+ 0.56|1.68|0.056
+ 0.27|0.42|0.14
+ 0.259|0.8|0.14
+,amazon-bedrock 1,baidu-fp8,deepinfra 2,deepinfra-fp4 2,featherless-fp8 3,google-vertex 4,huggingface 2,openrouter,siliconflow 5,siliconflow-fp8 6,venice 2
+deepseek/deepseek-v3.2-exp|0.27|0.41
+,openrouter,siliconflow-fp8
+deepseek/deepseek-v4-flash|0.3|1.2|0.006
+ 0.19|0.51|0.028
+ 0.21|0.56|0.031
+ 0.14|0.28|0.028
+ 0.07|0.14|0.014
+ 0.09|0.18|0.018|0.1125
+ 0.09|0.18|0.018
+ 0.072|0.144|0.0144
+ 0.135|0.27|0.027
+ 0.14|0.28|0.03
+ 0.14|0.28|0.07
+ 0.07|0.25|0.04
+ 0.13|0.28|0.028
+ 0.138|0.275|0.028
+,azure 1,azure-us 2,baidu-fp8 3,cohere-fp8 4,deepinfra 5,deepinfra-fp8 6,deepinfra-fp8-flex 7,deepinfra-fp8-priority 8,deepseek,featherless-fp8 9,huggingface 6,openrouter 6,parasail-fp8 10,relace-fp4 11,siliconflow 12,siliconflow-fp8 12,streamlake-fp8 3,venice 13
+deepseek/deepseek-v4-flash-0731:batch|0.048|0.144|0.012
+,deepinfra-fp8,openrouter
+deepseek/deepseek-v4-flash-vision-exp|0.3|1.2|0.006
+ 0.2156|0.6468|0.00686
+ 0.44|1.32|0.014
+ 0.352|1.056|0.0112
+ 0.66|1.98|0.021
+,deepinfra 1,deepinfra-fp8 2,deepinfra-fp8-flex 3,deepinfra-fp8-priority 4,deepseek,openrouter 1
+deepseek/deepseek-v4-pro|1.32|3.96|0.044
+ 1.416|2.832|0.118
+ 1.56|3.12|0.13
+ 1.74|3.48|0.145
+ 1.91|3.83|0.16
+ 1.69|3.38|0.14
+ 1.3|2.6|0.1
+ 1.04|2.08|0.08
+ 1.95|3.9|0.15
+ 0.89|1.507|0.2
+ 1.6|3.2|0.135
+ 0.89|1.5069|0.2
+ 1.502|3.135|0.135
+ 0.9|1.7|0.08
+ 1.65|3.301|0.33
+,alibaba-fp8 1,alibaba-fp8-us-east-1 2,azure 3,azure-us 4,baidu-fp8 5,deepinfra 6,deepinfra-fp8 6,deepinfra-fp8-flex 7,deepinfra-fp8-priority 8,deepseek,huggingface 9,novita 10,openrouter 11,relace-fp4 11,siliconflow 12,siliconflow-fp8 13,venice 14
+deepseek/deepseek-v4-pro-0813|0.66|1.98|0.022
+ 1.122|3.366|0.1122
+ 1.32|3.96|0.132
+ 1.32|3.96|0.042
+ 1.32|3.96|0.044
+ 1.31|3.96|0.044
+ 1.3|2.6|0.1
+ 1.04|2.08|0.08
+ 1.95|3.9|0.15
+ 1.32|3.96|0.04
+ 0.3|4.4|0.3
+ 1.98|5.94|0.066
+ 1.1|3.3|0.043
+ 1.32|3.96|0.13
+ 1.65|4.95|0.165
+ 0.77|4.3|0.274
+ 1|4.3|0.097
+,alibaba 1,alibaba-us-east-1 2,baidu-fp8 3,baseten-fp4 2,cloudflare 4,coreweave-fp8 5,deepinfra 6,deepinfra-fp8 6,deepinfra-fp8-flex 7,deepinfra-fp8-priority 8,deepseek,digitalocean 4,huggingface 6,nebius 9,nebius-fp8 9,novita 4,openrouter 10,parasail-fast 11,parasail-fp8 4,pearl-research-fp8 12,relace-fp4 10,siliconflow 4,siliconflow-fp8 4,together 13,venice 14,wafer-mxfp4 15,wafer-us 16
+deepseek/deepseek-v4.1-flash|0.0503|0.48|0.018
+ 0.18|0.72|0.0036
+ 0.3|1.2|0.006
+ 0.3|1.2|0.007
+ 0.195|0.66|0.003
+ 0.13|0.59|0.002
+ 0.29|1.2|0.007
+ 0.58|2.4|0.014
+ 0.14|0.42|0.0042
+ 0.2|0.6|0.006
+ 0.16|0.48|0.0048
+ 0.3|0.9|0.009
+ 0.225|0.9|0.0045
+ 0.3|1.2|0.03
+ 0.15|0.6|0.003
+ 0.45|1.8|0.009
+ 0.103|0.6|0.008
+ 0.2|0.7|0.01
+ 0.26|1.17|0.0058
+ 0.15|0.8|0.01
+ 0.12|0.5|0.003
+ 0.12|0.48|0.0024
+ 0.375|1.5|0.0075
+ 0.3|1.2|0.0075
+ 0.19|0.65|0.012
+,alibaba 1,azure 2,baidu-fp8 2,baseten 3,baseten-us 3,cohere-fp8 4,coreweave-fp8 5,crusoe-fp8 6,crusoe-fp8-fast 7,deepinfra 8,deepinfra-fp8 9,deepinfra-fp8-flex 10,deepinfra-fp8-priority 11,digitalocean 12,featherless-fp8 13,fireworks 2,fireworks-spot 14,fireworks-us 15,google-vertex 13,google-vertex-global 13,huggingface,inference-net-fp8 16,inference-net-us 16,ionstream 17,makora-fp8 18,modal 13,novita 2,openrouter,parasail-fast 15,parasail-fp8 2,reka 19,relace-fp4 20,river 21,siliconflow-fp8 2,together 2,together-us 22,venice-fp8 23,wafer-mxfp4 24,wafer-us
+deepseek/deepseek-v4.1-flash-1017:batch|0.035|0.149|0.0029
+ 0.036|0.15|0.003
+ 0.05|0.15|0.004
+,morph-fp8 1,openrouter,sail-research-fp4 2,together
+deepseek/deepseek-v4.1-flash-1017:tee|0.3|1.2|0.006
+,near-ai,openrouter
+deepseek/deepseek-v4.1-flash:batch|0.05|0.15|0.004
+ 0.16|0.48|0.0048
+ 0.111|0.335|0.003
+,deepinfra-fp8 1,openrouter,sail-research-fp4,together 2
+elorian-labs/glimpse-1.0|0.6|3|0.06
+,together
+elorian/glimpse|0.6|3|0.06
+,openrouter,together
+essentialai/rnj-1-instruct|0.15|0.15
+,together
+fireworks/ember-1|3|15|0.3
+,fireworks,openrouter
+google/deep-research-max-preview-04-2026|2|12|0.2|||200000|4|18|0.4
+,google-ai-studio
+google/deep-research-preview-04-2026|2|12|0.2|||200000|4|18|0.4
+,google-ai-studio
+google/gemini-2.5-computer-use-preview-10-2025|1.25|10
+,google-ai-studio
+google/gemini-2.5-flash|0.3|2.5|0.03|||||||||0.014
+ 0.15|1.25|0.03|||||||||0.014
+ 0.54|4.5|0.054|||||||||0.014
+ 0.3|2.5|0.03
+ 0.54|4.5|0.054
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3,google-vertex-priority 4
+google/gemini-2.5-flash-image|0.3|2.5
+ 0.15|1.25
+ 0.54|4.5
+ 0.3|2.5|0.03|0.0833333333||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 1,google-vertex-global 3,openrouter 3
+google/gemini-2.5-flash-lite|0.1|0.4|0.01
+ 0.05|0.2|0.01|0.0416666667
+ 0.18|0.72|0.018|0.15
+ 0.18|0.72|0.018
+ 0.1|0.4|0.01|0.0833333333||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-priority 3,openrouter 4
+google/gemini-2.5-flash-preview-tts|0.5|10
+,google-ai-studio
+google/gemini-2.5-pro|1.25|10|0.125|||200000|2.5|15|0.25
+ 0.625|5|0.125|||200000|1.25|7.5|0.25
+ 2.25|18|0.225|||200000|4.5|27|0.45
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-priority 2
+google/gemini-2.5-pro-preview|1.25|10|0.125|0.375||||||||0.014
+,openrouter
+google/gemini-2.5-pro-preview-tts|1|20
+,google-ai-studio
+google/gemini-3-flash-preview|0.5|3|0.05|||||||||0.014
+ 0.25|1.5|0.05|0.0416666667||||||||0.014
+ 0.9|5.4|0.09|0.15||||||||0.014
+ 0.25|1.5|0.025|||||||||0.014
+ 0.5|3|0.05|0.0833333333||||||||0.014
+ 0.25|1.5|0.025|0.0416666667||||||||0.014
+ 0.9|5.4|0.09|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 5,google-vertex-global-priority 2,google-vertex-priority 6,openrouter 4
+google/gemini-3-flash-preview:batch|0.25|1.5||||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3-pro-image|2|12||||||||||0.014
+ 1|6||||||||||0.014
+ 2|12|0.2|0.375||||||||0.014
+ 3.6|21.6||||||||||0.014
+ 2|12|0.2|||||||||0.014
+ 1|6|0.1|||||||||0.014
+ 3.6|21.6|0.36|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-global 2,google-ai-studio-priority 3,google-vertex 4,google-vertex-flex 5,google-vertex-global 2,google-vertex-priority 6,openrouter 2
+google/gemini-3-pro-image-preview|2|12|0.2|0.375||||||||0.014
+ 1|6|0.1|0.1875||||||||0.014
+,google-ai-studio-global,google-ai-studio-global-flex 1,openrouter
+google/gemini-3.1-flash-image|0.5|3||||||||||0.014
+ 0.5|3|0.05|||||||||0.014
+ 0.25|1.5|0.025|||||||||0.014
+ 0.9|5.4|0.09|||||||||0.014
+,google-ai-studio,google-vertex 1,google-vertex-flex 2,google-vertex-global,google-vertex-priority 3,openrouter
+google/gemini-3.1-flash-image-preview|0.5|3||||||||||0.014
+,google-ai-studio,openrouter
+google/gemini-3.1-flash-lite|0.25|1.5|0.025|||||||||0.014
+ 0.125|0.75|0.0125|0.0416666667||||||||0.014
+ 0.45|2.7|0.045|0.15||||||||0.014
+ 0.125|0.75|0.0125|||||||||0.014
+ 0.25|1.5|0.025|0.0833333333||||||||0.014
+ 0.45|2.7|0.045|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 1,google-vertex-global-priority 2,google-vertex-priority 5,openrouter 4
+google/gemini-3.1-flash-lite-image|0.25|1.5
+ 0.25|1.5|0.025
+ 0.125|0.75|0.0125
+ 0.25|1.5||||||||||0.014
+ 0.45|2.7|0.045
+,google-ai-studio,google-vertex 1,google-vertex-flex 2,google-vertex-global 3,google-vertex-priority 4,openrouter 3
+google/gemini-3.1-flash-lite-preview|0.25|1.5|0.025|0.0833333333||||||||0.014
+ 0.125|0.75|0.0125|0.0416666667||||||||0.014
+ 0.45|2.7|0.045|0.15||||||||0.014
+ 0.25|1.5|0.025
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3,openrouter
+google/gemini-3.1-flash-lite:batch|0.125|0.75|0.0125|||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3.1-flash-live-preview|0.75|4.5
+,google-ai-studio
+google/gemini-3.1-flash-tts-preview|1|20
+,google-ai-studio
+google/gemini-3.1-pro-preview|2|12|0.2|||200000|4|18|0.4|||0.014
+ 1|6|0.2|0.1875||200000|2|9|0.4|||0.014
+ 3.6|21.6|0.36|0.675||200000|7.2|32.4|0.72|||0.014
+ 1|6|0.1|||200000|2|9|0.2|||0.014
+ 2|12|0.2|0.375||||||||0.014
+ 1|6|0.1|0.1875||||||||0.014
+ 3.6|21.6|0.36|0.675||||||||0.014
+ 3.6|21.6|0.36|||200000|7.2|32.4|0.72|||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 5,google-vertex-global-priority 6,google-vertex-priority 7,openrouter 4
+google/gemini-3.1-pro-preview-customtools|2|12|0.2|||200000|4|18|0.4|||0.014
+ 1|6|0.2|||200000|2|9|0.4|||0.014
+ 3.6|21.6|0.36|||200000|7.2|32.4|0.72|||0.014
+ 2|12|0.2|0.375||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,openrouter 3
+google/gemini-3.1-pro-preview:batch|1|6||||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3.5-flash|1.5|9|0.15|||||||||0.014
+ 0.75|4.5|0.08|0.0416666667||||||||0.014
+ 2.7|16.2|0.27|0.15||||||||0.014
+ 0.75|4.5|0.075|||||||||0.014
+ 1.5|9|0.15|0.0833333333||||||||0.014
+ 0.75|4.5|0.075|0.0416666667||||||||0.014
+ 2.7|16.2|0.27|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 5,google-vertex-global-priority 2,google-vertex-priority 6,openrouter 4
+google/gemini-3.5-flash-lite|0.3|2.5|0.03|||||||||0.014
+ 0.15|1.25|0.02|0.0416666667||||||||0.014
+ 0.54|4.5|0.05|0.15||||||||0.014
+ 0.15|1.25|0.015|||||||||0.014
+ 0.3|2.5|0.03|0.0833333333||||||||0.014
+ 0.15|1.25|0.015|0.0416666667||||||||0.014
+ 0.54|4.5|0.054|0.15||||||||0.014
+ 0.54|4.5|0.054|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 5,google-vertex-global-priority 6,google-vertex-priority 7,openrouter 4
+google/gemini-3.5-flash-lite:batch|0.15|1.25|0.015|||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3.5-flash:batch|0.75|4.5|0.075|||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3.5-live-translate-preview|3.5|21
+,google-ai-studio
+google/gemini-3.6-flash|0.75|3.75|0.075|||||||||0.014
+ 0.375|1.875|0.0375|0.0208333333||||||||0.014
+ 1.35|6.75|0.135|0.075||||||||0.014
+ 0.375|1.875|0.0375|||||||||0.014
+ 0.75|3.75|0.075|0.0416666667||||||||0.014
+ 1.35|6.75|0.135|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 1,google-vertex-global-priority 2,google-vertex-priority 5,openrouter 4
+google/gemini-3.6-flash:batch|0.375|1.875|0.0375|0.0416666667||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3.7-flash|0.75|3.75|0.075|||||||||0.014
+ 0.375|1.875|0.0375|0.0208333333||||||||0.014
+ 1.35|6.75|0.135|0.075||||||||0.014
+ 0.375|1.875|0.0375|||||||||0.014
+ 0.75|3.75|0.075|0.0416666667||||||||0.014
+ 1.35|6.75|0.135|||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 1,google-vertex-global-priority 2,google-vertex-priority 5,openrouter 4
+google/gemini-3.7-flash:batch|0.375|1.875|0.0375|0.0416666667||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-3.8-flash|0.75|3.75|0.075|||||||||0.014
+ 0.375|1.875|0.0375|0.0208333333||||||||0.014
+ 1.35|6.75|0.135|0.075||||||||0.014
+ 0.375|1.875|0.0375|||||||||0.014
+ 0.75|3.75|0.075|0.0416666667||||||||0.014
+ 1.35|6.75|0.135|||||||||0.014
+ 0.825|4.125|0.0825|0.0416666667||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex,google-vertex-flex 3,google-vertex-global 4,google-vertex-global-flex 1,google-vertex-global-priority 2,google-vertex-priority 5,openrouter 6
+google/gemini-3.8-flash:batch|0.375|1.875|0.0375|0.0416666667||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-4-argon|4|20|0.2|||||||||0.014
+ 2|10|0.1|0.1875||||||||0.014
+ 7.2|36|0.36|0.675||||||||0.014
+ 4|20|0.2
+ 2|10|0.1
+ 4|20|0.2|0.375||||||||0.014
+ 7.2|36|0.36
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3,google-vertex-flex 4,google-vertex-global 5,google-vertex-global-priority 2,google-vertex-priority 6,openrouter 5
+google/gemini-4-argon:batch|2|10|0.1|0.375||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-4-carbon|4|20|0.2|||||||||0.014
+ 2|10|0.1|0.1875||||||||0.014
+ 7.2|36|0.36|0.675||||||||0.014
+ 4|20|0.2
+ 4|20|0.2|0.375||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3,google-vertex-global 4,google-vertex-global-priority 2,openrouter 4
+google/gemini-4-carbon:batch|2|10|0.1|0.375||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-4-hydrogen|1.5|7.5|0.075|||||||||0.014
+ 0.75|3.75|0.0375|0.0416666667||||||||0.014
+ 2.7|13.5|0.135|0.15||||||||0.014
+ 1.5|7.5|0.075
+ 1.5|7.5|0.075|0.0833333333||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3,google-vertex-global 4,google-vertex-global-priority 2,openrouter 4
+google/gemini-4-hydrogen:batch|0.75|3.75|0.0375|0.0833333333||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-4-neon|3|15|0.15|||||||||0.014
+ 1.5|7.5|0.075|0.0416666667||||||||0.014
+ 5.4|27|0.27|0.15||||||||0.014
+ 3|15|0.15
+ 3|15|0.15|0.0833333333||||||||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3,google-vertex-global 4,google-vertex-global-priority 2,openrouter 4
+google/gemini-4-neon:batch|1.5|7.5|0.075|0.0833333333||||||||0.014
+,google-vertex-global,openrouter
+google/gemini-decision-1|0.1|0||||||||||0.014
+,google-ai-studio,openrouter
+google/gemini-embedding-001|0.15|0
+,google-ai-studio,google-vertex,google-vertex-us-central1,openrouter
+google/gemini-embedding-001:batch|0.075|0
+,google-vertex-us-central1,openrouter
+google/gemini-embedding-2|0.2|0
+,google-ai-studio,google-vertex-global,google-vertex-us,openrouter
+google/gemini-embedding-2-preview|0.2|0
+,google-ai-studio,openrouter
+google/gemini-embedding-2:batch|0.1|0
+,google-vertex-global,openrouter
+google/gemini-flash|0.75|3.75|0.075|||||||||0.014
+ 0.375|1.875|0.0375|||||||||0.014
+ 1.35|6.75|0.135|||||||||0.014
+ 1.5|9|0.15
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3
+google/gemini-flash-latest|0.75|3.75|0.075|||||||||0.014
+ 0.375|1.875|0.0375|||||||||0.014
+ 1.35|6.75|0.135|||||||||0.014
+ 1.5|9|0.15
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3
+google/gemini-flash-lite|0.3|2.5|0.03|||||||||0.014
+ 0.15|1.25|0.02|||||||||0.014
+ 0.54|4.5|0.05|||||||||0.014
+ 0.25|1.5|0.025
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3
+google/gemini-flash-lite-latest|0.3|2.5|0.03|||||||||0.014
+ 0.15|1.25|0.02|||||||||0.014
+ 0.54|4.5|0.05|||||||||0.014
+ 0.25|1.5|0.025
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2,google-vertex 3
+google/gemini-nano-banana-2.1|1.5|7.5||||||||||0.014
+ 1.5|7.5|0.15|||||||||0.014
+ 2.7|13.5|0.27|||||||||0.014
+,google-ai-studio,google-vertex 1,google-vertex-global,google-vertex-priority 2,openrouter
+google/gemini-omni-1.1-flash|1.5|9||||||||||0.014
+,google-ai-studio,openrouter
+google/gemini-omni-1.2-flash|1.5|9||||||||||0.014
+,google-ai-studio,openrouter
+google/gemini-pro|2|12|0.2|||200000|4|18|0.4|||0.014
+ 1|6|0.2|||200000|2|9|0.4|||0.014
+ 3.6|21.6|0.36|||200000|7.2|32.4|0.72|||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2
+google/gemini-pro-latest|2|12|0.2|||200000|4|18|0.4|||0.014
+ 1|6|0.2|||200000|2|9|0.4|||0.014
+ 3.6|21.6|0.36|||200000|7.2|32.4|0.72|||0.014
+,google-ai-studio,google-ai-studio-flex 1,google-ai-studio-priority 2
+google/gemma-2-27b-it|0.65|0.65
+,nextbit-int4,openrouter
+google/gemma-3-12b-it|0.05|0.15
+ 0.09|0.29
+ 0.160002|0.515562
+ 0.04|0.12
+ 0.075|0.225
+ 0.35|0.45|0.05
+ 0.05|0.1
+,amazon-bedrock 1,amazon-bedrock-priority 2,deepinfra,deepinfra-bf16,deepinfra-bf16-flex 3,deepinfra-bf16-priority 4,huggingface,nextbit-int4 5,novita 6,openrouter
+google/gemma-3-27b-it|0.08|0.16
+ 0.23|0.38
+ 0.119991|0.198246
+ 0.399993|0.660858
+ 0.064|0.128
+ 0.12|0.24
+ 0.1|0.3|0.04
+ 0.08|0.35|0.04
+ 0.119|0.2
+ 0.08|0.45|0.04
+,amazon-bedrock 1,amazon-bedrock-flex 2,amazon-bedrock-priority 3,deepinfra,deepinfra-fp8,deepinfra-fp8-flex 4,deepinfra-fp8-priority 5,huggingface,nebius 6,nebius-fp8 6,nextbit-fp8 7,novita 8,openrouter,parasail-fp8 9
+google/gemma-3-4b-it|0.05|0.1
+ 0.04|0.08
+ 0.02|0.04
+ 0.07|0.14
+ 0.075|0.15
+ 0.04|0.05|0.02
+,amazon-bedrock 1,amazon-bedrock-flex 2,amazon-bedrock-priority 3,deepinfra,deepinfra-bf16,deepinfra-bf16-flex 1,deepinfra-bf16-priority 4,huggingface 5,openrouter,parasail-bf16 5
+google/gemma-4-26b-a4b|0.13|0.4
+,amazon-bedrock
+google/gemma-4-26b-a4b-it|0.0675|0.225|0.0375
+ 0.07|0.24|0.046
+ 0.04|0.15|0.004
+ 0.1|0.3|0.05
+ 0.04704|0.16954|0.0125
+ 0.07|0.34
+ 0.15|0.6
+ 0.067|0.29|0.039
+ 0.09|0.27|0.049
+ 0.09|0.3|0.05
+ 0.13|0.4
+ 0.13|0.4|0.05
+ 0.09|0.324|0.045
+ 0.2|0.72|0.1
+ 0.05|0.18|0.025
+ 0.14|0.4|0.05
+,akashml-fp4 1,chutes-fp4 2,cloudflare 3,coreweave-bf16 3,darkbloom-int4 4,deepinfra 5,deepinfra-fp8 5,google-vertex-global 6,huggingface,io-net-fp8 7,makora 8,nextbit-fp4 9,novita 10,openrouter,parasail-bf16 11,primeintellect-bf16 12,primeintellect-fast 13,primeintellect-flex 14,siliconflow 15,siliconflow-fp8 15,venice-bf16 11
+google/gemma-4-26b-a4b-it:free|0|0
+,google-ai-studio,openrouter
+google/gemma-4-31b|0.14|0.4
+,amazon-bedrock
+google/gemma-4-31b-it|0.2|0.4
+ 0.12|0.37|0.012
+ 0.1|0.34|0.1
+ 0.14|0.4|0.14
+ 0.16|0.32
+ 0.3|0.6
+ 0.135|0.51|0.075
+ 0.14|0.4
+ 0.34|0.1|0.1
+ 0.12|0.34|0.075
+ 0.125|0.34|0.075
+ 0.15|0.4|0.06
+ 0.2|0.335|0.1
+ 0.38|1.15
+ 0.75|1|0.25
+ 0.12|0.36|0.05
+,chutes-fp4 1,coreweave-fp4 2,crusoe 3,deepinfra,deepinfra-fp8,deepinfra-fp8-flex 4,deepinfra-fp8-priority 5,deepinfra-turbo 6,friendli-zdr 7,huggingface 8,kt 2,makora-fp8 9,modal 8,nextbit-fp4 10,novita 7,open-inference-bf16 2,openrouter,parasail-fp8 11,primeintellect-fp8 12,sambanova 13,siliconflow 14,siliconflow-fp8 14,venice-fp4 15
+google/gemma-4-31b-it:free|0|0
+,google-ai-studio,openrouter
+google/gemma-4-e2b|0.04|0.08
+,amazon-bedrock
+google/gemma-4-e4b-it|0.02|0.1
+,deepinfra
+google/lyria-3-clip-preview|0|0
+,google-ai-studio,openrouter
+google/lyria-3-pro-preview|0|0
+,google-ai-studio,openrouter
+gryphe/mythomax-l2-13b|0.08|0.11
+ 0.09|0.09
+,huggingface,novita 1,openrouter,parasail-fp16
+heygen/heygen-decision-1|0.14|0
+,heygen,openrouter
+heygen/heygen-decision-1-turbo|0.09|0
+,heygen,openrouter
+ibm-granite/granite-4-h-micro|0.017|0.112
+,cloudflare
+ibm-granite/granite-4-h-small|0.0636|0.265
+,watsonx
+ibm-granite/granite-4.2-8b|0.06|0.15|0.015
+ 0.06|0.25|0.015
+,coreweave-bf16,deepinfra 1,openrouter
+inception/mercury-2|0.25|0.75|0.025
+,inception
+inception/mercury-2.5|0.2|0.75|0.02
+,inception
+inception/mercury-3|0.1|0.35|0.01
+,inception
+inception/mercury-edit-2|0.25|0.75|0.025
+,inception
+inclusionai/ling-3.0-flash|0.0168|0.0504|0.0034
+ 0.06|0.18|0.012
+ 0.021|0.063|0.0042
+,antdigital-fp8 1,bailing,deepinfra 1,deepinfra-fp4 1,huggingface 1,novita 1,openrouter 2
+inclusionai/ling-3.0-flash-fin|0.075|0.22|0.015
+,novita
+inclusionai/ling-3.0-flash-sante|0.075|0.22|0.015
+,novita
+inclusionai/ling-3.0-flash-vl|0.06|0.18|0.012
+ 0.075|0.22|0.015
+,deepinfra,deepinfra-fp4,novita 1,openrouter
+inclusionai/ling-3.1-flash|0.3|0.9|0.06
+,antdigital-fp8,novita,openrouter
+inclusionai/ling-3.2-air|0.5|1|0.05
+,featherless-fp8,openrouter
+inclusionai/lingsante-3.1-air-vl|0.06|0.18|0.012
+,deepinfra,deepinfra-fp4,openrouter
+inference-net/schematron-v2-small|0.05|0.23|0.05
+,inference-net-bf16,inference-net-us,openrouter
+inference-net/schematron-v2-turbo|0.03|0.15|0.03
+,inference-net-bf16,inference-net-us,openrouter
+intfloat/e5-base-v2|0.005|0
+,deepinfra-us,openrouter
+intfloat/e5-large-v2|0.01|0
+,deepinfra-us,openrouter
+intfloat/multilingual-e5-large|0.01|0
+,deepinfra-fp32,openrouter
+jaredpalmer/kev-4b|0.042|0
+,openrouter,siliconflow-fp8
+kt/midm-k-3.0-pro|0.2|0.8|0.04
+,kt,openrouter
+liquid/d1-ultra|0.042|0|0.042
+,liquid,openrouter
+liquid/d1.2|0.02|0
+,liquid,openrouter
+liquid/d1.2-ultra|0.042|0
+,liquid,openrouter
+liquid/d1.3-ultra|0.042|0
+,liquid,openrouter
+liquid/lfm-2.5-24b-a2b|0.05|0.7|0.025
+,liquid,openrouter
+liquid/lfm-3-1.7b|0.08|0.2|0.02
+,liquid,openrouter
+liquid/lfm-3-1.7b:free|0|0
+,liquid,openrouter
+liquid/lfm2-24b-a2b|0.03|0.12
+,together
+meta-llama/llama-3.1-70b-instruct|0.72|0.72
+,amazon-bedrock,openrouter
+meta-llama/llama-3.1-8b-instruct|0.05|0.08|0.025
+ 0.22|0.22
+ 0.152|0.287
+ 0.22|0.22|0.22
+ 0.02|0.04
+ 0.02|0.05
+,amazon-bedrock-us-east-1 1,cloudflare 2,coreweave-bf16 3,deepinfra 4,deepinfra-fp8 4,groq,huggingface 4,novita 5,openrouter
+meta-llama/llama-3.2-11b-vision-instruct|0.0485|0.676
+,cloudflare
+meta-llama/llama-3.2-1b|0.027|0.201
+,cloudflare
+meta-llama/llama-3.2-1b-instruct|0.02|0.02
+,novita
+meta-llama/llama-3.2-3b|0.0509|0.335
+,cloudflare
+meta-llama/llama-3.2-3b-instruct|0.05|0.33
+,openrouter,parasail-bf16
+meta-llama/llama-3.3-70b-instruct|0.59|0.79|0.295
+ 0.2|0.52|0.1
+ 0.72|0.72
+ 0.293|2.253
+ 0.71|0.71|0.71
+ 0.1|0.32
+ 0.135|0.4
+ 0.22|0.5|0.11
+ 1.04|1.04
+,akashml-fp8 1,amazon-bedrock 2,amazon-bedrock-us-east-1 2,cloudflare 3,cloudflare-fp8 3,coreweave-fp16 4,deepinfra-turbo 5,google-vertex 2,groq,huggingface 5,novita 6,openrouter,parasail-fp8 7,together 8
+meta-llama/llama-4-maverick|0.35|1|0.17
+,openrouter,parasail-fp8
+meta-llama/llama-4-maverick-17b-instruct|0.2|0.8
+ 0.27|0.85
+,deepinfra,novita 1
+meta-llama/llama-4-scout|0.1|0.3
+ 0.08|0.24
+ 0.15|0.45
+,deepinfra-fp8,deepinfra-fp8-flex 1,deepinfra-fp8-priority 2,openrouter
+meta-llama/llama-4-scout-17b-instruct|0.27|0.85
+ 0.1|0.3
+ 0.18|0.59
+,cloudflare,deepinfra 1,novita 2
+meta-llama/llama-guard-3-8b|0.484|0.03
+,cloudflare
+meta-llama/llama-guard-4-12b|0.18|0.18
+ 0.144|0.144
+ 0.27|0.27
+,deepinfra,deepinfra-bf16,deepinfra-bf16-flex 1,deepinfra-bf16-priority 2,huggingface,openrouter
+meta-llama/llama-prompt-guard-2-22m|0.03|0.03
+,groq
+meta-llama/llama-prompt-guard-2-86m|0.04|0.04
+,groq
+meta/muse-ember|0.1|0.5|0.004|0.125||||||||0.0025
+ 0.1|0.5|0.004
+,google-vertex-global 1,meta,openrouter 1
+meta/muse-ember-1.0|0.1|0.5|0.004|||200000|0.3|1.5|0.012|||0.0025
+,meta
+meta/muse-glimmer-30b|0.3|1.2|0.04
+ 0.35|1.5|0.04
+ 0.4375|1.875|0.05
+,deepinfra,deepinfra-bf16,huggingface,openrouter,together 1,together-us 2
+meta/muse-glimmer-30b:batch|0.24|0.96|0.032
+,deepinfra-bf16,openrouter
+meta/muse-spark-1.1|1.25|4.25|0.15|||||||||0.0025
+,meta,openrouter
+meta/muse-spark-1.2|1.25|4.25|0.15|||||||||0.0025
+,meta,openrouter
+meta/muse-spark-1.2-contributor|0.1|0.2|0.002|||||||||0.0025
+,meta,openrouter
+meta/muse-spark-1.3|1.25|4.25|0.15|||||||||0.0025
+ 1.25|4.25|0.15
+,google-vertex-global 1,meta,openrouter 1
+meta/muse-spark-1.3-contributor|0.1|0.2|0.002|||||||||0.0025
+,meta,openrouter
+meta/muse-spark-open|1.25|4.25|0.15
+,baseten-fp4,fireworks,huggingface,modal,nebius,nebius-fp4,openrouter,together
+meta/muse-wonder|4|20|0.2|||||||||0.0025
+ 4|20|0.2
+,google-vertex-global 1,meta,openrouter
+meta/muse-wonder-1.0|4|20|0.2|||||||||0.0025
+,meta
+microsoft/microsoft-decision-1|0.042|0
+,azure,openrouter
+microsoft/microsoft-decision-1.1|0.042|0
+,azure,openrouter
+microsoft/phi-4|0.07|0.14
+ 0.125|0.5
+ 0.056|0.112
+,azure 1,deepinfra,deepinfra-bf16,deepinfra-bf16-flex 2,huggingface,openrouter
+microsoft/wizardlm-2-8x22b|0.62|0.62
+,huggingface,novita
+mindlab/macaron-v1-tall|0.2475|1.43|0.044
+,novita
+mindlab/macaron-v1-venti|0.825|2.475|0.165
+,novita
+minimax/minimax-m1-80k|0.55|2.2
+,huggingface,novita
+minimax/minimax-m2|0.3|1.2
+,amazon-bedrock,huggingface,minimax
+minimax/minimax-m2.1|0.3|1.2|0.03|0.375
+ 0.3|1.2
+,amazon-bedrock 1,huggingface 1,minimax
+minimax/minimax-m2.5|0.3|1.2|0.03|0.375
+ 0.3|1.2
+ 0.15|1.15|0.03
+ 0.3|1.2|0.06
+ 0.3|1.2|0.03
+,amazon-bedrock 1,deepinfra 2,digitalocean 3,huggingface 3,minimax,novita 4,openrouter 3,siliconflow 4,together 3
+minimax/minimax-m2.5-highspeed|0.6|2.4|0.03|0.375
+,minimax
+minimax/minimax-m2.7|0.3|1.2|0.06|0.375
+ 0.25|1|0.05
+ 0.6|1.8
+ 0.3|1.2|0.06
+,deepinfra 1,groq 2,huggingface 2,minimax,novita 3,openrouter 2,together 3
+minimax/minimax-m2.7-highspeed|0.6|2.4|0.06|0.375
+,minimax,novita
+minimax/minimax-m3|0.3|1.2|0.06|||512000|0.6|2.4|0.12
+ 0.23|0.96|0.05
+ 0.28|1.1|0.056
+ 0.224|0.88|0.0448
+ 0.3|1.2|0.06
+ 0.3|1.2|0.06|||524288|0.6|2.4|0.12
+ 0.45|1.8|0.09
+,coreweave-fp4 1,deepinfra 2,deepinfra-fp8 2,deepinfra-fp8-flex 3,fireworks 4,huggingface 1,minimax,nebius 4,novita 5,openrouter 4,parasail-fast 6,parasail-fp8 4,siliconflow 4,together 4,venice-fp8 4
+minimax/minimax-m3:batch|0.224|0.88|0.0448
+,deepinfra-fp8,openrouter
+minimax/minimax-m3.1-flash|0.15|0.6|0.015
+ 0.135|0.54|0.0135
+ 0.3|1.2|0.03
+ 0.1875|0.75|0.01875
+,digitalocean,fireworks,huggingface 1,inferact-vllm-nvfp4 1,inference-net-fp4,inference-net-fp4-us,minimax,nebius,nebius-fp4,novita,openrouter,parasail-fp8,sambanova 2,together,venice 3
+minimax/minimax-m4|0.8|3.1|0.05
+,minimax,openrouter
+mistralai/codestral|0.3|0.9|0.03
+,mistral
+mistralai/codestral-2508|0.3|0.9|0.03
+ 0.3|0.9
+,google-vertex 1,mistral,openrouter
+mistralai/codestral-2508:batch|0.15|0.45|0.015
+,mistral,openrouter
+mistralai/codestral-embed-2505|0.15|0
+,mistral-zdr,openrouter
+mistralai/devstral|0.4|2
+,mistral
+mistralai/devstral-2512|0.4|2
+,mistral
+mistralai/devstral-medium|0.4|2
+,mistral
+mistralai/magistral-medium|1.5|7.5|0.15
+,mistral
+mistralai/ministral-14b|0.2|0.2|0.02
+,mistral
+mistralai/ministral-14b-2512|0.2|0.2|0.02
+,mistral,mistral-zdr,openrouter
+mistralai/ministral-3b|0.1|0.1|0.01
+,mistral
+mistralai/ministral-3b-2512|0.1|0.1|0.01
+,mistral,mistral-zdr,openrouter
+mistralai/ministral-8b|0.15|0.15|0.015
+,mistral
+mistralai/ministral-8b-2512|0.15|0.15|0.015
+,mistral,mistral-zdr,openrouter
+mistralai/ministral-8b-2512:batch|0.075|0.075|0.0075
+,mistral,openrouter
+mistralai/mistral-embed|0.1|0|0.01
+,mistral
+mistralai/mistral-embed-2312|0.1|0
+,mistral-zdr,openrouter
+mistralai/mistral-large|0.7|2.1|0.07
+,mistral
+mistralai/mistral-large-2512|0.5|1.5|0.05
+ 0.5|1.5
+,amazon-bedrock 1,mistral,mistral-zdr,openrouter
+mistralai/mistral-large-2512:batch|0.25|0.75|0.025
+,mistral,openrouter
+mistralai/mistral-large-4|0.7|2.1|0.07
+,huggingface,mistral
+mistralai/mistral-large-4-0|0.7|2.1|0.07
+,mistral-zdr,openrouter
+mistralai/mistral-large-4.0-8|0.7|2.1|0.07
+,mistral
+mistralai/mistral-medium|1.5|7.5|0.15
+,mistral
+mistralai/mistral-medium-2505|0.4|2
+,mistral
+mistralai/mistral-medium-2508|0.4|2
+,mistral
+mistralai/mistral-medium-2604|1.5|7.5|0.15
+,mistral
+mistralai/mistral-medium-3-5|1.5|7.5
+,mistral-zdr,openrouter
+mistralai/mistral-medium-3-5:batch|0.75|3.75
+,mistral,openrouter
+mistralai/mistral-nemo|0.029|0.03
+ 0.0232|0.024
+ 0.023|0.03|0.015
+ 0.03|0.03|0.03
+ 0.03|0.03
+,deepinfra,deepinfra-fp8,deepinfra-fp8-flex 1,io-net-fp8 2,nextbit-int4 3,openrouter,parasail-fp8 4
+mistralai/mistral-small-24b-instruct-2501|0.05|0.08
+ 0.04|0.064
+,deepinfra,deepinfra-fp8,deepinfra-fp8-flex 1,openrouter
+mistralai/mistral-small-2506|0.1|0.3
+,mistral
+mistralai/mistral-small-2603|0.15|0.6|0.015
+,mistral,mistral-zdr,openrouter
+mistralai/mistral-small-2603:batch|0.075|0.3|0.0075
+,mistral,openrouter
+mistralai/mistral-small-3.1-24b-instruct|0.351|0.555
+,cloudflare,openrouter
+mistralai/mistral-small-3.1-24b-instruct-2503|0.351|0.555
+,cloudflare
+mistralai/mistral-small-3.2-24b-instruct|0.075|0.2
+ 0.06|0.16
+ 0.1125|0.3
+ 0.09|0.3|0.05
+,deepinfra,deepinfra-fp8,deepinfra-fp8-flex 1,deepinfra-fp8-priority 2,openrouter,parasail-bf16 3,venice-fp8
+mistralai/pixtral-12b|0.15|0.15
+,mistral
+mistralai/pixtral-large-2502|2|6
+,amazon-bedrock,openrouter
+mistralai/voxtral-small|0.1|0.3
+,mistral
+mistralai/voxtral-small-24b-2507|0.1|0.3|0.01
+,mistral-zdr,openrouter
+mistralai/voxtral-small-2507|0.1|0.3
+,mistral
+modal/zai-org/glm-5.2|1.4|4.4|0.26
+,modal
+mongodb/voyage-4|0.06|0
+,openrouter,voyageai
+mongodb/voyage-4-large|0.12|0
+,openrouter,voyageai
+mongodb/voyage-4-lite|0.02|0
+,openrouter,voyageai
+mongodb/voyage-code-4|0.12|0
+,openrouter,voyageai
+mongodb/voyage-multimodal-3.5|0.12|0
+,openrouter,voyageai
+moonshotai/kimi-k2-0711-preview|0.6|2.5|0.15
+,moonshotai
+moonshotai/kimi-k2-0905|0.6|2.5
+,huggingface,novita
+moonshotai/kimi-k2-0905-preview|0.6|2.5|0.15
+,moonshotai
+moonshotai/kimi-k2-instruct|0.57|2.3
+,huggingface,novita
+moonshotai/kimi-k2-thinking|0.6|2.5|0.15
+ 0.6|2.5
+ 0.6|2.5|0.06
+,amazon-bedrock 1,google-vertex 2,huggingface,moonshotai,novita
+moonshotai/kimi-k2-thinking-turbo|1.15|8|0.15
+,moonshotai
+moonshotai/kimi-k2.5|0.6|3|0.1
+ 0.6|3
+ 0.45|2.25|0.07
+ 0.5|2.5|0.15
+,amazon-bedrock 1,amazon-bedrock-us-east-2 1,azure,deepinfra 2,huggingface 1,moonshotai,novita,openrouter 3,siliconflow 3,siliconflow-int4 3
+moonshotai/kimi-k2.6|0.95|4|0.16
+ 0.39|1.8|0.039
+ 0.65|3.41|0.15
+ 0.7|3.5|0.35
+ 0.75|3.5|0.15
+ 0.6|2.8|0.12
+ 1.125|5.25|0.225
+ 0.57|2.4|0.114
+ 0.741|3.6|0.16
+ 0.8|3.4|0.16
+ 0.75|3.5|0.16
+ 0.77|3.4|0.14
+,azure,chutes-int4 1,cloudflare,coreweave-fp4 2,crusoe-bf16 3,deepinfra 4,deepinfra-fp4 4,deepinfra-fp4-flex 5,deepinfra-fp4-priority 6,digitalocean 7,huggingface 7,inceptron-int4 8,moonshotai,novita 9,openrouter,parasail-int4 10,siliconflow 11,siliconflow-fp8 11,venice-int4 10
+moonshotai/kimi-k2.7-code|0.95|4|0.19
+ 0.6|3|0.12
+ 0.68|3.4|0.136|0.85
+ 0.63|3.5|0.15
+ 1.9|8|0.38
+ 0.8592|3.8|0.1799
+ 0.85916|3.8|0.17993
+,alibaba-fp8,azure,cloudflare,coreweave-int4 1,deepinfra 2,huggingface 1,inceptron-int4 3,moonshotai,moonshotai-highspeed 4,novita,openrouter 3,siliconflow 5,siliconflow-fp8 6
+moonshotai/kimi-k2.7-code-highspeed|1.9|8|0.38
+,moonshotai
+moonshotai/kimi-k3|3|15|0.3|3
+ 3.45|17.25|0.345
+ 3.3|16.5|0.33|4.125
+ 3|15|0.3|3.75
+ 3|15|0.3
+ 1.85|9.5|0.140045
+ 2.85|14.25|0.285|3.563
+ 2.85|14.25|0.285
+ 2.55|12.95|0.255
+ 4.5|22.5|0.45
+ 2.1|10.5|0.21
+ 0.45|18|0.4
+ 1.07|15.75|0.107
+ 2|15|0.2
+ 0.8|18|0.4
+ 0.192|15.9|0.182
+ 0.1453|12.2894|0.14
+ 0.345|16.58|0.1725
+ 2.7|13.5|0.27
+ 0.153|16|0.152
+ 0.276|9.6|0.13
+,alibaba 1,amazon-bedrock 2,amazon-bedrock-global 3,amazon-bedrock-us-east-1 2,amazon-bedrock-us-east-2 3,azure 4,baseten-fp8 4,chutes-mxfp4 5,deepinfra 6,deepinfra-mxfp4 7,digitalocean 8,fireworks 4,fireworks-fast 9,fireworks-spot 10,fireworks-us 9,inference-net-fast 11,inference-net-fp4 12,inference-net-us 12,inference-net-us-fast 11,kt 13,makora-fp4 14,modal-mxfp4 4,moonshotai,nebius 4,nebius-fp4 4,novita,openrouter 15,parasail-fast 9,parasail-fp4 4,relace-fp4 16,river 4,sail-research-fp4 17,siliconflow 18,together 4,wafer 15,wafer-fast 19,wafer-us 20
+moonshotai/kimi-k3:batch|2.28|11.4|0.228
+,deepinfra-bf16,openrouter
+moonshotai/kimi-k3.1-pro|2|10|0.2|2
+ 1.75|10|0.18
+ 2.3|11.5|0.23
+ 4.6|23|0.23
+ 4.4|22|0.22|5.5
+ 4|20|0.2|5
+ 2.5|12.5|0.25
+ 2|10|0.2
+ 1.9|9.5|0.19
+ 1.34|6.7|0.134
+ 0.253|8.1|0.18
+ 2.7|13.5|0.27
+ 1.8|9|0.198
+ 2|9.49|0.2
+ 4|20|0.2
+ 1.306|8.55|0.163
+ 1.4|7|0.14
+ 1.8|9|0.18
+ 0.2403|8.1523|0.2
+ 1.2|9.35|0.1
+,akashml-fp4 1,alibaba 2,alibaba-prime 3,amazon-bedrock 4,amazon-bedrock-global 5,amazon-bedrock-us-east-1 4,amazon-bedrock-us-east-2 5,azure 6,baseten-fp8 7,deepinfra 8,deepinfra-bf16 7,digitalocean 8,doubleword-mxfp4 9,fireworks 7,fireworks-us 6,huggingface 10,inference-net-fast 11,inference-net-mxfp4 12,inference-net-mxfp4-us 12,inference-net-us-fast 11,makora 13,modal-mxfp4 7,moonshotai,moonshotai-highspeed 14,moonshotai-mxfp4 7,morph-fp8 15,nebius 7,nebius-fp4 7,nex-agi-mxfp4 7,novita,openrouter 10,parasail-fp4 7,pareto-inference-mxfp4 16,particle-ai-mxfp4 17,primalabs-mxfp4 7,reka 7,relace-fp4 18,river 7,sail-research-fp4 19,sail-research-fp4-us 19,together 7,wafer-mxfp4 17,wafer-us 10
+moonshotai/kimi-k3.1-pro-highspeed|4|20|0.2|4
+ 4.4|22|0.22|5.5
+ 4|20|0.2|5
+,amazon-bedrock 1,amazon-bedrock-global 2,moonshotai,novita
+moonshotai/kimi-k3.1-pro:batch|0.372|5.583|0.1
+ 0.7|6|0.1
+,morph-fp8,openrouter,sail-research-fp4 1
+morph/auto|0.85|1.55
+,morph
+morph/morph-v3-fast|0.8|1.2
+,morph,morph-fp8,openrouter
+morph/morph-v3-fast:batch|0.4|0.6
+,morph-us,openrouter
+morph/morph-v3-large|0.9|1.9
+,morph,morph-fp8,openrouter
+morph/morph-v3-large:batch|0.45|0.95
+,morph-fp8,openrouter
+morph/reflex|0.042|0|0.002
+,morph-bf16,openrouter
+motif-technologies/motif-3|0.3|1.2|0.06
+,kt,openrouter
+nace-ai/drex-max|0.06|0|0.06
+ 0.12|0|0.12
+,deepinfra-us 1,openrouter
+nace-ai/drex-max-finance|0.06|0|0.06
+ 0.12|0|0.12
+,deepinfra-us 1,openrouter
+nace-ai/drex-v1.5|0.04|0
+,deepinfra-us,openrouter
+nace-ai/drex-v2.0|0.06|0
+,deepinfra-us,openrouter
+nousresearch/hermes-2-pro-llama-3-8b|0.14|0.14
+,novita
+nousresearch/hermes-4-405b|1|3|0.2
+,huggingface,nebius,nebius-fp8,openrouter
+nvidia/nemotron-3-embed-1b:free|0|0
+,nvidia,openrouter
+nvidia/nemotron-3-nano-30b-a3b|0.06|0.24|0.012
+ 0.06|0.24
+ 0.05|0.2|0.025
+ 0.05|0.2
+,amazon-bedrock 1,deepinfra 2,huggingface,nebius,nebius-fp8,novita 3,openrouter
+nvidia/nemotron-3-nano-omni-30b-a3b-reasoning|0.2|0.8
+,deepinfra
+nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free|0|0
+,nvidia,openrouter
+nvidia/nemotron-3-super-120b-a12b|0.075|0.4
+ 0.15|0.65
+ 0.5|1.5
+ 0.06|0.32
+ 0.1125|0.6
+ 0.3|0.9|0.06
+,amazon-bedrock 1,cloudflare 2,deepinfra,deepinfra-bf16,deepinfra-bf16-flex 3,deepinfra-bf16-priority 4,huggingface,nebius 5,openrouter
+nvidia/nemotron-3-ultra-550b-a55b|0.5|2.15|0.1
+ 0.66|2.64|0.13
+ 0.6|2.4|0.12
+ 0.5|2.2|0.1|0.625
+ 0.5|2.2|0.1
+ 0.4|1.76|0.08
+ 0.75|3.3|0.15
+ 0.25|2|0.1
+ 1|3|0.12
+ 0.6|3.6|0.2
+,azure 1,baseten-fp4-us 2,coreweave-bf16,deepinfra 3,deepinfra-fp4 4,deepinfra-fp4-flex 5,deepinfra-fp4-priority 6,fireworks 2,huggingface,kt 7,nebius 8,openrouter,together 9,venice-fp8 4
+nvidia/nemotron-3-ultra-550b-a55b:free|0|0
+,nvidia,openrouter
+nvidia/nemotron-3.5-embed-1b:free|0|0
+,nvidia-bf16,openrouter
+nvidia/nemotron-3.5-embed-8b:free|0|0
+,nvidia-bf16,openrouter
+nvidia/nemotron-3.5-lightning|0.06|0.16|0.03
+ 0.07|0.2|0.04
+ 0.02|0.096|0.01
+ 0.05|0.2|0.01
+ 0.06|0.24|0.03
+ 0.075|0.3
+,coreweave-bf16 1,darkbloom-int4 2,deepinfra,deepinfra-bf16,fireworks 3,nebius 4,openrouter,venice-fp4 5
+nvidia/nemotron-3.5-lightning:free|0|0
+,nvidia-nvfp4,openrouter
+nvidia/nemotron-3.5-super-vl|0.15|0.47|0.02
+ 0.2|0.5|0.04
+ 0.1|0.4|0.08
+ 0.06|0.35|0.01
+ 0.15|0.5|0.02
+ 1.67|1.6|0.65
+ 0.3|0.9|0.06
+ 0.15|0.45|0.02
+,baseten-fp4 1,coreweave-nvfp4,crusoe-bf16 2,darkbloom-nvfp4 3,deepinfra-fp4 4,io-net-nvfp4 5,nebius-fp4 6,openrouter,primalabs-nvfp4 4,primeintellect-nvfp4 7,river 7,together 4,venice-fp4 1
+nvidia/nemotron-3.5-super-vl-120b-a12b|0.15|0.5|0.02
+ 0.3|0.9|0.06
+,deepinfra,nebius 1,together
+nvidia/nemotron-3.5-super-vl:free|0|0
+,nvidia,openrouter
+nvidia/switchyard|0|0
+openai/chatgpt-image|5|10|1.25|||||||||0.01
+,openai
+openai/codex-mini|1.5|6|0.375
+,azure
+openai/gpt-3.5-turbo|0.5|1.5||||||||||0.01
+,openai
+openai/gpt-3.5-turbo-0125|0.5|1.5
+,azure
+openai/gpt-3.5-turbo-1106|1|2
+,azure
+openai/gpt-3.5-turbo-instruct|1.5|2
+,azure
+openai/gpt-4|30|60||||||||||0.01
+,openai
+openai/gpt-4-turbo|10|30||||||||||0.01
+ 10|30
+,azure 1,openai
+openai/gpt-4-turbo-vision|10|30
+,azure
+openai/gpt-4.1|2|8|0.5|||||||||0.01
+ 2|8|0.5|||||||||0.014
+ 3.5|14|0.875|||||||||0.014
+ 3.5|14|0.875|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-priority 3,openrouter
+openai/gpt-4.1-2025-04-14|2|8|0.5|||||||||0.01
+ 2|8|0.5|||||||||0.014
+ 3.5|14|0.875|||||||||0.014
+ 3.5|14|0.875|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-priority 3
+openai/gpt-4.1-mini|0.4|1.6|0.1|||||||||0.01
+ 0.4|1.6|0.1|||||||||0.014
+ 0.7|2.8|0.175|||||||||0.014
+ 0.7|2.8|0.175|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-priority 3,openrouter
+openai/gpt-4.1-mini-2025-04-14|0.4|1.6|0.1|||||||||0.01
+ 0.4|1.6|0.1|||||||||0.014
+ 0.7|2.8|0.175|||||||||0.014
+ 0.7|2.8|0.175|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-priority 3
+openai/gpt-4.1-mini:batch|0.2|0.8|0.05|||||||||0.01
+,openrouter
+openai/gpt-4.1-nano|0.1|0.4|0.025|||||||||0.01
+ 0.1|0.4|0.025|||||||||0.014
+ 0.2|0.8|0.05|||||||||0.01
+ 0.1|0.4|0.03
+,azure 1,openai,openai-priority 2,openrouter 3
+openai/gpt-4.1:batch|1|4|0.25|||||||||0.01
+,openrouter
+openai/gpt-4o|2.5|10|1.25|||||||||0.01
+ 2.5|10|1.25|||||||||0.014
+ 4.25|17|2.125|||||||||0.01
+ 2.5|10|1.25
+,azure 1,openai,openai-priority 2,openrouter 3
+openai/gpt-4o-2024-05-13|5|15||||||||||0.01
+ 5|15
+ 8.75|26.25||||||||||0.01
+,azure 1,openai,openai-priority 2,openrouter 1
+openai/gpt-4o-2024-08-06|2.5|10|1.25|||||||||0.01
+ 2.5|10|1.25
+ 4.25|17|2.125|||||||||0.01
+,azure 1,openai,openai-priority 2,openrouter 1
+openai/gpt-4o-2024-11-20|2.5|10|1.25|||||||||0.01
+ 4.25|17|2.125|||||||||0.01
+ 2.5|10|1.25
+,openai,openai-priority 1,openrouter 2
+openai/gpt-4o-mini|0.15|0.6|0.075|||||||||0.01
+ 0.15|0.6|0.075|||||||||0.014
+ 0.250005|1.00002|0.1250025|||||||||0.01
+ 0.15|0.6|0.075
+,azure 1,openai,openai-priority 2,openrouter 3
+openai/gpt-4o-mini-2024-07-18|0.15|0.6|0.075|||||||||0.01
+ 0.15|0.6|0.075|||||||||0.014
+ 0.250005|1.00002|0.1250025|||||||||0.01
+ 0.15|0.6|0.075
+,azure 1,openai,openai-priority 2,openrouter 3
+openai/gpt-4o-mini:batch|0.075|0.3|0.0375
+,openrouter
+openai/gpt-4o:batch|1.25|5|0.625
+,openrouter
+openai/gpt-5|1.25|10|0.125|||||||||0.01
+ 1.25|10|0.125|||||||||0.014
+ 2.5|20|0.25|||||||||0.014
+ 0.625|5|0.0625|||||||||0.01
+ 2.5|20|0.25|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-default,openai-flex 3,openai-priority 4,openrouter
+openai/gpt-5-2025-08-07|1.25|10|0.125|||||||||0.01
+ 1.25|10|0.125|||||||||0.014
+ 2.5|20|0.25|||||||||0.014
+ 0.625|5|0.0625|||||||||0.01
+ 2.5|20|0.25|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-flex 3,openai-priority 4
+openai/gpt-5-codex|1.25|10|0.125|||||||||0.014
+,azure
+openai/gpt-5-image|10|10|1.25|||||||||0.01
+,openai,openrouter
+openai/gpt-5-mini|0.25|2|0.025|||||||||0.01
+ 0.25|2|0.025|||||||||0.014
+ 0.45|3.6|0.045|||||||||0.014
+ 0.125|1|0.0125|||||||||0.01
+ 0.45|3.6|0.045|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-flex 3,openai-priority 4,openrouter
+openai/gpt-5-mini-2025-08-07|0.25|2|0.025|||||||||0.01
+ 0.25|2|0.025|||||||||0.014
+ 0.45|3.6|0.045|||||||||0.014
+ 0.125|1|0.0125|||||||||0.01
+ 0.45|3.6|0.045|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-flex 3,openai-priority 4
+openai/gpt-5-mini:batch|0.125|1|0.0125|||||||||0.01
+,openrouter
+openai/gpt-5-nano|0.05|0.4|0.005|||||||||0.01
+ 0.05|0.4|0.005|||||||||0.014
+ 0.025|0.2|0.0025|||||||||0.01
+,azure 1,openai,openai-flex 2,openrouter
+openai/gpt-5-nano-2025-08-07|0.05|0.4|0.005|||||||||0.01
+ 0.05|0.4|0.005|||||||||0.014
+ 0.025|0.2|0.0025|||||||||0.01
+,azure 1,openai,openai-flex 2
+openai/gpt-5-nano:batch|0.025|0.2|0.0025|||||||||0.01
+,openai,openrouter
+openai/gpt-5-pro|15|120||||||||||0.01
+ 15|120||||||||||0.014
+,azure 1,openai,openrouter
+openai/gpt-5-pro-2025-10-06|15|120||||||||||0.01
+ 15|120||||||||||0.014
+,azure 1,openai
+openai/gpt-5-pro:batch|7.5|60||||||||||0.01
+,openrouter
+openai/gpt-5:batch|0.625|5|0.0625|||||||||0.01
+,openrouter
+openai/gpt-5.1|1.25|10|0.125|||||||||0.01
+ 1.25|10|0.125|||||||||0.014
+ 2.5|20|0.25|||||||||0.014
+ 2.5|20|0.25|||||||||0.01
+ 0.625|5|0.0625|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-fast 3,openai-flex 4,openai-priority 3,openrouter
+openai/gpt-5.1-2025-11-13|1.25|10|0.125|||||||||0.01
+ 1.25|10|0.125|||||||||0.014
+ 2.5|20|0.25|||||||||0.014
+ 0.625|5|0.0625|||||||||0.01
+ 2.5|20|0.25|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-flex 3,openai-priority 4
+openai/gpt-5.1-codex|1.25|10|0.13
+ 1.25|10|0.125|||||||||0.014
+,azure 1,openrouter
+openai/gpt-5.1-codex-max|1.25|10|0.125
+ 1.25|10|0.125|||||||||0.014
+,azure 1,openrouter
+openai/gpt-5.1-codex-mini|0.25|2|0.03
+ 0.25|2|0.025|||||||||0.014
+,azure 1,openrouter
+openai/gpt-5.1:batch|0.625|5|0.0625|||||||||0.01
+,openrouter
+openai/gpt-5.2|1.75|14|0.175|||||||||0.01
+ 1.75|14|0.175|||||||||0.014
+ 3.5|28|0.35|||||||||0.014
+ 3.5|28|0.35|||||||||0.01
+ 0.875|7|0.0875|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-fast 3,openai-flex 4,openai-priority 3,openrouter
+openai/gpt-5.2-2025-12-11|1.75|14|0.175|||||||||0.01
+ 1.75|14|0.175|||||||||0.014
+ 3.5|28|0.35|||||||||0.014
+ 0.875|7|0.0875|||||||||0.01
+ 3.5|28|0.35|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-flex 3,openai-priority 4
+openai/gpt-5.2-chat|1.75|14|0.175
+,openai,openrouter
+openai/gpt-5.2-codex|1.75|14|0.175
+ 1.75|14|0.175|||||||||0.014
+,azure 1,openrouter
+openai/gpt-5.2-pro|21|168||||||||||0.01
+,openai,openrouter
+openai/gpt-5.2-pro-2025-12-11|21|168||||||||||0.01
+,openai
+openai/gpt-5.2-pro:batch|10.5|84||||||||||0.01
+,openrouter
+openai/gpt-5.2:batch|0.875|7|0.0875|||||||||0.01
+,openrouter
+openai/gpt-5.3-chat|1.75|14|0.175
+,openai
+openai/gpt-5.3-codex|1.75|14|0.175|||||||||0.01
+ 1.75|14|0.175|||||||||0.014
+ 3.5|28|0.35|||||||||0.014
+ 3.5|28|0.35|||||||||0.01
+,azure 1,azure-priority 2,openai,openai-fast 3,openai-priority 3,openrouter
+openai/gpt-5.3-codex-spark|1.75|14|0.175
+,openai
+openai/gpt-5.4|2.5|15|0.25|||272000|5|22.5|0.5|||0.01
+ 2.75|16.5|0.275
+ 2.5|15|0.25|||272000|5|22.5|0.5|||0.014
+ 1.25|7.5|0.125|||272000|2.5|11.25|0.25|||0.014
+ 5|30|0.5|||272000|10|45|1|||0.014
+ 5|30|0.5|||||||||0.01
+ 1.25|7.5|0.125|||272000|2.5|11.25|0.25|||0.01
+ 5|30|0.5|||272000|10|45|1|||0.01
+ 2.5|15|0.25|||||||||0.01
+,amazon-bedrock 1,azure 2,azure-flex 3,azure-priority 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-5.4-2026-03-05|2.5|15|0.25|||272000|5|22.5|0.5|||0.01
+ 2.75|16.5|0.275
+ 2.5|15|0.25|||272000|5|22.5|0.5|||0.014
+ 1.25|7.5|0.125|||272000|2.5|11.25|0.25|||0.014
+ 5|30|0.5|||272000|10|45|1|||0.014
+ 1.25|7.5|0.125|||272000|2.5|11.25|0.25|||0.01
+ 5|30|0.5|||272000|10|45|1|||0.01
+,amazon-bedrock 1,azure 2,azure-flex 3,azure-priority 4,openai,openai-flex 5,openai-priority 6
+openai/gpt-5.4-image-2|8|15|2|||||||||0.01
+,openai,openrouter
+openai/gpt-5.4-mini|0.75|4.5|0.075|||||||||0.01
+ 0.75|4.5|0.075|||||||||0.014
+ 0.375|2.25|0.0375|||||||||0.014
+ 1.5|9|0.15|||||||||0.014
+ 1.5|9|0.15|||||||||0.01
+ 0.375|2.25|0.0375|||||||||0.01
+,azure 1,azure-flex 2,azure-priority 3,openai,openai-fast 4,openai-flex 5,openai-priority 4,openrouter
+openai/gpt-5.4-mini-2026-03-17|0.75|4.5|0.075|||||||||0.01
+ 0.75|4.5|0.075|||||||||0.014
+ 0.375|2.25|0.0375|||||||||0.014
+ 1.5|9|0.15|||||||||0.014
+ 0.375|2.25|0.0375|||||||||0.01
+ 1.5|9|0.15|||||||||0.01
+,azure 1,azure-flex 2,azure-priority 3,openai,openai-flex 4,openai-priority 5
+openai/gpt-5.4-mini:batch|0.375|2.25|0.0375|||||||||0.01
+,openrouter
+openai/gpt-5.4-nano|0.2|1.25|0.02|||||||||0.01
+ 0.2|1.25|0.02|||||||||0.014
+ 0.1|0.625|0.01|||||||||0.014
+ 0.1|0.625|0.01|||||||||0.01
+,azure 1,azure-flex 2,openai,openai-flex 3,openrouter
+openai/gpt-5.4-nano-2026-03-17|0.2|1.25|0.02|||||||||0.01
+ 0.2|1.25|0.02|||||||||0.014
+ 0.1|0.625|0.01|||||||||0.014
+ 0.1|0.625|0.01|||||||||0.01
+,azure 1,azure-flex 2,openai,openai-flex 3
+openai/gpt-5.4-nano:batch|0.1|0.625|0.01|||||||||0.01
+,openrouter
+openai/gpt-5.4-pro|30|180||||272000|60|270||||0.01
+ 30|180||||272000|60|270||||0.014
+ 15|90||||272000|30|135||||0.014
+ 15|90||||272000|30|135||||0.01
+ 30|180||||||||||0.01
+,azure 1,azure-flex 2,openai,openai-flex 3,openrouter 4
+openai/gpt-5.4-pro-2026-03-05|30|180||||272000|60|270||||0.01
+ 30|180||||272000|60|270||||0.014
+ 15|90||||272000|30|135||||0.014
+ 15|90||||272000|30|135||||0.01
+,azure 1,azure-flex 2,openai,openai-flex 3
+openai/gpt-5.4-pro:batch|15|90||||||||||0.01
+,openrouter
+openai/gpt-5.4:batch|1.25|7.5|0.125|||||||||0.01
+,openrouter
+openai/gpt-5.5|5|30|0.5|||272000|10|45|1|||0.01
+ 5.5|33|0.55
+ 5|30|0.5|||272000|10|45|1|||0.014
+ 12.5|75|1.25|||272000|25|112.5|2.5|||0.014
+ 12.5|75|1.25|||||||||0.01
+ 2.5|15|0.25|||272000|5|22.5|0.5|||0.01
+ 12.5|75|1.25|||272000|25|112.5|2.5|||0.01
+ 5|30|0.5|||||||||0.01
+,amazon-bedrock 1,azure 2,azure-priority 3,openai,openai-fast 4,openai-flex 5,openai-priority 6,openrouter 7
+openai/gpt-5.5-2026-04-23|5|30|0.5|||272000|10|45|1|||0.01
+ 5.5|33|0.55
+ 5|30|0.5|||272000|10|45|1|||0.014
+ 12.5|75|1.25|||272000|25|112.5|2.5|||0.014
+ 2.5|15|0.25|||272000|5|22.5|0.5|||0.01
+ 12.5|75|1.25|||272000|25|112.5|2.5|||0.01
+,amazon-bedrock 1,azure 2,azure-priority 3,openai,openai-flex 4,openai-priority 5
+openai/gpt-5.5-pro|30|180||||272000|60|270||||0.01
+ 15|90||||272000|30|135||||0.01
+ 30|180||||||||||0.01
+,openai,openai-flex 1,openrouter 2
+openai/gpt-5.5-pro-2026-04-23|30|180||||272000|60|270||||0.01
+ 15|90||||272000|30|135||||0.01
+,openai,openai-flex 1
+openai/gpt-5.5-pro:batch|15|90||||||||||0.01
+,openrouter
+openai/gpt-5.5:batch|2.5|15|0.25|||||||||0.01
+,openrouter
+openai/gpt-5.6|5|30|0.5|6.25||272000|10|45|1|12.5||0.01
+ 2.5|15|0.25|3.125||272000|5|22.5|0.5|6.25||0.01
+ 10|60|1|12.5||272000|20|90|2|25||0.01
+,openai,openai-flex 1,openai-priority 2
+openai/gpt-5.6-cyber|12.5|75|1.25|15.625||||||||0.01
+,openrouter
+openai/gpt-5.6-luna|0.2|1.2|0.02|0.25||272000|0.4|1.8|0.04|0.5||0.01
+ 0.2|1.2|0.02|0.25||272000|0.4|1.8|0.04|0.5
+ 0.2|1.2|0.02|0.25||272000|0.4|1.8|0.04|0.5||0.014
+ 0.1|0.6|0.01|0.125||272000|0.2|0.9|0.02|0.25||0.014
+ 0.4|2.4|0.04|0.5||272000|0.8|3.6|0.08|1||0.014
+ 0.4|2.4|0.04|0.5||||||||0.01
+ 0.1|0.6|0.01|0.125||272000|0.2|0.9|0.02|0.25||0.01
+ 0.4|2.4|0.04|0.5||272000|0.8|3.6|0.08|1||0.01
+ 0.2|1.2|0.02|0.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,azure-flex 3,azure-priority 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-5.6-luna-pro|0.2|1.2|0.02|0.25||||||||0.01
+ 0.4|2.4|0.04|0.5||||||||0.01
+ 0.1|0.6|0.01|0.125||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openrouter
+openai/gpt-5.6-luna-pro:batch|0.1|0.6|0.01|||||||||0.01
+,openai,openrouter
+openai/gpt-5.6-luna:batch|0.1|0.6|0.01|||||||||0.01
+,openai,openrouter
+openai/gpt-5.6-sol|5|30|0.5|6.25||272000|10|45|1|12.5||0.01
+ 5|30|0.5|6.25||272000|10|45|1|12.5
+ 4|20|0.4|5||272000|8|30|0.8|10||0.014
+ 2|10|0.2|2.5||272000|4|15|0.4|5||0.014
+ 8|40|0.8|10||272000|16|60|1.6|20||0.014
+ 10|60|1|12.5||||||||0.01
+ 2.5|15|0.25|3.125||272000|5|22.5|0.5|6.25||0.01
+ 10|60|1|12.5||272000|20|90|2|25||0.01
+ 5.5|33|0.55|6.875||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,azure-flex 3,azure-priority 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-5.6-sol-pro|5|30|0.5|6.25||||||||0.01
+ 10|60|1|12.5||||||||0.01
+ 2.5|15|0.25|3.125||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openrouter
+openai/gpt-5.6-sol-pro:batch|2.5|15|0.25|3.125||||||||0.01
+,openai,openrouter
+openai/gpt-5.6-sol:batch|2.5|15|0.25|3.125||||||||0.01
+,openai,openrouter
+openai/gpt-5.6-terra|2|12|0.2|2.5||272000|4|18|0.4|5||0.01
+ 2|12|0.2|2.5||272000|4|18|0.4|5
+ 2|12|0.2|2.5||272000|4|18|0.4|5||0.014
+ 1|6|0.1|1.25||272000|2|9|0.2|2.5||0.014
+ 4|24|0.4|5||272000|8|36|0.8|10||0.014
+ 4|24|0.4|5||||||||0.01
+ 1|6|0.1|1.25||272000|2|9|0.2|2.5||0.01
+ 4|24|0.4|5||272000|8|36|0.8|10||0.01
+ 2|12|0.2|2.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,azure-flex 3,azure-priority 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-5.6-terra-pro|2|12|0.2|2.5||||||||0.01
+ 4|24|0.4|5||||||||0.01
+ 1|6|0.1|1.25||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openrouter
+openai/gpt-5.6-terra-pro:batch|1|6|0.1|||||||||0.01
+,openai,openrouter
+openai/gpt-5.6-terra:batch|1|6|0.1|||||||||0.01
+,openai,openrouter
+openai/gpt-6-astra|10|50|1|12.5||272000|20|75|2|25||0.01
+ 10|50|1|12.5||272000|20|75|2|25
+ 10|50|1|12.5||272000|20|75|2|25||0.014
+ 20|100|2|25||||||||0.01
+ 5|25|0.5|6.25||272000|10|37.5|1|12.5||0.01
+ 20|100|2|25||272000|40|150|4|50||0.01
+ 60|300|6|75||||||||0.01
+ 10|50|1|12.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,openai,openai-fast 3,openai-flex 4,openai-priority 5,openai-ultrafast 6,openrouter 7
+openai/gpt-6-astra-healthcare|10|50|1|||272000|20|75|2|||0.01
+ 20|100|2|||272000|40|150|4|||0.01
+,openai,openai-priority 1
+openai/gpt-6-astra-pro|10|50|1|12.5||||||||0.01
+ 20|100|2|25||||||||0.01
+ 5|25|0.5|6.25||||||||0.01
+ 60|300|6|75||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openai-ultrafast 3,openrouter
+openai/gpt-6-astra-pro:batch|5|25|0.5|6.25||||||||0.01
+,openai,openrouter
+openai/gpt-6-astra:batch|5|25|0.5|6.25||||||||0.01
+,openai,openrouter
+openai/gpt-6-luna|0.1|0.5|0.01|0.125||272000|0.2|0.75|0.02|0.25||0.01
+ 0.1|0.5|0.01|0.125||272000|0.2|0.75|0.02|0.25
+ 0.1|0.5|0.01|0.125||272000|0.2|0.75|0.02|0.25||0.014
+ 0.05|0.25|0.005|0.0625||272000|0.1|0.375|0.01|0.125||0.014
+ 0.1|0.5|0.01|0.125
+ 0.2|1|0.02|0.25||||||||0.01
+ 0.05|0.25|0.005|0.0625||272000|0.1|0.375|0.01|0.125||0.01
+ 0.2|1|0.02|0.25||272000|0.4|1.5|0.04|0.5||0.01
+ 0.1|0.5|0.01|0.125||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,azure-flex 3,google-vertex-global 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-6-luna-decisions|0.1|0
+,openai,openrouter
+openai/gpt-6-luna-pro|0.1|0.5|0.01|0.125||||||||0.01
+ 0.2|1|0.02|0.25||||||||0.01
+ 0.05|0.25|0.005|0.0625||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openrouter
+openai/gpt-6-luna-pro:batch|0.05|0.25|0.005|0.0625||||||||0.01
+,openai,openrouter
+openai/gpt-6-luna:batch|0.05|0.25|0.005|0.0625||||||||0.01
+,openai,openrouter
+openai/gpt-6-sol|2|10|0.2|2.5||272000|4|15|0.4|5||0.01
+ 2|10|0.2|2.5||272000|4|15|0.4|5
+ 2|10|0.2|2.5||272000|4|15|0.4|5||0.014
+ 1|5|0.1|1.25||272000|2|7.5|0.2|2.5||0.014
+ 4|20|0.4|5||272000|8|30|0.8|10||0.014
+ 4|20|0.4|5||||||||0.01
+ 1|5|0.1|1.25||272000|2|7.5|0.2|2.5||0.01
+ 4|20|0.4|5||272000|8|30|0.8|10||0.01
+ 2|10|0.2|2.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,azure-flex 3,azure-priority 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-6-sol-pro|2|10|0.2|2.5||||||||0.01
+ 4|20|0.4|5||||||||0.01
+ 1|5|0.1|1.25||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openrouter
+openai/gpt-6-sol-pro:batch|1|5|0.1|1.25||||||||0.01
+,openai,openrouter
+openai/gpt-6-sol:batch|1|5|0.1|1.25||||||||0.01
+,openai,openrouter
+openai/gpt-6.1-sol|2|10|0.1|2.5||272000|4|15|0.2|5||0.01
+ 2|10|0.1|2.5||272000|4|15|0.2|5
+ 2|10|0.1|2.5||272000|4|15|0.2|5||0.014
+ 1|5|0.05|1.25||272000|2|7.5|0.1|2.5||0.014
+ 4|20|0.2|5||||||||0.01
+ 1|5|0.05|1.25||272000|2|7.5|0.1|2.5||0.01
+ 4|20|0.2|5||272000|8|30|0.4|10||0.01
+ 12|60|0.6|15||||||||0.01
+ 2|10|0.1|2.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,azure-flex 3,openai,openai-fast 4,openai-flex 5,openai-priority 6,openai-ultrafast 7,openrouter 8
+openai/gpt-6.1-sol-healthcare|2|10|0.1|||272000|4|15|0.2|||0.01
+ 4|20|0.2|||272000|8|30|0.4|||0.01
+,openai,openai-priority 1
+openai/gpt-6.1-sol-pro|2|10|0.1|2.5||||||||0.01
+ 4|20|0.2|5||||||||0.01
+ 1|5|0.05|1.25||||||||0.01
+ 12|60|0.6|15||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openai-ultrafast 3,openrouter
+openai/gpt-6.1-sol-pro:batch|1|5|0.05|1.25||||||||0.01
+,openai,openrouter
+openai/gpt-6.1-sol:batch|1|5|0.05|1.25||||||||0.01
+,openai,openrouter
+openai/gpt-6.1-terra|1|5|0.05|1.25||272000|2|7.5|0.1|2.5||0.01
+ 1|5|0.05|1.25||272000|2|7.5|0.1|2.5
+ 1|5|0.05|1.25||272000|2|7.5|0.1|2.5||0.014
+ 1|5|0.05|1.25
+ 1|5|0.05|||272000|2|10|0.1
+ 2|10|0.1|2.5||||||||0.01
+ 0.5|2.5|0.025|0.625||272000|1|3.75|0.05|1.25||0.01
+ 2|10|0.1|2.5||272000|4|15|0.2|5||0.01
+ 1|5|0.05|1.25||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,google-vertex-global 3,novita 4,openai,openai-fast 5,openai-flex 6,openai-priority 7,openrouter 8
+openai/gpt-6.1-terra-pro|1|5|0.05|1.25||||||||0.01
+ 2|10|0.1|2.5||||||||0.01
+ 0.5|2.5|0.025|0.625||||||||0.01
+,azure,openai,openai-fast 1,openai-flex 2,openrouter
+openai/gpt-6.1-terra-pro:batch|0.5|2.5|0.025|0.625||||||||0.01
+,openai,openrouter
+openai/gpt-6.1-terra:batch|0.5|2.5|0.025|0.625||||||||0.01
+,openai,openrouter
+openai/gpt-6.2-astra|8|40|0.4|10||272000|16|60|0.8|20||0.01
+ 8|40|0.4|10||272000|16|60|0.8|20
+ 8|40|0.4|10||272000|16|60|0.8|20||0.014
+ 8|40|0.4|10
+ 8|40|0.4|||272000|16|60|0.8
+ 16|80|0.8|20||||||||0.01
+ 16|80|0.8|20||272000|32|120|1.6|40||0.01
+ 24|120|1.2|30||||||||0.01
+ 8|40|0.4|10||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,google-vertex-global 3,novita 4,openai,openai-fast 5,openai-priority 6,openai-ultrafast 7,openrouter 8
+openai/gpt-6.2-astra-healthcare|8|40|0.4|10||272000|16|60|0.8|20||0.01
+ 16|80|0.8|20||272000|32|120|1.6|40||0.01
+,openai,openai-priority 1
+openai/gpt-6.2-astra-pro|8|40|0.4|10||||||||0.01
+ 16|80|0.8|20||||||||0.01
+ 24|120|1.2|30||||||||0.01
+,azure,openai,openai-fast 1,openai-ultrafast 2,openrouter
+openai/gpt-6.2-astra-pro:batch|4|20|0.2|5||||||||0.01
+,openai,openrouter
+openai/gpt-6.2-astra:batch|4|20|0.2|5||||||||0.01
+,openai,openrouter
+openai/gpt-6.2-sol|2|10|0.1|2.5||272000|4|15|0.2|5||0.01
+ 2|10|0.1|2.5||272000|4|15|0.2|5
+ 2|10|0.1|2.5||272000|4|15|0.2|5||0.014
+ 2|10|0.1|2.5
+ 2|10|0.1|||272000|4|15|0.2
+ 4|20|0.2|5||||||||0.01
+ 4|20|0.2|5||272000|8|30|0.4|10||0.01
+ 6|30|0.3|7.5||||||||0.01
+ 2|10|0.1|2.5||||||||0.01
+,amazon-bedrock 1,amazon-bedrock-global 1,azure 2,google-vertex-global 3,novita 4,openai,openai-fast 5,openai-priority 6,openai-ultrafast 7,openrouter 8
+openai/gpt-6.2-sol-healthcare|2|10|0.1|2.5||272000|4|15|0.2|5||0.01
+ 4|20|0.2|5||272000|8|30|0.4|10||0.01
+,openai,openai-priority 1
+openai/gpt-6.2-sol-pro|2|10|0.1|2.5||||||||0.01
+ 4|20|0.2|5||||||||0.01
+ 6|30|0.3|7.5||||||||0.01
+,azure,openai,openai-fast 1,openai-ultrafast 2,openrouter
+openai/gpt-6.2-sol-pro:batch|1|5|0.05|1.25||||||||0.01
+,openai,openrouter
+openai/gpt-6.2-sol:batch|1|5|0.05|1.25||||||||0.01
+,openai,openrouter
+openai/gpt-audio|2.5|10
+,openai,openrouter
+openai/gpt-audio-mini|0.6|2.4
+,openai,openrouter
+openai/gpt-chat|5|30|0.5|||||||||0.014
+,azure
+openai/gpt-chat-latest|5|30|0.5|||||||||0.01
+,openai,openrouter
+openai/gpt-daybreak-blue|5|30|0.5|6.25||272000|10|45|1|12.5||0.01
+,openai
+openai/gpt-daybreak-red|12.5|75|1.25|15.63||||||||0.01
+,openai
+openai/gpt-image-1|5|40|1.25
+,azure
+openai/gpt-image-1.5|5|10|1.25|||||||||0.01
+ 5|10|1.25|||||||||0.014
+,azure 1,openai
+openai/gpt-image-2|5|30|1.25
+,azure,openai
+openai/gpt-image-2-2026-04-21|5|30|1.25
+,azure,openai
+openai/gpt-image-2.5-flare|5|30|1.25
+,azure
+openai/gpt-image-2.5-flare-2026-09-08|5|30|1.25
+,azure
+openai/gpt-image-2.5-sunburst|5|30|1.25
+,azure
+openai/gpt-image-2.5-sunburst-2026-09-08|5|30|1.25
+,azure
+openai/gpt-oss-120b|0.09|0.36
+ 0.03|0.187|0.03
+ 0.15|0.6
+ 0.18|0.7
+ 0.1|0.5|0.1
+ 0.35|0.75|0.35
+ 0.35|0.75
+ 0.03|0.17|0.03
+ 0.05|0.25|0.05
+ 0.037|0.17|0.0185
+ 0.06|0.42|0.012
+ 0.33|0.71|0.17|||||||||0.005
+ 0.03|0.15|0.015
+ 0.15|0.6|0.1
+ 0.05|0.25
+ 0.15|0.75
+ 0.1|0.75|0.055
+ 0.105|0.225|0.095
+ 0.14|0.95
+ 0.05|0.45|0.075
+ 0.15|0.6|0.075
+ 0.03|0.15|0.03
+,akashml-fp4 1,amazon-bedrock 2,amazon-bedrock-eu-west-1 3,azure 2,baseten-fp4 4,baseten-fp4-us 4,cerebras 5,cerebras-fp16 5,cloudflare 6,coreweave-fp4 7,crusoe-bf16 8,deepinfra 9,deepinfra-bf16 9,digitalocean 10,google-vertex,google-vertex-global,groq 11,huggingface 12,near-ai-fp4 12,nebius 13,nebius-fp4 13,novita 14,openrouter,parasail-fast 15,parasail-fp4 16,primeintellect-fp4 17,sambanova 18,siliconflow 19,siliconflow-fp8 20,together 2,venice-int4 21
+openai/gpt-oss-120b-1:0|0.15|0.6
+ 0.075|0.3
+ 0.2625|1.05
+,amazon-bedrock,amazon-bedrock-flex 1,amazon-bedrock-priority 2
+openai/gpt-oss-120b:batch|0.0296|0.136
+,deepinfra-bf16,openrouter
+openai/gpt-oss-20b|0.03|0.13|0.03
+ 0.018|0.09|0.009
+ 0.07|0.3
+ 0.08|0.35
+ 0.2|0.3
+ 0.017|0.085|0.0085
+ 0.03|0.14|0.015
+ 0.024|0.112|0.012
+ 0.07|0.25|0.007
+ 0.17|0.36|0.09|||||||||0.005
+ 0.03|0.15|0.02
+ 0.2|0.3|0.18
+ 0.04|0.18
+,akashml-fp4 1,amazon-bedrock 2,amazon-bedrock-eu-west-1 3,cloudflare 4,coreweave-fp4,darkbloom-fp4 5,deepinfra 6,deepinfra-bf16 6,deepinfra-bf16-flex 7,google-vertex 8,groq 9,huggingface 1,openrouter,parasail-fp4 10,primeintellect-fp4 11,siliconflow 12,siliconflow-fp8 12
+openai/gpt-oss-20b-1:0|0.07|0.3
+ 0.035|0.15
+ 0.1225|0.525
+,amazon-bedrock,amazon-bedrock-flex 1,amazon-bedrock-priority 2
+openai/gpt-oss-20b:batch|0.024|0.112
+,deepinfra-bf16,openrouter
+openai/gpt-oss-safeguard-120b|0.15|0.6
+ 0.259995|1.03998
+,amazon-bedrock,amazon-bedrock-priority 1
+openai/gpt-oss-safeguard-20b|0.17|0.36|0.09
+ 0.07|0.2
+ 0.120001|0.34286
+ 0.17|0.36|0.09|||||||||0.005
+,amazon-bedrock 1,amazon-bedrock-priority 2,amazon-bedrock-us-east-2 1,groq 3,huggingface 1,openrouter
+openai/gpt-realtime-2.1|4|24|0.4|||||||||0.01
+,openai
+openai/o1|15|60|7.5|||||||||0.01
+ 15|60|7.5
+,azure 1,openai
+openai/o1-pro|150|600||||||||||0.01
+,openai
+openai/o3|2|8|0.5|||||||||0.01
+ 2|8|0.5|||||||||0.014
+ 1|4|0.25|||||||||0.01
+ 3.5|14|0.875|||||||||0.01
+,azure 1,openai,openai-flex 2,openai-priority 3,openrouter
+openai/o3-2025-04-16|2|8|0.5|||||||||0.01
+ 2|8|0.5|||||||||0.014
+ 1|4|0.25|||||||||0.01
+ 3.5|14|0.875|||||||||0.01
+,azure 1,openai,openai-flex 2,openai-priority 3
+openai/o3-mini|1.1|4.4|0.55|||||||||0.01
+ 1.1|4.4|0.55
+,azure 1,openai
+openai/o3-pro|20|80||||||||||0.01
+,openai,openrouter
+openai/o3-pro-2025-06-10|20|80||||||||||0.01
+,openai
+openai/o3:batch|1|4|0.25|||||||||0.01
+,openrouter
+openai/o4-mini|1.1|4.4|0.275|||||||||0.01
+ 1.1|4.4|0.275|||||||||0.014
+ 0.55|2.2|0.1375|||||||||0.01
+ 2.00002|8.00008|0.500005|||||||||0.01
+,azure 1,openai,openai-flex 2,openai-priority 3
+openai/text-embedding-3-large|0.13|0
+,azure,openai,openrouter
+openai/text-embedding-3-large:batch|0.065|0
+,openrouter
+openai/text-embedding-3-small|0.02|0
+,azure,openai,openrouter
+openai/text-embedding-3-small:batch|0.01|0
+,openrouter
+openai/text-embedding-ada-002|0.1|0
+,azure,openai,openrouter
+openai/text-embedding-ada-002:batch|0.05|0
+,openrouter
+openrouter/auto-beta|0|0
+openrouter/auto-code|0|0
+openrouter/bodybuilder|0|0
+openrouter/free|0|0
+,openrouter
+openrouter/fusion|0|0
+openrouter/pareto-code|0|0
+paddlepaddle/paddleocr-vl|0.02|0.02
+,novita
+parallel/decisions-fast|0|0|||||||||0.001
+,openrouter,parallel
+particle-ai/particle-1|0.07|0.5|0.03
+,openrouter,particle-ai-us
+particle-ai/particle-1:free|0|0
+,openrouter,particle-ai-us
+perceptron/perceptron-mk1|0.15|1.5
+,openrouter,perceptron
+perceptron/perceptron-mk1.5|0.15|1.5
+,openrouter,perceptron
+perplexity/pplx-decider-flash-v1.2|0.01|0
+,openrouter,perplexity
+perplexity/pplx-decider-flash-v1.3:free|0|0
+,openrouter,perplexity
+perplexity/pplx-decider-v1.2|0.02|0
+,openrouter,perplexity
+perplexity/pplx-decider-v1.3:free|0|0
+,openrouter,perplexity
+perplexity/pplx-embed-v1-0.6b|0.004|0
+,openrouter,perplexity-int8
+perplexity/pplx-embed-v1-4b|0.03|0
+,openrouter,perplexity-int8
+perplexity/pplx-embed-v2-context-0.6b|0.02|0
+,openrouter,perplexity-int8
+perplexity/pplx-embed-v2-context-9b|0.12|0
+,openrouter,perplexity-int8
+perplexity/sonar|1|1||||||||||0.005
+,openrouter,perplexity
+perplexity/sonar-deep-research|2|8||||||||||0.005
+,openrouter,perplexity
+perplexity/sonar-pro|3|15||||||||||0.006
+ 3|15||||||||||0.005
+,openrouter 1,perplexity
+perplexity/sonar-pro-search|3|15||||||||||0.018
+,openrouter,perplexity
+perplexity/sonar-reasoning-pro|2|8||||||||||0.006
+ 2|8||||||||||0.005
+,openrouter 1,perplexity
+pipecat-ai/phonellm-mini-alpha-2|0.06|0.24
+,cloudflare
+posthog/deepseek-ai/deepseek-v4-flash-0731|0.3|1.2|0.007
+,posthog
+posthog/deepseek-ai/deepseek-v4.1-flash-1017|0.3|1.2|0.007
+,posthog
+posthog/deepseek-ai/deepseek-v4.1-flash-1017-fast|0.6|2.4|0.014
+,posthog
+posthog/hogference/jeeves-0.1|0.042|0
+,posthog
+posthog/hogference/jevk5-fp8-0.2|0.042|0
+,posthog
+posthog/mistralai/timestral-28m|0.23|0
+,posthog
+posthog/moonshotai/kimi-k3|3|15|0.3
+,posthog
+posthog/moonshotai/kimi-k3.1-pro|2|10|0.2|2
+,posthog
+posthog/zai-org/glm-5.2|1.4|4.4|0.26
+,posthog
+posthog/zai-org/glm-5.3|1.4|4.4|0.14
+,posthog
+posthog/zai-org/glm-5.3-flash|0.15|0.5|0.03
+,posthog
+prism-ml/ternary-bonsai-2-27b|0.075|0.5|0.0375
+,darkbloom-int4,openrouter
+prism-ml/ternary-bonsai-2-9b|0.08|0.13|0.04
+,darkbloom-int4,openrouter
+qwen/qvq-max|1.2|4.8
+,alibaba
+qwen/qwen-2.5-72b-instruct|0.36|0.4
+ 0.288|0.32
+,deepinfra-fp8,deepinfra-fp8-flex 1,openrouter
+qwen/qwen-2.5-coder-32b-instruct|0.66|1
+,cloudflare,openrouter
+qwen/qwen-flash|0.05|0.4|0.01|0.0625||256000|0.25|2|0.05|0.3125
+,alibaba
+qwen/qwen-flash-character|0.05|0.4|0.01
+,alibaba
+qwen/qwen-max|1.6|6.4|0.32
+,alibaba
+qwen/qwen-mt-flash|0.16|0.49
+,alibaba
+qwen/qwen-mt-lite|0.12|0.36
+,alibaba
+qwen/qwen-mt-plus|2.46|7.37
+,alibaba
+qwen/qwen-mt-turbo|0.16|0.49
+,alibaba
+qwen/qwen-omni-turbo|0.07|0.27
+,alibaba
+qwen/qwen-omni-turbo-realtime|0.27|1.07
+,alibaba
+qwen/qwen-plus|0.4|1.2|0.08|0.5||256000|1.2|3.6|0.24|1.5
+ 0.26|0.78|0.052|0.325
+,alibaba,openrouter 1
+qwen/qwen-plus-character|0.5|1.4|0.1
+,alibaba
+qwen/qwen-plus-character-ja|0.5|1.4|0.1
+,alibaba
+qwen/qwen-turbo|0.05|0.2
+,alibaba
+qwen/qwen-vl-max|0.8|3.2
+,alibaba
+qwen/qwen-vl-ocr|0.07|0.16
+,alibaba
+qwen/qwen-vl-plus|0.21|0.63
+,alibaba
+qwen/qwen2.5-72b-instruct|0.36|0.4
+ 0.59|0.59
+,deepinfra,huggingface,siliconflow 1
+qwen/qwen2.5-7b-instruct|0.3|0.3
+,together
+qwen/qwen2.5-coder-32b-instruct|0.66|1
+,cloudflare,huggingface
+qwen/qwen2.5-vl-72b-instruct|0.8|1|0.4
+,openrouter,parasail-fp8
+qwen/qwen3-14b|0.35|1.4
+ 0.12|0.24
+ 0.096|0.192
+ 0.18|0.36
+ 0.17|0.34
+ 0.07|0.28
+,alibaba,deepinfra 1,deepinfra-fp8 1,deepinfra-fp8-flex 2,deepinfra-fp8-priority 3,huggingface 1,nextbit-int4 4,openrouter 1,siliconflow 5
+qwen/qwen3-235b-a22b|0.7|2.8
+,alibaba
+qwen/qwen3-235b-a22b-2507|0.14|0.8|0.05
+ 0.22|0.88
+ 0.11|0.44
+ 0.385|1.54
+ 0.09|0.55
+ 0.072|0.44
+ 0.135|0.825
+ 0.15|0.75
+,amazon-bedrock 1,amazon-bedrock-flex 2,amazon-bedrock-priority 3,deepinfra-fp8 4,deepinfra-fp8-flex 5,deepinfra-fp8-priority 6,openrouter,parasail-fp8,venice-fp8 7
+qwen/qwen3-235b-a22b-instruct-2507|0.09|0.55
+ 0.22|0.88
+ 0.2|0.6
+,deepinfra,google-vertex 1,huggingface,together 2
+qwen/qwen3-30b-a3b|0.12|0.5
+ 0.0509|0.335
+ 0.096|0.4
+ 0.18|0.75
+,cloudflare 1,deepinfra,deepinfra-fp8,deepinfra-fp8-flex 2,deepinfra-fp8-priority 3,huggingface,openrouter
+qwen/qwen3-30b-a3b-instruct-2507|0.1|0.3|0.1
+ 0.09|0.3
+,huggingface,nebius,nebius-fp8,openrouter,siliconflow 1,siliconflow-fp8 1
+qwen/qwen3-32b|0.7|2.8
+ 0.15|0.6
+ 0.075|0.3
+ 0.2625|1.05
+ 0.08|0.28
+ 0.064|0.224
+ 0.12|0.42
+ 0.14|0.57
+ 0.14|0.4|0.09
+,alibaba,amazon-bedrock 1,amazon-bedrock-flex 2,amazon-bedrock-priority 3,deepinfra 4,deepinfra-fp8 4,deepinfra-fp8-flex 5,deepinfra-fp8-priority 6,huggingface 4,openrouter 4,siliconflow 7,siliconflow-fp8 7,tenstorrent-fp8 8
+qwen/qwen3-8b|0.18|0.7
+,alibaba
+qwen/qwen3-coder|0.3|1|0.1
+ 0.35|1.5|0.04
+,deepinfra-turbo,openrouter,venice-fp8 1
+qwen/qwen3-coder-30b-a3b|0.15|0.6
+ 0.075|0.3
+ 0.2625|1.05
+,amazon-bedrock,amazon-bedrock-flex 1,amazon-bedrock-priority 2
+qwen/qwen3-coder-30b-a3b-instruct|0.45|2.25||||32000|0.75|3.75
+ 0.15|0.6
+ 0.07|0.28
+,alibaba,amazon-bedrock-us-west-2 1,openrouter 2,siliconflow-fp8 2
+qwen/qwen3-coder-480b-a35b|0.45|1.8
+ 0.225|0.9
+ 0.7875|3.15
+,amazon-bedrock,amazon-bedrock-flex 1,amazon-bedrock-priority 2
+qwen/qwen3-coder-480b-a35b-instruct|1.5|7.5||||32000|2.7|13.5
+ 2|2
+,alibaba,together 1
+qwen/qwen3-coder-flash|0.3|1.5|0.06|0.375||32000|0.5|2.5|0.1|0.625
+ 0.195|0.975|0.039|0.24375
+,alibaba,openrouter 1
+qwen/qwen3-coder-next|0.12|0.8|0.07
+ 0.5|1.2
+ 0.25|0.6
+ 0.875|2.1
+,amazon-bedrock 1,amazon-bedrock-flex 2,amazon-bedrock-priority 3,huggingface,openrouter,parasail-bf16,together 1
+qwen/qwen3-coder-plus|1|5
+,alibaba
+qwen/qwen3-embedding-4b|0.02|0
+,deepinfra-us,openrouter,primeintellect-bf16
+qwen/qwen3-embedding-8b|0.01|0
+ 0.07|0
+ 0.04|0
+,deepinfra-us,huggingface,nebius,nebius-bf16,novita 1,openrouter,primeintellect-bf16,siliconflow-fp8 2
+qwen/qwen3-livetranslate-flash-realtime|10|10
+,alibaba
+qwen/qwen3-max|1.2|6
+ 1.2|6|0.24|||32000|2.4|12|0.48
+,alibaba,deepinfra 1
+qwen/qwen3-next-80b-a3b|0.15|1.2
+ 0.075|0.6
+,amazon-bedrock,amazon-bedrock-flex 1
+qwen/qwen3-next-80b-a3b-instruct|0.1|1.1|0.07
+ 0.09|1.1
+ 0.072|0.88
+ 0.135|1.65
+,deepinfra 1,deepinfra-fp8 1,deepinfra-fp8-flex 2,deepinfra-fp8-priority 3,huggingface 1,openrouter,parasail-fp8
+qwen/qwen3-omni-30b-a3b-thinking|0.25|0.97
+,novita
+qwen/qwen3-omni-flash|0.43|1.66
+,alibaba
+qwen/qwen3-omni-flash-realtime|0.52|1.99
+,alibaba
+qwen/qwen3-vl-235b-a22b|0.7|2.8
+ 0.53|2.66
+ 0.929991|4.667502
+,alibaba,amazon-bedrock 1,amazon-bedrock-priority 2
+qwen/qwen3-vl-235b-a22b-instruct|0.21|1.9|0.1
+ 0.2|0.88|0.11
+,deepinfra 1,deepinfra-fp8 1,huggingface 1,openrouter,parasail-fp8,venice-fp8
+qwen/qwen3-vl-30b-a3b|0.2|0.8
+,alibaba
+qwen/qwen3-vl-30b-a3b-instruct|0.15|0.6
+ 0.2|0.7
+ 0.29|1
+,deepinfra,deepinfra-fp8,huggingface,novita 1,openrouter,siliconflow 2,siliconflow-fp8 2
+qwen/qwen3-vl-8b-instruct|0.25|0.75|0.12
+,openrouter,parasail-bf16
+qwen/qwen3-vl-plus|0.2|1.6|0.04|0.25||32000|0.3|2.4|0.06|0.375
+ 0.144|1.434|0.014|0.18||32000|0.216|2.151|0.022|0.27
+,alibaba,novita 1
+qwen/qwen3.5-122b-a10b|0.4|3.2
+ 0.29|2.4
+ 0.26|2.08
+,alibaba,deepinfra 1,huggingface,novita,openrouter 2,siliconflow 2
+qwen/qwen3.5-27b|0.3|2.4
+ 0.18|1.5|0.018
+ 0.26|2.6
+ 0.208|2.08
+ 0.39|3.9
+ 0.25|2
+,alibaba,chutes-fp8 1,deepinfra 2,deepinfra-fp8 2,deepinfra-fp8-flex 3,deepinfra-fp8-priority 4,huggingface 2,novita,openrouter 2,siliconflow 5,siliconflow-fp8 5
+qwen/qwen3.5-35b-a3b|0.25|2
+ 0.065|0.75|0.0325
+ 0.14|1|0.05
+ 0.112|0.8|0.04
+ 0.15|1|0.05
+ 0.24|1.8|0.15
+,alibaba,darkbloom-fp4 1,deepinfra 2,deepinfra-fp8 2,deepinfra-fp8-flex 3,huggingface 2,novita,openrouter 2,parasail-fp8 4,siliconflow 5,siliconflow-fp8 5,venice 4
+qwen/qwen3.5-397b-a17b|0.6|3.6
+ 0.45|3|0.22
+ 0.36|2.4|0.176
+ 0.675|4.5|0.33
+ 0.5|3.6|0.3
+ 0.39|2.34
+ 0.6|3.6|0.12
+ 0.6|3.6|0.35
+ 0.75|4.5
+,alibaba,deepinfra 1,deepinfra-fp8 1,deepinfra-fp8-flex 2,deepinfra-fp8-priority 3,huggingface 1,novita,openrouter 4,parasail-fp8 4,siliconflow 5,streamlake 6,together 7,venice 8
+qwen/qwen3.5-9b|0.085|0.125|0.0765
+ 0.07644|0.11172|0.04
+ 0.1|0.15
+ 0.08|0.12
+ 0.15|0.225
+ 0.1|0.25
+ 0.17|0.25|0.153
+ 0.0425|0.0625|0.03825
+ 0.17|0.25
+,darkbloom-fp4 1,deepinfra 2,deepinfra-bf16 2,deepinfra-bf16-flex 3,deepinfra-bf16-priority 4,huggingface,openrouter,parasail-bf16 5,primeintellect-bf16,primeintellect-fast 6,primeintellect-flex 7,siliconflow 2,siliconflow-fp8 2,together 8
+qwen/qwen3.5-flash|0.1|0.4|0.01|0.125
+,alibaba
+qwen/qwen3.5-flash-02-23|0.065|0.26
+,alibaba,openrouter
+qwen/qwen3.5-omni-flash|0.4|2.2
+,alibaba
+qwen/qwen3.5-omni-plus|1.4|8.3
+,alibaba
+qwen/qwen3.5-plus|0.4|2.4||0.5||256000|0.5|3||0.625
+,alibaba
+qwen/qwen3.5-plus-02-15|0.26|1.56
+,alibaba,openrouter
+qwen/qwen3.5-plus-20260420|0.3|1.8||0.375
+,alibaba,openrouter
+qwen/qwen3.6-27b|0.6|3.6
+ 0.25|2|0.025
+ 0.32|3.2
+ 0.256|2.56
+ 0.48|4.8
+ 0.6|3|0.3
+ 0.45|3.2|0.1
+ 0.3|3.2
+,alibaba,chutes-fp8 1,deepinfra 2,deepinfra-fp8 2,deepinfra-fp8-flex 3,deepinfra-fp8-priority 4,groq 5,huggingface 2,novita,openrouter 1,reka 6,siliconflow 7,siliconflow-fp8 7,venice-fp8 2
+qwen/qwen3.6-35b-a3b|0.375|2.25
+ 0.1|0.9|0.05
+ 0.1|0.88|0.04
+ 0.1|0.89|0.035
+ 0.05|0.7|0.025
+ 0.1|0.95|0.1
+ 0.08|0.76|0.08
+ 0.15|1.425|0.15
+ 0.248|1.485
+ 0.12|0.9|0.108
+ 0.24|1.8|0.216
+ 0.058|0.432|0.052
+ 0.24|1.8|0.15
+ 0.1|1
+,akashml-fp8 1,alibaba,ambient-fp8 2,coreweave-fp8 3,darkbloom-fp4 4,deepinfra 5,deepinfra-fp8 5,deepinfra-fp8-flex 6,deepinfra-fp8-priority 7,huggingface 3,novita 8,openrouter 9,primeintellect-fast 10,primeintellect-flex 11,primeintellect-fp8 9,siliconflow 12,siliconflow-fp8 12,venice-fp8 13
+qwen/qwen3.6-flash|0.25|1.5|0.025|0.3125||256000|1|4|0.1|1.25
+ 0.1875|1.125||0.234375
+,alibaba,openrouter 1
+qwen/qwen3.6-max-preview|1.3|7.8|0.13|1.625
+,alibaba
+qwen/qwen3.6-plus|0.5|3|0.05|0.625||256000|2|6|0.2|2.5
+ 0.325|1.95||0.40625
+ 0.5|3
+,alibaba,openrouter 1,together 2
+qwen/qwen3.7-flash|0.03|0.13|0.006|0.0375||32000|0.1|0.4|0.02|0.125
+ 0.03|0.13|0.006|0.038
+,alibaba,openrouter 1
+qwen/qwen3.7-max|2.5|7.5|0.5|3.125
+ 2.5|7.5|0.5|||32000|5|15|1
+ 1.475|4.425|0.295|1.84375
+ 2.5|7.5|0.5
+,alibaba,deepinfra 1,openrouter 2,together 3
+qwen/qwen3.7-plus|0.4|1.6|0.08|0.5||256000|1.2|4.8|0.24|1.5
+ 0.32|1.28|0.064|0.4
+ 0.32|1.28
+,alibaba,alibaba-us-east-1 1,openrouter 1,together 2
+qwen/qwen3.7-plus:batch|0.23|0.92
+,alibaba,openrouter
+qwen/qwen3.8-2.4t-a95b|2|6|0.25|2.5
+ 2|6|0.2
+ 2|6|0.25
+,alibaba,deepinfra 1,fireworks 2,huggingface 2,novita 2,openrouter 2,siliconflow 2,venice 2
+qwen/qwen3.8-27b|0.425|2.55|0.085|0.53125
+ 0.225|1.98|0.05
+ 0.99|1.49|0.99
+ 0.039|1.25|0.0039
+ 0.45|3.2|0.05
+ 0.4|3|0.15
+ 0.035|1.5|0.0175
+ 0.2|2.5|0.05
+ 0.8|4
+ 0.04|1.95|0.02
+ 0.04|2.3|0.02
+ 0.04|1.35|0.018
+ 0.45|3|0.1
+ 0.42|3|0.085
+ 0.06|1.96|0.059
+ 0.24|2.2|0.05
+ 0.1|2|0.02
+ 0.059|1.901|0.049
+ 0.234|2.145|0.049
+ 0.2|1.5|0.04
+ 0.425|2.55|0.085
+ 0.5|3|0.1
+ 0.13|1.4|0.044
+,akashml-fp8 1,alibaba,cerebras 2,cerebras-fp16 2,chutes-fp8 3,cloudflare 4,coreweave-fp8 5,darkbloom-fp4 6,deepinfra-fp8 7,groq 8,ionstream-fp8 9,modal 10,near-ai-fp8 11,nebius 12,nebius-fp4 12,novita 13,openrouter 14,parasail-fp8 15,pearl-research-fp8 16,primeintellect-fast 4,primeintellect-flex 17,primeintellect-fp8 18,reka-fp8 19,river 16,siliconflow-fp8 20,streamlake 21,tenstorrent-fp8 22,wafer-fp8 14
+qwen/qwen3.8-27b:batch|0.16|2|0.04
+,deepinfra-bf16,openrouter
+qwen/qwen3.8-flash|0.15|0.47|0.016|0.2
+ 0.15|0.47|0.016
+ 0.113|0.382|0.0141
+ 0.15|0.47
+,alibaba,alibaba-us-east-1 1,deepinfra 2,novita,openrouter 1,together 3
+qwen/qwen3.8-max|2|6|0.25|2.5
+ 1.65|4.951|0.206
+ 2|6|0.25
+,alibaba,deepinfra 1,fireworks 2,novita
+qwen/qwen3.8-max-0902|2|6|0.25|2.5
+ 2|6|0.25
+,alibaba,alibaba-us-east-1 1,openrouter 1
+qwen/qwen3.8-max-0902:batch|1.15|3.45
+,alibaba,openrouter
+qwen/qwen3.8-max-prime|4|12|0.5
+,alibaba,openrouter
+qwen/qwen3.8-omni-flash|0.15|0.47|0.016
+,alibaba,openrouter
+qwen/qwen4-35b-a3b|0.06|0.36|0.003|0.075
+ 0.06|0.36|0.003
+ 0.04|0.25|0.003
+ 0.12|0.72|0.006
+ 0.03|0.18|0.0015
+ 0.04|0.3
+,akashml-fp8 1,alibaba,chutes-fp4 2,featherless-bf16 1,makora-fp4 1,morph-fp8 1,openrouter 1,primeintellect-fast 3,primeintellect-flex 4,primeintellect-fp8 1,venice-fp8 5
+qwen/qwen4-max|1.5|4.5|0.075|1.875
+ 1.413|4.24|0.071
+ 1.5|4.5|0.075
+ 1.413|4.24|0.071|1.767
+ 1.425|4.275|0.07125|1.78125
+,alibaba,deepinfra 1,fireworks 2,novita 3,openrouter 4,together 2
+qwen/qwq-32b|0.66|1
+,cloudflare
+qwen/qwq-plus|0.8|2.4
+,alibaba
+radixark/daisyrose-27b|0.15|1.875|0.0375
+ 0.2|2.5|0.05
+,deepinfra,deepinfra-fp8 1,openrouter
+recursive/flint-v1.1:free|0|0
+,openrouter,recursive-bf16
+reflection/beam-1.0-501b-a23b|0.3|1|0.04
+ 0.4|1.2|0.04
+ 0.25|1|0.05
+,baseten-fp4 1,coreweave-nvfp4,digitalocean 1,huggingface 2,nebius 2,nebius-fp4 2,openrouter,together 1
+rekaai/reka-edge|0.1|0.1
+,openrouter,reka
+rekaai/reka-flash-3|0.1|0.2
+,openrouter,reka
+relace/relace-apply-3|0.85|1.25
+,openrouter,relace-fp8
+relace/relace-search|1|3
+,openrouter,relace-bf16
+respan/span-01|0.02|0
+,openrouter,respan
+respan/span-01-lite|0|0
+,openrouter,respan
+respan/span-01-lite:free|0|0
+,openrouter,respan
+respan/span-02|0.01|0
+,openrouter,respan
+ricursiveai/ripple-65b-preview|0.2|0.6|0.02
+,openrouter,together
+sakana/fugu-max|2|6|0.25|||||||||0.01
+,openrouter,sakana
+sakana/fugu-ultra|5|30|0.5|||||||||0.01
+,openrouter,sakana
+sakana/fugu-ultra-v2|5|30|0.5|||||||||0.01
+,openrouter,sakana
+sakana/sakana-namazu|1.9|6|0.3|||||||||0.007
+,openrouter,sakana
+sao10k/l3-lunaris-8b|0.04|0.05
+,deepinfra,openrouter,parasail-bf16
+sao10k/l3.1-euryale-70b|0.85|0.85
+,deepinfra
+scaledown/classify-1|0.04|0
+,openrouter,scaledown-us
+scaledown/extract|0.04|0
+,openrouter,scaledown-us
+scaledown/summarize|0.04|0
+,openrouter,scaledown-us
+scaledown/toolcall:free|0|0
+,openrouter,scaledown-us
+sentence-transformers/all-minilm-l12-v2|0.005|0
+,deepinfra-us,openrouter
+sentence-transformers/all-minilm-l6-v2|0.005|0
+,deepinfra-us,openrouter
+sentence-transformers/all-mpnet-base-v2|0.005|0
+,deepinfra-us,openrouter
+sentence-transformers/multi-qa-mpnet-base-dot-v1|0.005|0
+,deepinfra-us,openrouter
+sentence-transformers/paraphrase-minilm-l6-v2|0.005|0
+,deepinfra-us,openrouter
+stealth/tinsel-alpha|0|0
+,openrouter,stealth
+stepfun/step-3.7-flash|0.2|1.15|0.04
+ 0.2|1.15
+,deepinfra,huggingface 1,novita,openrouter,stepfun,stepfun-fp8
+stepfun/step-5|1|2.7|0.1
+,openrouter,stepfun,stepfun-fp8,together
+stepfun/step-5-preview|1|2.7|0.1
+,deepinfra,novita
+tencent/hy-mt2-1.8b|0.044|0.177
+,openrouter,tencent-fp8
+tencent/hy-mt2-30b-a3b|0.074|0.295
+,openrouter,tencent-fp8
+tencent/hy-mt2-7b|0.074|0.295
+,openrouter,tencent-fp8
+tencent/hy3|0.132|0.528|0.033
+ 0.14|0.58
+ 0.14|0.58|0.035
+,huggingface 1,novita 2,openrouter,siliconflow,tencent-fp8,tencent-tokenhub
+tencent/hy4|0.417|1.2505|0.021
+ 0.834|2.501|0.042
+ 0.417|1.25|0.021
+,deepinfra 1,deepinfra-fp8 1,huggingface 1,novita 2,openrouter 1,tencent-fp4 1,tencent-tokenhub,together 1
+tencent/hy4-flash|0.07|0.281|0.003
+ 0.05|0.2|0.003
+,deepinfra,deepinfra-fp8,fireworks,novita,openrouter,pearl-research-fp8 1,tencent-fp8
+tencent/hy4-preview|0.834|2.501|0.042
+ 1.042|3.126
+,deepinfra,huggingface 1,novita,openrouter,siliconflow-fp8,tencent-tokenhub
+thedrummer/cydonia-24b-v4.1|0.3|0.5|0.15
+,openrouter,parasail-bf16
+thedrummer/skyfall-36b-v2|0.55|0.8|0.25
+,openrouter,parasail-fp8
+thedrummer/unslopnemo-12b|0.4|0.4
+,openrouter,parasail-bf16
+thenlper/gte-base|0.005|0
+,deepinfra-us,openrouter
+thenlper/gte-large|0.01|0
+,deepinfra-us,openrouter
+thinkingmachines/inkling|1|4.05|0.17
+ 0.95|4.05|0.16
+ 1.2|5|0.27
+ 1.25|5.0625|0.2125
+,deepinfra 1,huggingface,modal-nvfp4 2,openrouter,thinkingmachines,together,together-us 3
+thinkingmachines/inkling-2-mini|0.06|0.24|0.012
+ 0.025|0.1|0.0025
+ 0.02625|0.105|0.01176
+ 0.075|0.3|0.015
+ 0.12|0.45|0.019
+ 0.15|0.6|0.03
+ 0.0375|0.15|0.0075
+,chutes-fp4 1,darkbloom-nvfp4 2,deepinfra 3,deepinfra-fp4 3,io-net-nvfp4 4,openrouter,primeintellect-fast 5,primeintellect-flex 6,primeintellect-fp4,relace-fp4 3
+thinkingmachines/inkling-2-small|0.3|1|0.03
+ 0.3|1|0.1
+ 0.285|0.95|0.0285
+ 0.15|0.5|0.03
+ 0.3|1|0.06
+ 0.075|0.25|0.015
+,cloudflare 1,deepinfra 2,deepinfra-fp4,fireworks,huggingface 3,modal-nvfp4,nebius 4,nebius-fp4 4,openrouter 3,primeintellect-fast 4,primeintellect-flex 5,primeintellect-fp4 3,thinkingmachines,together
+thinkingmachines/inkling-small|0.3|1.2|0.06
+ 0.45|1.2|0.1
+,deepinfra 1,deepinfra-fp4 1,huggingface 1,openrouter 1,thinkingmachines
+thinkingmachines/inkling-small:batch|0.36|0.96|0.08
+,deepinfra-fp8,openrouter
+tngtech/deepseek-r1t2-chimera|1|2.625|0.02
+,featherless-fp4,openrouter
+togethercomputer/tev1-4b-experimental|0.042|0
+,openrouter,together
+typesafe/jev-1.13|0.042|0
+,openrouter,typesafe,typesafe-zdr
+typesafe/jev-1.14|0.042|0
+,openrouter,typesafe,typesafe-zdr
+typesafe/jev-router|0|0
+upstage/solar-decide|0.05|0|0.05
+,openrouter,upstage,upstage-zdr
+upstage/solar-decide-flash|0.05|0|0.05
+,openrouter,upstage,upstage-zdr
+upstage/solar-mini-4-5|0.01|0.04|0.001
+,openrouter,upstage-zdr
+upstage/solar-mini4|0.05|0.2|0.005
+,upstage
+upstage/solar-pro-4-contributor|0.09|0.36|0.018
+,openrouter,upstage
+upstage/solar-pro4|0.15|0.6|0.03
+ 0.3|1.2|0.06
+,kt 1,openrouter,upstage,upstage-zdr 1
+writer/palmyra-x5|0.6|6
+,amazon-bedrock,openrouter
+x-ai/grok-4.20|1.25|2.5|0.2|||||||||0.005
+ 2.5|5|0.4|||||||||0.005
+,openrouter,xai,xai-priority 1,xai-zdr,xai-zdr-priority 1
+x-ai/grok-4.20-0309-non-reasoning|1.25|2.5|0.2|||200000|2.5|5|0.4|||0.005
+ 1.25|2.5|0.2|||200000|2.5|5|0.4
+,google-vertex 1,xai
+x-ai/grok-4.20-0309-reasoning|1.25|2.5|0.2|||200000|2.5|5|0.4|||0.005
+ 1.25|2.5|0.2|||200000|2.5|5|0.4
+,google-vertex 1,xai
+x-ai/grok-4.20-multi-agent|1.25|2.5|0.2|||||||||0.005
+ 2.5|5|0.4|||||||||0.005
+,openrouter,xai,xai-priority 1,xai-zdr,xai-zdr-priority 1
+x-ai/grok-4.20-multi-agent-0309|1.25|2.5|0.2|||200000|2.5|5|0.4|||0.005
+,xai
+x-ai/grok-4.3|1.25|2.5|0.2|||200000|2.5|5|0.4|||0.005
+ 1.25|2.5|0.2
+ 1.25|2.5|0.2|||||||||0.005
+ 2.5|5|0.4|||||||||0.005
+,amazon-bedrock 1,google-vertex 1,openrouter 2,xai,xai-priority 3,xai-zdr 2,xai-zdr-priority 3
+x-ai/grok-4.3:batch|1|2|0.16|||||||||0.005
+,openrouter,xai
+x-ai/grok-4.5|2|6|0.3|||200000|4|12|0.6|||0.005
+ 2|6|0.3|||||||||0.005
+ 4|12|0.6|||||||||0.005
+,openrouter 1,xai,xai-priority 2,xai-zdr 1,xai-zdr-priority 2
+x-ai/grok-4.6|2|6|0.5|||200000|4|12|1|||0.005
+ 2.2|6.6|0.55
+ 2|6|0.5
+ 2|6|0.5|||200000|4|12|1
+ 2|6|0.5|||||||||0.005
+ 4|12|1|||||||||0.005
+,amazon-bedrock 1,amazon-bedrock-global 2,google-vertex 3,openrouter 4,xai,xai-priority 5,xai-zdr 4,xai-zdr-priority 5
+x-ai/grok-4.6:batch|1.6|4.8|0.4|||||||||0.005
+,openrouter,xai
+x-ai/grok-4.7|2|6|0.5|||200000|4|12|1|||0.005
+ 2.2|6.6|0.55
+ 2|6|0.5
+ 2|6|0.5|||200000|4|12|1
+ 2|6|0.5|||||||||0.005
+ 4|12|1|||||||||0.005
+,amazon-bedrock 1,amazon-bedrock-global 2,azure 3,google-vertex 3,openrouter 4,xai,xai-priority 5,xai-zdr 4,xai-zdr-priority 5
+x-ai/grok-4.7:batch|1.6|4.8|0.4|||||||||0.005
+,openrouter,xai
+x-ai/grok-build-0.1|1|2|0.2|||200000|2|4|0.4
+,xai
+xiaomi/mimo-v2.5|0.14|0.28|0.0028
+ 0.14|0.28
+ 0.168|0.336|0.0034
+,huggingface 1,novita 2,xiaomi
+xiaomi/mimo-v2.5-pro|0.435|0.87|0.0036
+ 1|3|0.2
+ 1|3
+ 0.522|1.044|0.0043
+,deepinfra 1,huggingface 2,novita 3,xiaomi
+xiaomi/mimo-v2.5-pro-ultraspeed|1.305|2.61|0.0108
+,xiaomi
+xiaomi/mimo-v2.6-flash|0.14|0.28|0.0028
+ 0.14|0.28|0.003
+ 0.1|0.28|0.0028
+ 0.25|0.8|0.05
+ 0.15|0.3|0.008
+ 0.165|0.33|0.004
+,cohere-fp8 1,darkbloom-fp4 2,deepinfra,deepinfra-fp8,featherless-fp8 3,huggingface 1,makora-fp8 4,novita,openrouter,tenstorrent-fp8 5,venice-fp8,xiaomi,xiaomi-fp8
+xiaomi/mimo-v2.6-flash-mopd|0.25|0.5|0.025
+ 0.5|1|0.05
+,featherless-fp8 1,openrouter
+xiaomi/mimo-v2.6-pro|0.435|0.87|0.0036
+ 0.387|0.783|0.00324
+ 0.43|0.87|0.0036
+ 2.64|5.28|0.024
+,deepinfra 1,deepinfra-fp8 2,huggingface 1,novita,openrouter,primalabs-fp8 3,xiaomi,xiaomi-fp8
+xiaomi/mimo-v2.6-pro-ultraspeed|4.35|8.7|0.036
+,openrouter,xiaomi,xiaomi-fp8
+z-ai/autoglm-phone-9b-multilingual|0.035|0.138
+,huggingface,novita
+z-ai/glm-4-32b-0414-128k|0.1|0.1
+,z-ai
+z-ai/glm-4.5|0.6|2.2|0.11
+ 0.6|2.2
+,huggingface 1,openrouter,z-ai,z-ai-fp8
+z-ai/glm-4.5-air|0.2|1.1|0.03
+ 0.13|0.85
+ 0.13|0.85|0.025
+ 0.14|0.86
+,huggingface 1,novita 2,openrouter,siliconflow 3,siliconflow-fp8 3,z-ai,z-ai-fp8
+z-ai/glm-4.5v|0.6|1.8|0.11
+ 0.6|1.8
+,huggingface 1,novita,openrouter,z-ai,z-ai-fp8
+z-ai/glm-4.6|0.6|2.2|0.11
+ 0.5|2|0.1
+ 0.4|1.6|0.08
+ 0.43|1.75|0.08
+ 0.55|2.2|0.11
+,deepinfra 1,deepinfra-fp4 1,deepinfra-fp4-flex 2,huggingface 3,novita 4,openrouter 1,venice-fp4 3,z-ai,z-ai-fp4
+z-ai/glm-4.6v|0.3|0.9|0.05
+ 0.3|0.9
+ 0.3|0.9|0.055
+,huggingface 1,novita 2,openrouter,z-ai,z-ai-fp8
+z-ai/glm-4.7|0.6|2.2|0.11
+ 0.6|2.2
+ 0.4|1.75|0.08
+ 0.32|1.4|0.064
+ 0.6|2.2|0.06
+,amazon-bedrock 1,deepinfra 2,deepinfra-fp4 2,deepinfra-fp4-flex 3,google-vertex 4,huggingface 2,novita,openrouter 2,venice-fp4 2,z-ai,z-ai-fp4
+z-ai/glm-4.7-flash|0.0605|0.4
+ 0.07|0.4
+ 0.06|0.4|0.01
+ 0.07|0.4|0.01
+,amazon-bedrock 1,cloudflare,deepinfra 2,huggingface,novita 3,openrouter
+z-ai/glm-4.7-flashx|0.07|0.4|0.01
+,z-ai
+z-ai/glm-5|1|3.2|0.2
+ 1|3.2
+ 0.7|2.24|0.14
+ 0.6|2.08|0.12
+ 1|3.2|0.1
+ 0.95|2.55|0.2
+,amazon-bedrock 1,baidu-fp8 2,deepinfra 3,google-vertex 4,huggingface 1,novita,openrouter,siliconflow 5,siliconflow-fp8 5,streamlake-fp8,together 1,z-ai,z-ai-fp8
+z-ai/glm-5-turbo|1.2|4|0.24
+,openrouter,z-ai
+z-ai/glm-5.1|1.4|4.4|0.26
+ 1.33|4.18|0.247
+ 0.85|2.75|0.085
+ 1.05|3.5|0.205
+ 1|3.2|0.2
+ 1.38|4.4|0.26
+ 1.19|3.74|0.6
+,alibaba-fp8 1,baidu-fp8,chutes-fp8 2,deepinfra 3,huggingface 4,novita 5,openrouter,siliconflow 6,siliconflow-fp8 6,streamlake-fp8,together,z-ai,z-ai-fp8
+z-ai/glm-5.2|1.4|4.4|0.26
+ 2.31|7.26|0.462
+ 0.966|3.036|0.1932
+ 1.12|3.52|0.224
+ 2.1|6.6|0.21
+ 1.4|4.4|0.14
+ 0.3|1|0.03
+ 0.62|2.42|0.14
+ 0.75|2.4|0.14
+ 0.6|1.92|0.112
+ 1.125|3.6|0.21
+ 0.7|2.2|0.105
+ 0.5625|1.8|0.105
+ 0.007|5.8|0.006
+ 0.0069|2.61|0.13
+ 1.302|4.092|0.26
+ 0.19|8|0.18
+,alibaba-fast 1,alibaba-fp8 2,alibaba-fp8-us-east-1 3,baidu-fp8,baseten-fast 4,baseten-fp8 5,baseten-fp8-us 5,baseten-us-fast 4,chutes-int4 6,cloudflare,coreweave-fp4 7,deepinfra-fp4 8,deepinfra-fp4-flex 9,deepinfra-fp4-priority 10,digitalocean 11,featherless,friendli-zdr,google-vertex 5,huggingface 12,nebius 5,nebius-fp4 5,novita,openrouter 13,parasail-fp4,relace-fp4 14,siliconflow 15,siliconflow-fp8 15,streamlake-fp8,together,venice-fp8,wafer 16,wafer-us 13,z-ai,z-ai-fp8
+z-ai/glm-5.3|1.4|4.4|0.26
+ 0.19|4.4|0.19
+ 1.19|3.74|0.238
+ 1.68|5.28|0.336
+ 1.848|5.808|0.3432|2.31
+ 1.68|5.28|0.312|2.1
+ 1.75|5.5|0.325
+ 2.1|6.6|0.21
+ 1.4|4.4|0.14
+ 0.5|3.5|0.1
+ 0.75|3|0.19
+ 0.56|1.78|0.1
+ 0.5625|2.5|0.125
+ 0.9|4|0.2
+ 0.72|3.2|0.16
+ 0.91|2.86|0.169
+ 0.6|2.4|0.3
+ 2.1|6.6|0.39
+ 0.7|2.2|0.13
+ 1|2.82|0.0953
+ 0.277|3.78|0.055
+ 1.5|4.4|0.26
+ 1.54|4.84|0.154
+ 0.0697|1.4|0.0689
+ 2.1|6.6|0.26
+ 0.5|1.5|0.03
+ 0.75|3|0.15
+ 0.0698|1.32|0.0703
+ 1.05|4.2|0.168
+ 0.75|3|0.12
+ 2.8|8.8|0.14
+ 0.7|1.9|0.13
+ 0.6|2.5|0.14
+ 0.179|1.4|0.178
+,akashml-fp4 1,alibaba 2,alibaba-prime 3,amazon-bedrock 4,amazon-bedrock-global 5,amazon-bedrock-us-east-1 5,azure 6,baseten-fast 7,baseten-fp4 8,baseten-fp4-us 8,baseten-us-fast 7,cloudflare,cohere-nvfp4 9,coreweave-nvfp4 10,crusoe-fp4,decart-fp4 11,deepinfra 12,deepinfra-fp4 13,deepinfra-fp4-flex 14,digitalocean 15,doubleword-nvfp4 16,featherless,fireworks,fireworks-fast 17,fireworks-flex 18,fireworks-spot 18,friendli-zdr,inceptron-fp4 19,inference-net-fp4 20,inference-net-us 20,makora-fp4 21,mistral-nvfp4 22,mistral-zdr 8,modal,nebius,nebius-fp4,novita,openrouter 23,parasail-fast 24,parasail-fp4,pearl-research-fp4 25,reka 26,relace-fp4 27,sail-research-fp8 28,sail-research-us 29,sambanova 30,siliconflow,siliconflow-fp8 31,tenstorrent-fp8 32,together,together-us 6,venice 6,wafer-fp4 33,wafer-us 23,z-ai,z-ai-fp8
+z-ai/glm-5.3-flash|0.15|0.5|0.03
+ 0.188|0.625|0.038
+ 0.105|0.34|0.02
+ 0.12|0.38|0.02
+ 0.065|0.18|0.012
+ 0.1125|0.375|0.0225
+ 0.075|0.25|0.015
+ 0.225|0.75|0.045
+ 0.0356|0.0815|0.03
+ 0.15|0.5|0.045
+ 0.108|0.35|0.035
+ 0.14|0.29|0.024
+ 0.08|0.5|0.012
+ 0.1875|0.625|0.0375
+ 0.0375|0.125|0.0075
+ 0.11|0.6|0.02
+ 0.12|0.3|0.03
+ 0.12|0.4|0.024
+ 0.175|0.625|0.0225
+ 0.1|0.4|0.03
+ 0.065|0.24|0.064
+ 0.042|0.184|0.041
+,azure 1,baidu-fp8,baseten-fp8,cloudflare,cohere-nvfp4 2,coreweave-nvfp4 3,crusoe-fp4,darkbloom-fp4 4,deepinfra,deepinfra-fp4,digitalocean 5,fireworks,fireworks-flex 6,fireworks-us 7,friendli-zdr,huggingface 8,inceptron-fp8 9,inference-net-fp4 10,inference-net-us 10,kt 3,makora-fp4 11,mistral,modal-fp4,near-ai-fp8 12,nebius,nebius-fp4,novita,openrouter 8,parasail-fast 13,parasail-fp8,pareto-inference-nvfp4 14,particle-ai-nvfp4 15,reka 16,relace-fp4 8,river 17,sail-research-fp4 18,sail-research-us 18,siliconflow,siliconflow-fp8 19,together,together-us 13,venice,wafer-nvfp4 20,wafer-us 21,z-ai,z-ai-fp8
+z-ai/glm-5.3-flash:batch|0.023|0.068|0.009
+ 0.12|0.4|0.024
+ 0.05|0.18|0.01
+,deepinfra-fp4 1,openrouter,sail-research-fp4 2,together
+z-ai/glm-5.3-flash:tee|0.08|0.5|0.012
+,near-ai-fp8,openrouter
+z-ai/glm-5.3-flashx|0.37|1.25|0.075
+,novita,openrouter,z-ai,z-ai-fp8
+z-ai/glm-5.3-flashx-legal|0.37|1.25|0.075
+,openrouter,z-ai,z-ai-fp8
+z-ai/glm-5.3-prime|1.68|5.28|0.336
+,alibaba,openrouter
+z-ai/glm-5.3:batch|0.28|1.249|0.061
+ 0.72|3.2|0.16
+,deepinfra-fp4 1,openrouter,together
+z-ai/glm-5.4|1.4|4.4|0.26
+ 1.4|4.4|0.18
+ 1.2|4|0.22
+,baseten-fp8 1,crusoe-fp8,friendli-zdr,inferact-vllm,modal,nebius,openrouter,primeintellect 2,z-ai,z-ai-fp8
+z-ai/glm-5v-turbo|1.2|4|0.24
+,openrouter,siliconflow,z-ai,z-ai-fp8

@@ -483,7 +483,11 @@ priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, Peo
     let display = "ActionsTable"
     for (kind, name) in DISPLAYS { if kind == c.kind { display = name.clone() } }
     let result = "\"result\":null,\"columns\":null,\"hasMore\":null"
-    if answer {
+    let query = "{\"kind\":\"DataVisualizationNode\",\"source\":{\"kind\":\"HogQLQuery\",\"query\":${js(c.sql)}},\"display\":\"$display\"}"
+    if c.is_insight() {
+        query = c.sql.clone()
+        if answer && run_insight(source_of(c.sql), now) is .Ok(i) { result = "\"result\":${insight_results(i, source_of(c.sql), now)},\"columns\":null,\"hasMore\":false" }
+    } else if answer {
         let r = try bloodstat.ask(c.sql, now)
         if r is .Ok(a) {
             let rows = ""
@@ -491,7 +495,7 @@ priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, Peo
             result = "\"result\":$rows,\"columns\":${std.json.encode(a.names)},\"hasMore\":${a.more}"
         }
     }
-    "{\"id\":${c.id},\"short_id\":\"blood${c.id}\",\"name\":${js(c.title)},\"derived_name\":null,\"description\":\"\",\"query\":{\"kind\":\"DataVisualizationNode\",\"source\":{\"kind\":\"HogQLQuery\",\"query\":${js(c.sql)}},\"display\":\"$display\"},\"hogql\":${js(c.sql)},$result,\"deleted\":false,\"favorited\":false,\"is_sample\":false,\"tags\":[],\"alerts\":[],\"created_at\":${js_moment(c.made)},\"created_by\":null,\"last_modified_at\":${js_moment(c.changed)},\"last_modified_by\":null,\"updated_at\":${js_moment(c.changed)},\"last_viewed_at\":null,\"action_names\":null,\"cache_target_age\":null,\"next_allowed_client_refresh\":null,\"filter_override_context\":null,\"query_scan\":null,\"query_status\":null,\"resolved_date_range\":null,\"resolved_compare_date_range\":null,\"search_match_type\":null,\"timezone\":null,\"types\":null,\"user_access_level\":null,\"warnings\":null,\"dashboards\":[1],\"dashboard_tiles\":[{\"id\":${c.id},\"dashboard_id\":1}],\"last_refresh\":${if answer { "\"${iso(now)}\"" } else { "null" }},\"is_cached\":false}"
+    "{\"id\":${c.id},\"short_id\":\"blood${c.id}\",\"name\":${js(c.title)},\"derived_name\":null,\"description\":\"\",\"query\":$query,\"hogql\":${if c.is_insight() { "null" } else { js(c.sql) }},$result,\"deleted\":false,\"favorited\":false,\"is_sample\":false,\"tags\":[],\"alerts\":[],\"created_at\":${js_moment(c.made)},\"created_by\":null,\"last_modified_at\":${js_moment(c.changed)},\"last_modified_by\":null,\"updated_at\":${js_moment(c.changed)},\"last_viewed_at\":null,\"action_names\":null,\"cache_target_age\":null,\"next_allowed_client_refresh\":null,\"filter_override_context\":null,\"query_scan\":null,\"query_status\":null,\"resolved_date_range\":null,\"resolved_compare_date_range\":null,\"search_match_type\":null,\"timezone\":null,\"types\":null,\"user_access_level\":null,\"warnings\":null,\"dashboards\":[1],\"dashboard_tiles\":[{\"id\":${c.id},\"dashboard_id\":1}],\"last_refresh\":${if answer { "\"${iso(now)}\"" } else { "null" }},\"is_cached\":false}"
 }
 
 /// Reads the name, the SQL and the form of a chart out of an insight.
@@ -500,12 +504,25 @@ priv fn read_insight(body: [u8], mut c: Chart) -> bool {
         let b = std.json.Cursor.new(body)
         if b.opt_str("name")? is .Some(name) { c.title = clip(name, 200) }
         if b.opt_field("query")? is .Some(q) && q.kind()? is .Object {
+            // Trends, funnels and retention are kept as they came.
+            if is_insight(source_of(std.text.from_utf8_lossy(q.raw()?)).text("kind")) {
+                c.sql = std.text.from_utf8_lossy(q.raw()?)
+                c.kind = "insight"
+                return true
+            }
             if q.opt_str("display")? is .Some(d) { for (kind, name) in DISPLAYS { if name == d { c.kind = kind.clone() } } }
             let source = if q.opt_field("source")? is .Some(s) { s } else { q }
             c.sql = source.str_or("query", "")?
         }
     }
     done is .Some(_)
+}
+
+/// What is wrong with the question of a chart, if anything.
+pub fn try_chart(c: Chart, now: i64) -> Option<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if c.is_insight() { return if run_insight(source_of(c.sql), now) is .Err(why) { .Some(why.clone()) } else { .None } }
+    let tried = try bloodstat.ask(c.sql, now)
+    if tried is .Err(AskError.Sql(e)) { .Some(e.why.clone()) } else { .None }
 }
 
 priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -518,8 +535,7 @@ priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response n
         if req.method() != .Post { return wrong_method() }
         let c = Chart { title: "Untitled", sql: "", made: ask.now, changed: ask.now }
         if !read_insight(req.body_bytes(), mut c) || c.sql.len() == 0 { return wrong_input("An insight needs a query of the kind HogQLQuery.") }
-        let tried = try bloodstat.ask(c.sql, ask.now)
-        if tried is .Err(AskError.Sql(e)) { return wrong_input(e.why) }
+        if try_chart(c, ask.now) is .Some(why) { return wrong_input(why) }
         let id: Option<u64> = try change_desk({ mut s => s.add_chart(c.clone()) })
         c.id = id ?? return problem(503, "server_error", "error", "The disk didn't take it. Try again.")
         return as_json(201, insight_json(c, ask.now, true))
@@ -535,8 +551,7 @@ priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response n
             let c = s.charts[i].clone()
             if !gone {
                 if !read_insight(req.body_bytes(), mut c) { return wrong_input("This isn't JSON.") }
-                let tried = try bloodstat.ask(c.sql, ask.now)
-                if tried is .Err(AskError.Sql(e)) { return wrong_input(e.why) }
+                if try_chart(c, ask.now) is .Some(why) { return wrong_input(why) }
                 c.changed = ask.now
             }
             // Others can change things at the same time, so what this request says goes into what is there by then.
@@ -618,6 +633,14 @@ priv fn groups_answer(ask: Ask, id: str) -> http.Response needs { Store, People,
 
 /// Answers a question in SQL.
 priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let sent = Fields.read(std.text.from_utf8_lossy(req.body_bytes())) ?? Fields {}
+    let source = source_of(sent.raw("query"))
+    if is_insight(source.text("kind")) {
+        return match run_insight(source, ask.now) {
+            .Ok(i) => as_json(200, "{\"results\":${insight_results(i, source, ask.now)},\"hasMore\":false,\"error\":null,\"is_cached\":false,\"last_refresh\":\"${iso(ask.now)}\"}")
+            .Err(why) => wrong_input(why)
+        }
+    }
     let sql = match query_in(req.body_bytes()) { .Ok(q) => q, .Err(why) => return wrong_input(why) }
     let t0 = std.perf.now_ns()
     let r = try bloodstat.ask(sql, ask.now)
@@ -708,7 +731,7 @@ priv fn query_in(body: [u8]) -> Result<str, str> {
         let q = std.json.Cursor.new(body).field("query")?
         if q.kind()? is .Str { return .Ok(q.as_str()?) }
         let kind = q.str_or("kind", "HogQLQuery")?
-        if kind == "DataVisualizationNode" { q = q.field("source")? } else if kind != "HogQLQuery" { return .Err("I only answer queries of the kind HogQLQuery, and got $kind.") }
+        if kind == "DataVisualizationNode" { q = q.field("source")? } else if kind != "HogQLQuery" { return .Err("I answer HogQLQuery, TrendsQuery, FunnelsQuery and RetentionQuery, and got $kind.") }
         let sql = q.str_or("query", "")?
         if q.opt_field("values")? is .Some(given) && given.kind()? is .Object {
             let list = given
