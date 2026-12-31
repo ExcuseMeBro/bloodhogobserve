@@ -150,6 +150,7 @@ test "experiments: who counts, and their flag" {
         for bad in [
             "\"feature_flag_key\":\"new-form\"", "\"feature_flag_key\":\"x\",\"holdout_id\":3", "\"feature_flag_key\":\"x\",\"stats_config\":{\"method\":\"frequentist\"}", "\"feature_flag_key\":\"x\",\"stats_config\":{\"baseline_variant_key\":\"nope\"}", "\"feature_flag_key\":\"x\",\"parameters\":{\"aggregation_group_type_index\":0}"
             "\"feature_flag_key\":\"x\",\"exposure_criteria\":{\"activation_config\":{\"event\":\"a\"}}", "\"feature_flag_key\":\"x\",\"metrics\":[{\"metric_type\":\"mean\",\"upper_bound_percentile\":0.9,\"source\":{\"event\":\"a\"}}]", "\"feature_flag_key\":\"x\",\"metrics\":[{\"metric_type\":\"funnel\",\"funnel_order_type\":\"unordered\",\"series\":[{\"event\":\"a\"}]}]", "\"feature_flag_key\":\"x\",\"saved_metrics_ids\":[{\"id\":4}]"
+            "\"feature_flag_key\":\"x\",\"only_count_matured_users\":true", "\"feature_flag_key\":\"x\",\"stats_config\":{\"method\":\"bayesian\",\"bayesian\":{\"ci_level\":0.9}}", "\"feature_flag_key\":\"x\",\"stats_config\":{\"cuped\":{\"enabled\":true}}", "\"feature_flag_key\":\"x\",\"parameters\":{\"custom_exposure_filter\":{\"events\":[]}}"
         ] { assert http.call(.Post, "$api/experiments/", me, "{\"name\":\"Bad\",$bad}").status == 400 }
         assert Desk.read().of_kind("experiment").len() == 2 && Desk.read().of_kind("flag").len() == 2
         // A flag that is here already is taken as it is.
@@ -237,5 +238,23 @@ test "forms only change what they show" {
         // What was typed for a new experiment stays when something is wrong with it.
         let e = body_of(http.call(.Post, "/experiment", me, "do=save&name=Mine&key=x&v_key=a&v_share=50&v_key=b&v_share=40&g_event=paid&g_how=sum&g_of=amount&g_event=&g_how=did&g_of="))
         assert e.contains("add up to 100") && e.contains("name=\"g_event\" list=\"events\" required value=\"paid\"") && e.contains("name=\"g_of\" value=\"amount\"") && e.contains("value=\"sum\" selected")
+    }
+}
+
+test "a new server says how to start, and what can't be saved says why" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        for p in ["/", "/heatmaps", "/heatmaps?range=30d"] { assert body_of(http.call(.Get, p, signed_in(s.key))).contains("href=\"/setup\"") }
+        for (query, why) in [("{\"kind\":\"PathsQuery\"}", "I can't draw a PathsQuery"), ("{\"kind\":\"InsightVizNode\",\"source\":{\"kind\":\"LifecycleQuery\"}}", "I can't draw a LifecycleQuery"), ("{}", "An insight needs a query"), ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"compareFilter\":{\"compare\":true}}", "I can't compare")] {
+            let r = http.call(.Post, "/api/projects/1/insights/", "Authorization: Bearer ${s.key}\r\n", "{\"name\":\"x\",\"query\":$query}")
+            assert r.status == 400 && body_of(r).contains(why)
+        }
+        // An error is known by its newest text.
+        for message in ["old words", "new words"] {
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            assert http.call(.Post, "/e/", "", sent(s.token, "$$exception", "ada", "\"$$exception_fingerprint\":\"same\",\"$$exception_list\":[{\"type\":\"Error\",\"value\":\"$message\"}]")).status == 200
+        }
+        assert get_json("/api/projects/1/error_tracking/issues/", s.key).contains("new words") && !get_json("/api/projects/1/error_tracking/issues/", s.key).contains("old words") && body_of(http.call(.Get, "/errors", signed_in(s.key))).contains("new words")
     }
 }

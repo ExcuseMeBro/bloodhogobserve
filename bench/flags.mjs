@@ -38,12 +38,12 @@ const node = new PostHog(token, { host: home, personalApiKey: 'k', featureFlagsP
 let same = 0, bad = []; const plans = ['pro', 'free', 'team', 'Premium', ''], cities = ['München', 'MÜNCHEN', 'łódź', 'Hoorn', 'ŁÓDŹ', 'Unna'], started = Date.now();
 const props_of = i => ({ plan: plans[i % 5], n: i % 9, since: `${2025 + (i % 5 > 0)}-${String(i % 12 + 1).padStart(2, '0')}-10`, vip: i % 2 === 0, city: cities[i % 6], version: `${i % 7 === 3 ? 'v' : ''}${i % 3}.${i % 5}.${i % 4}` });
 // Of every fifth person the server knows the properties already, and the app doesn't say them again.
-const known = Array.from({ length: 400 }, (_, i) => i * 5); await fetch(home + '/batch/', { method: 'POST', body: JSON.stringify({ api_key: token, batch: known.map(i => ({ event: '$identify', distinct_id: `person_${i}`, properties: { $set: props_of(i) } })) }) }); await wait(1500);
+const known = Array.from({ length: 400 }, (_, i) => i * 5); await fetch(home + '/batch/', { method: 'POST', body: JSON.stringify({ api_key: token, batch: known.map(i => ({ event: '$identify', distinct_id: `person_${i}`, properties: { $set: props_of(i) } })) }) }); await wait(4500);
 await Promise.all(Array.from({ length: 8 }, async (_, w) => { for (let i = w; i < 2000; i += 8) {
   const id = `person_${i}`, props = props_of(i);
   const mine = await (await fetch(home + '/flags/?v=2', { method: 'POST', body: JSON.stringify({ token, distinct_id: id, ...(i % 5 ? { person_properties: props } : {}), groups: { company: 'c' + i % 40 }, group_properties: { company: { size: i % 11 } } }) })).json();
   const theirs = await node.getAllFlags(id, { personProperties: Object.fromEntries(Object.entries(props).map(([k, v]) => [k, String(v)])), onlyEvaluateLocally: true, groups: { company: 'c' + i % 40 }, groupProperties: { company: { size: String(i % 11) } } });
-  for (const key of Object.keys(flags)) { const f = mine.flags[key], a = f.enabled ? f.variant ?? true : false, b = theirs[key] ?? '?'; if (a === b || (hard.has(key) && b === '?')) same++; else bad.push([key, id, a, b, JSON.stringify(props)]); }
+  for (const key of Object.keys(flags)) { const f = mine.flags[key], a = f.enabled ? f.variant ?? true : false, b = theirs[key] ?? '?'; if (hard.has(key) && b === '?') continue; if (a === b) same++; else bad.push([key, id, a, b, JSON.stringify(props)]); }
 } }));
 console.log(`${same} the same, ${bad.length} different, in ${Date.now() - started} ms`); for (const b of bad.slice(0, 12)) console.log('FAIL ' + b.join(' | '));
 const payload = await node.getFeatureFlagPayload('three-ways', 'person_1', 'red'); if (payload?.color !== 'red') bad.push(['payload', payload]);

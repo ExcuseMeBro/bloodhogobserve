@@ -30,7 +30,7 @@ The SQL is the part of PostHog's HogQL that questions about events need:
 - **Properties:** `properties.$browser`, `properties.basket.size`, and `person.properties.plan`.
 - **Functions:** about a hundred, such as `countIf`, `uniq`, `argMax`, `quantile(0.9)(x)`, `windowFunnel(3600)(timestamp, …)`, `toStartOfDay`, `dateDiff` and `now() - INTERVAL 7 DAY`.
 - **People:** `person_id IN COHORT 'Regulars'`, and `person_id IN (SELECT person_id FROM events WHERE …)`.
-- **Values:** `{"query": "… WHERE event = {name}", "values": {"name": "order paid"}}` puts a value in safely. A list goes with `IN {names}`.
+- **Values:** `{"query": {"kind": "HogQLQuery", "query": "… WHERE event = {name}", "values": {"name": "order paid"}}}` puts a value in safely. A list goes with `IN {names}`.
 
 ## Addresses
 
@@ -49,6 +49,7 @@ All of them start with `/api/projects/1/`.
 | `feature_flags/`, `feature_flags/{id}/` | Read, make (`POST`), change (`PATCH`), delete (`DELETE`) | `search`, `key`, `active` |
 | `feature_flags/{key}/remote_config/`, `feature_flags/local_evaluation/` | Read, as server SDKs do | |
 | `cohorts/`, `cohorts/{id}/`, `cohorts/{id}/persons/` | The same as flags, and read who is in one | `search` |
+| `cohorts/{id}/add_persons_to_static_cohort/`, `cohorts/{id}/remove_person_from_static_cohort/` | Change a fixed list (`PATCH`) with `person_ids` or a `person_id` | |
 | `experiments/`, `experiments/{id}/` | The same as flags. `launch/`, `pause/`, `resume/`, `end/`, `ship_variant/`, `archive/`, `unarchive/` and `reset/` behind it do what they say (`POST`) | `search` |
 | `surveys/`, `surveys/{id}/` | The same as flags. `launch/` and `stop/` behind it do what they say (`POST`) | `search` |
 | `surveys/{id}/stats/`, `surveys/{id}/responses/`, `surveys/responses_count/` | Read what people answered | `date_from`, `date_to`, `include_per_question_stats`, `since`, `until` |
@@ -70,8 +71,10 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 - **Not yet:** deleting one person. With `--keep`, everything older than some days is deleted.
 - **One of each:** one project, one key and one dashboard. The key reads and changes everything, and has no scopes.
 - **Less SQL:** there are no joins and no `WITH`.
-- **Fewer kinds of questions.** A `TrendsQuery` splits by one property, a `FunnelsQuery` counts steps in their order, and an `ExperimentQuery` compares funnels and means. What Bloodstat can't answer, it refuses with a reason.
-- **Flags, cohorts, experiments and surveys** keep every field that you send. Fields that Bloodstat doesn't know do nothing. [What isn't there](flags.md#things-to-know)
+- **Fewer kinds of questions.** A `TrendsQuery` splits by one property, a `FunnelsQuery` counts steps in their order, and an `ExperimentQuery` compares funnels and means. None of them can compare with the time before. What Bloodstat can't answer, it refuses with a reason.
+- **No list of test accounts.** `filterTestAccounts` leaves nobody out. Put such conditions in `properties`.
+- **Flags, cohorts, experiments and surveys** keep every field that you send. [What isn't there](flags.md#things-to-know)
+- **Types of groups** get their number when an app first says something about one, so it can be another number than in PostHog.
 - **The costs of AI calls** come from PostHog's price list, but sound and pictures count [at the price of text](ai-costs.md#things-to-know).
 - **No IP addresses.** Bloodstat doesn't note them or look them up. `$ip` and `$geoip_country_code` are only there if your app or an import sends them. `$timezone` says roughly where somebody is.
 - **What Bloodstat doesn't know is `null`,** such as `active_seconds` of a recording and `assignee` of an error.

@@ -38,9 +38,11 @@ priv struct Minds {
     changed: i64 = -1
 }
 
-/// How long something is good enough after it was worked out, if it takes this long to do that. So it takes at most one
-/// five-hundredth of the time.
-priv fn Known.good_for(k: Known) -> i64 { std.num.max(k.took * 500, 1000) }
+/// How long something is good enough after it was worked out, if it takes this long to do that.
+priv fn Known.good_for(k: Known) -> i64 { std.num.max(k.took * 2000, 1000) }
+
+/// How old something may be for whoever asks. If it is worked out in the background, that gets some time to come first.
+priv fn Known.limit(k: Known, fresh: i64, pause: i64) -> i64 { std.num.min(if pause > 0 { k.good_for() * 2 + 2000 } else { k.good_for() }, if fresh == FRESH_MS { std.num.max(fresh, pause * 2) } else { fresh }) }
 
 pub const FRESH_MS: i64 = 60_000
 /// What nobody asks for this long is forgotten.
@@ -169,7 +171,7 @@ priv fn make_known(known: Shared<Mutex<Minds>>, name: str, fresh: i64) needs { S
         let turn: Turn = std.sync.Shared.with_mutex(known, { mut m =>
             m.asked.insert(name.clone(), now)
             let busy = m.busy.contains(name)
-            if m.all.get_view(name) is .Some(k) && (busy || k.at + std.num.min(k.good_for(), if fresh == FRESH_MS { std.num.max(fresh, m.pause * 2) } else { fresh }) > now) { return .Known }
+            if m.all.get_view(name) is .Some(k) && (busy || k.at + k.limit(fresh, m.pause) > now) { return .Known }
             if busy { return .Wait }
             let _ = m.busy.insert(name.clone())
             .Mine

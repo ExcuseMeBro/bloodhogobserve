@@ -29,7 +29,7 @@ Bloodstat has PostHog's open price list inside, with 806 models, and the same ru
 - If you pay other prices, send `$ai_input_token_price` and `$ai_output_token_price`, in dollars for one token.
 - A model that isn't in the list has no costs. The page says how many calls that are.
 
-New models come with a new version of Bloodstat. To add them yourself, run `node prices.mjs` and `node assets.mjs` in `tools`, and [build it](build.md).
+New models come with a new version of Bloodstat. To add them yourself, put a newer commit of PostHog in `tools/package.json`, run `node prices.mjs` and `node assets.mjs` there, and [build it](build.md).
 
 ## Things to know
 

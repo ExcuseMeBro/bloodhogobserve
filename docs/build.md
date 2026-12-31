@@ -20,7 +20,7 @@ python3 bench/chances.py ./bloodstat  # experiments, against PostHog's own stati
 python3 bench/insights.py ./bloodstat # trends, funnels and retention, against plain Python
 ```
 
-All of this also runs after every change, on Linux and on a Mac.
+The first three also run after every change, on Linux and on a Mac. The others run on Linux.
 
 ## Change the pages
 
@@ -30,7 +30,7 @@ The style, the scripts and the player are in [`web`](../web). After a change, pu
 cd tools && npm install && node assets.mjs
 ```
 
-That is also how a new version of posthog-js gets in. `node prices.mjs` before it fetches the prices of AI models, and `node pictures.mjs ../bloodstat` takes the pictures for these docs.
+That is also how a new version of posthog-js gets in. `node prices.mjs` before it fetches the prices of AI models that PostHog had at the commit in `package.json`, and `node pictures.mjs ../bloodstat` takes the pictures for these docs.
 
 ## The film
 

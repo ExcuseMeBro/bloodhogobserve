@@ -435,7 +435,7 @@ priv fn issues_answer(req: http.Request, ask: Ask, id: str) -> http.Response nee
     } else if req.method() != .Get { return wrong_method() }
     let p = pages_of(ask)
     let only = if id.len() > 0 { " AND properties.$$issue = ${quote(id)}" } else { "" }
-    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) AS last, count(), uniq(person_id), any(properties.$$issue_place), any(properties.$$issue_at) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL$only GROUP BY issue ORDER BY last DESC, 1 LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
+    let a = table("SELECT properties.$$issue AS issue, argMax(properties.$$issue_type, timestamp), argMax(properties.$$issue_message, timestamp), min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) AS last, count(), uniq(person_id), argMax(properties.$$issue_place, timestamp), argMax(properties.$$issue_at, timestamp) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL$only GROUP BY issue ORDER BY last DESC, 1 LIMIT ${p.limit + 1} OFFSET ${p.offset}", ask.now)
     let desk = Desk.read()
     let rows: Vec<str> = []
     for i in 0..a.rows.len() {
@@ -527,6 +527,13 @@ priv fn read_insight(body: [u8], mut c: Chart) -> bool {
     done is .Some(_)
 }
 
+/// Why there is no chart in a request, in words.
+priv fn no_chart(body: [u8]) -> str {
+    let sent = Fields.read(std.text.from_utf8_lossy(body)) ?? return "This isn't JSON."
+    let kind = source_of(sent.raw("query")).text("kind")
+    if kind.len() == 0 || kind == "HogQLQuery" { "An insight needs a query: a HogQLQuery with SQL, a TrendsQuery, a FunnelsQuery or a RetentionQuery." } else { "I can't draw a $kind. I know HogQLQuery, TrendsQuery, FunnelsQuery and RetentionQuery." }
+}
+
 /// What is wrong with the question of a chart, if anything.
 pub fn try_chart(c: Chart, now: i64) -> Option<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if c.is_insight() { return if run_insight(source_of(c.sql), now) is .Err(why) { .Some(why.clone()) } else { .None } }
@@ -543,7 +550,7 @@ priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response n
         }
         if req.method() != .Post { return wrong_method() }
         let c = Chart { title: "Untitled", sql: "", made: ask.now, changed: ask.now }
-        if !read_insight(req.body_bytes(), mut c) || c.sql.len() == 0 { return wrong_input("An insight needs a query of the kind HogQLQuery.") }
+        if !read_insight(req.body_bytes(), mut c) || c.sql.len() == 0 { return wrong_input(no_chart(req.body_bytes())) }
         if try_chart(c, ask.now) is .Some(why) { return wrong_input(why) }
         let id: Option<u64> = try change_desk({ mut s => s.add_chart(c.clone()) })
         c.id = id ?? return problem(503, "server_error", "error", "The disk didn't take it. Try again.")

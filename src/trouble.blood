@@ -41,6 +41,17 @@ pub fn put_issue(mut t: Hot, kind: str, message: str, place: str, move sum: std.
     }
 }
 
+/// An app can say itself which errors belong together, and PostHog's exports have that in them.
+pub fn name_issue(mut t: Hot, name: str) {
+    if name.len() == 0 { return }
+    let sum = std.hash.WyHash.new(10)
+    sum.update(name)
+    let id = std.bytes.Bytes.new()
+    id.push_hex(sum.finish(), 16, .Lower)
+    let col = t.column(COL_EVENT, "$$issue")
+    let _ = t.put(col, TAG_STR, id.to_str() ?? "")
+}
+
 /// Where an error happened, as people read it. `at` is what to look up when the map of its script comes later.
 priv struct Blame { text: str = "", at: str = "" }
 

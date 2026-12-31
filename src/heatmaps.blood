@@ -205,7 +205,7 @@ pub fn heatmaps_page(ask: Ask) -> http.Response needs { Store, Heat } {
 
     let top = "<div class=\"top\"><h1>Heatmaps</h1>${c.links(HEAT_SPANS, 2)}</div>"
     if sums.len() == 0 {
-        let body = if c.range == "all" { "<div class=\"stack\" style=\"max-width:620px\"><p>Nobody has clicked yet. With posthog-js on your site, clicks, movement and scrolling come in by themselves.</p><p><a class=\"button\" href=\"/setup\">Set up</a></p></div>" } else { "<p class=\"soft\">Nobody clicked in this period</p>" }
+        let body = if c.range == "all" || Heat.days(0, std.i64.MAX).len() == 0 { "<div class=\"stack\" style=\"max-width:620px\"><p>Nobody has clicked yet. With posthog-js on your site, clicks, movement and scrolling come in by themselves.</p><p><a class=\"button\" href=\"/setup\">Set up</a></p></div>" } else { "<p class=\"soft\">Nobody clicked in this period</p>" }
         return page("Heatmaps", "/heatmaps", "$top$body")
     }
     let several = false

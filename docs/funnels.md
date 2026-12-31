@@ -6,7 +6,7 @@ A funnel shows how many people go from one step to the next. Every tube holds as
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="funnels-dark.png"><img src="funnels.png" alt="A funnel as five tubes of blood, from the first page to a paid order"></picture>
 
-A step is an event, such as `order paid`, or a page, such as `/checkout`. People have to do the steps in this order, and can do anything in between. You say how much time they have, and you can split the funnel by browser, device, system, source or campaign.
+A step is an event, such as `order paid`, or a page, such as `/checkout`. People have to do the steps in this order, and can do anything in between. You say how much time they have, and you can split the funnel by browser, device, system, source or campaign. Somebody counts for the first value that they had. After 25 values, all others stand together under Other.
 
 Below each tube stands how many people went on, and in how much time. Click on **stopped here** to see who didn't.
 
@@ -40,4 +40,4 @@ GROUP BY person_id
 
 The first number is how many seconds they have.
 
-Over the [API](api.md), `query/` takes PostHog's own `FunnelsQuery`, `RetentionQuery` and `TrendsQuery`. [`insights.py`](../bench/insights.py) asks for all three, and works the same out in plain Python.
+Over the [API](api.md), `query/` takes PostHog's own `FunnelsQuery`, `RetentionQuery` and `TrendsQuery`, with their formulas, splits and running totals. What Bloodstat can't do with one, it refuses with a reason, instead of leaving it out. [`insights.py`](../bench/insights.py) asks 37 such questions, and works the same out in plain Python.

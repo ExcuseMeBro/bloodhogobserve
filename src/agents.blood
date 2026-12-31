@@ -216,7 +216,7 @@ priv fn say_surveys(now: i64) -> str needs { Store, People, Desk, std.sys.Fs, st
 /// The errors of the last days. One that came in before its source map gets its real place here.
 @inline(never)
 priv fn open_errors(n: u64, now: i64) -> str needs { Maps, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
-    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type) AS type, any(properties.$$issue_message) AS message, any(properties.$$issue_place) AS place, count() AS times, uniq(person_id) AS people, max(timestamp) AS last, any(properties.$$issue_at) FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL $n DAY GROUP BY issue ORDER BY people DESC, times DESC LIMIT 50", now)
+    let a = table("SELECT properties.$$issue AS issue, argMax(properties.$$issue_type, timestamp) AS type, argMax(properties.$$issue_message, timestamp) AS message, argMax(properties.$$issue_place, timestamp) AS place, count() AS times, uniq(person_id) AS people, max(timestamp) AS last, argMax(properties.$$issue_at, timestamp) FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL $n DAY GROUP BY issue ORDER BY people DESC, times DESC LIMIT 50", now)
     for i in 0..a.rows.len() {
         a.rows[i][3] = .Text(show_place(cell(a, i, 3).show(), cell(a, i, 7).show(), now))
         a.rows[i].truncate(7)

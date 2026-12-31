@@ -644,7 +644,7 @@ priv fn replay_file(ask: Ask) -> http.Response needs { Replays } {
 priv fn errors_page(ask: Ask) -> http.Response needs { Maps, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let desk = Desk.read()
     let show = ask.get("show")
-    let a = table("SELECT properties.$$issue AS issue, any(properties.$$issue_type), any(properties.$$issue_message), any(properties.$$issue_place), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)), any(properties.$$issue_at) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
+    let a = table("SELECT properties.$$issue AS issue, argMax(properties.$$issue_type, timestamp), argMax(properties.$$issue_message, timestamp), argMax(properties.$$issue_place, timestamp), count() AS n, uniq(person_id) AS people, max(timestamp) AS last, max(toUnixTimestamp64Milli(timestamp)), argMax(properties.$$issue_at, timestamp) FROM events WHERE event = '$$exception' AND properties.$$issue IS NOT NULL AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue ORDER BY people DESC, n DESC LIMIT 200", ask.now)
     let days = table("SELECT properties.$$issue AS issue, dateDiff('day', timestamp, now()) AS d, count() FROM events WHERE event = '$$exception' AND timestamp > now() - INTERVAL 30 DAY GROUP BY issue, d LIMIT 20000", ask.now)
     let now = local_now(ask.now)
     let rows = ""

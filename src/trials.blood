@@ -688,7 +688,7 @@ pub fn survey_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response ne
     let button = match state { "draft" => do_button(id, "launch", "Start", false), "running" => do_button(id, "stop", "Stop", true), _ => do_button(id, "resume", "Go on", true) }
     let gone = delete_button(id, "The answers stay in your events.")
     let top = "<div class=\"top\"><h1>${esc(f.text("name"))}</h1>${state_mark(state)}<span class=\"soft\">${how_long(f, ask.now)}</span>$button</div>"
-    if state == "draft" { return page(f.text("name"), "/surveys", "$top<p style=\"margin-bottom:22px\">Press Start, and it opens on your site for whoever comes by.</p>$form$gone") }
+    if state == "draft" { return page(f.text("name"), "/surveys", "$top<p style=\"margin-bottom:22px\">Press Start, and it opens on your site for whoever comes by.</p>$form<div style=\"margin-top:24px\">$gone</div>") }
     let from = parse_time(f.text("start_date")) ?? t.made
     let to = (parse_time(f.text("end_date")) ?? ask.now) + DAY_MS
     let r = match try survey_outcome(t, f, from, to, true, ask.now) { .Ok(r) => r, .Err(_) => return page(f.text("name"), "/surveys", "$top<p class=\"wrong\">A file with events couldn't be read.</p>") }

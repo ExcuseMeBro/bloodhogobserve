@@ -17,8 +17,15 @@ pub fn check_experiment(f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if f.num("holdout_id") is .Some(_) || f.raw("holdout").starts_with("{") { return .Some("I can't keep people out of all experiments with a holdout.") }
     if list_of(f.raw("saved_metrics_ids")).len() > 0 || list_of(f.raw("saved_metrics")).len() > 0 { return .Some("There are no shared metrics here. Put them in metrics.") }
     if f.text("type") == "web" { return .Some("I can't change a website by itself. Do it in your code, with the flag.") }
-    let method = (Fields.read(f.raw("stats_config")) ?? Fields {}).text("method")
+    if f.yes("only_count_matured_users") { return .Some("Everybody who saw a variant counts, also if their time isn't over yet. Leave out only_count_matured_users.") }
+    if says(Fields.read(f.raw("parameters")) ?? Fields {}, "custom_exposure_filter") { return .Some("Say in exposure_criteria which event counts, and not in custom_exposure_filter.") }
+    if says(f, "feature_flag_rule_id") { return .Some("A flag has conditions here, and no rules. Leave out feature_flag_rule_id.") }
+    let stats = Fields.read(f.raw("stats_config")) ?? Fields {}
+    let method = stats.text("method")
     if method.len() > 0 && method != "bayesian" { return .Some("I compare the Bayesian way, and not the $method one.") }
+    if (Fields.read(stats.raw("cuped")) ?? Fields {}).yes("enabled") { return .Some("I can't use what people did before an experiment. Leave out cuped.") }
+    let sure = Fields.read(stats.raw("bayesian")) ?? Fields {}
+    if (sure.num("ci_level") ?? 0.95) != 0.95 || says(sure, "prior") { return .Some("I say between which numbers a change is with 95% certainty, and believe nothing before. Leave out ci_level and prior.") }
     match exposure_of(f, s, ["x"]) { .Err(why) => .Some(why.clone()), .Ok(_) => .None }
 }
 

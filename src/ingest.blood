@@ -330,6 +330,7 @@ priv fn close_row(mut t: Hot, mut e: Envelope, row: Row, a: Arrival) needs { Peo
         let kind = t.text_at(r, "$$exception_type")
         put_issue(mut t, if kind.len() > 0 { kind } else { "Error" }, t.text_at(r, "$$exception_message"), "", std.hash.WyHash.new(9))
     }
+    if row.failed { name_issue(mut t, t.text_at(r, "$$exception_fingerprint")) }
     if !row.has_uuid {
         if a.ids { fail BadUpload.NoId }
         // When it came, the table it is in, and a number. After a restart it gets the same id again.

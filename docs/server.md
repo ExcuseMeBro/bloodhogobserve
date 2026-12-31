@@ -1,6 +1,6 @@
 # Run Bloodstat on a server
 
-Bloodstat is one program that keeps everything in one folder. It needs no database, and a small machine is enough: with 10 million events it uses about 130 MB of memory.
+Bloodstat is one program that keeps everything in one folder. It needs no database, and a small machine is enough: ten questions about 10 million events take about 130 MB of memory. Funnels, retention and flags look at everybody one by one, so with very many people it needs more. With 400,000 people and 5 million events, it used 730 MB after a look at every page.
 
 ## 1. Install
 
@@ -69,6 +69,7 @@ Both are on the page **Set up**. To choose the key yourself, set `BLOODSTAT_KEY`
 - **Who can look inside:** only the user that runs it. Your key is in the data folder, so keep it that way.
 - **Backup:** everything is in the data folder. Stop Bloodstat for a moment, and copy the folder.
 - **Update:** run the install command again, put the new program in place of the old one, and restart it. The data stays as it is.
+- **Back to an older version:** put the old program back. Version 0.2.0 doesn't know flags, cohorts, experiments and surveys, and leaves them alone. They are there again with the new version.
 
 ## More options
 
