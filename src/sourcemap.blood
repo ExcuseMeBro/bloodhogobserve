@@ -301,10 +301,17 @@ priv struct Open {
     /// The word before this bracket, and the one before the last pair of round brackets in it.
     before: Token = Token {}
     round_before: Token = Token {}
+    /// Where this bracket starts, and where the last pair of round brackets in it did.
+    from: u32 = 0
+    round_from: u32 = 0
     /// There was `function` or `class`, and its body is still to come.
     function: bool = false
     class: bool = false
     called: Called = Called {}
+    /// That function or class is a statement and no value.
+    alone: bool = false
+    /// This one is, so nothing goes on after its last bracket.
+    statement: bool = false
     questions: u32 = 0
 }
 
@@ -358,8 +365,8 @@ priv fn Scan.top(s: Scan) -> u64 { s.stack.len() - 1 }
 priv fn Scan.aim(mut s: Scan, at: u64, c: Called) { s.stack[at].target = c }
 
 @inline(never)
-priv fn Scan.open(mut s: Scan, kind: Inside, around: Called) {
-    s.stack.push(Open { kind, around, before: s.last })
+priv fn Scan.open(mut s: Scan, at: u64, kind: Inside, around: Called) {
+    s.stack.push(Open { kind, around, before: s.last, from: at.to_u32() })
     s.push(.None, 0, 0)
 }
 
@@ -378,19 +385,28 @@ priv fn Scan.number(mut s: Scan, c: Called) -> u32 {
     s.names.len().to_u32()
 }
 
-/// The code from here on is in a function, or in a class.
+/// The code from here on is in a function, or in a class. What is between the brackets in front of a function is in it as well.
 @overflow(wrap)
 priv fn Scan.enter(mut s: Scan, at: u64, c: Called) {
     let n = s.number(c)
     let name = if n == 0 { NAMELESS } else { n + 1 }
+    let around = s.now()
     s.inside.push(name)
-    if s.turns.len() < MAX_FUNCTIONS * 2 { s.turns.push((at.to_u32(), name)) }
+    if s.turns.len() >= MAX_FUNCTIONS * 2 { return }
+    // Functions in there were found before this one.
+    let k = s.turns.len()
+    while k > 0 && s.turns[k - 1].0.to_u64() >= at { k -= 1 }
+    for i in k..s.turns.len() { if s.turns[i].1 == around { s.turns[i].1 = name } }
+    s.turns.insert(k, (at.to_u32(), name)) ?? ()
 }
+
+/// The function that the code is in now.
+priv fn Scan.now(s: Scan) -> u32 { if s.inside.len() > 0 { s.inside[s.inside.len() - 1] } else { OUTSIDE } }
 
 @overflow(wrap)
 priv fn Scan.leave(mut s: Scan, at: u64) {
     s.inside.truncate(std.num.max(s.inside.len(), 1) - 1)
-    let name = if s.inside.len() > 0 { s.inside[s.inside.len() - 1] } else { OUTSIDE }
+    let name = s.now()
     if s.turns.len() < MAX_FUNCTIONS * 2 { s.turns.push((at.to_u32(), name)) }
 }
 
@@ -449,12 +465,11 @@ priv fn scan(s: [u8]) -> Scan {
             }
             let t = x.top()
             let dotted = x.last.kind == .Dot
-            if !dotted && word_is(s, w, "function") {
-                x.stack[t].function = true
+            if !dotted && word_is(s, w, "function class") {
+                if word_is(s, w, "class") { x.stack[t].class = true } else { x.stack[t].function = true }
                 x.stack[t].called = x.wanted()
-            } else if !dotted && word_is(s, w, "class") {
-                x.stack[t].class = true
-                x.stack[t].called = x.wanted()
+                let before = if word_is(s, x.last, "async") { x.second } else { x.last }
+                x.stack[t].alone = before.kind == .Semi || before.kind == .Colon || word_is(s, before, "export default else do") || before.kind == .None && (x.stack[t].kind == .Block || x.stack[t].kind == .Function)
             } else if (word_is(s, x.last, "function class") || x.last.kind == .Star && word_is(s, x.second, "function")) && (x.stack[t].function || x.stack[t].class) && !word_is(s, w, "extends") {
                 x.stack[t].called = Called { word: w }
             }
@@ -477,7 +492,7 @@ priv fn scan(s: [u8]) -> Scan {
             i = template_end(s, i + 1)
             if i >= 1 && i < s.len() && s[i] == '{' {
                 if x.stack.len() >= MAX_DEPTH { break }
-                x.open(.Template, Called {})
+                x.open(i, .Template, Called {})
                 i += 1
             } else { x.push(.Text, i - 1, i) }
             continue
@@ -491,7 +506,7 @@ priv fn scan(s: [u8]) -> Scan {
             '(' | '[' => {
                 if x.stack.len() >= MAX_DEPTH { break }
                 let around = x.wanted()
-                x.open(if c == '(' { .Round } else { .Square }, around)
+                x.open(i, if c == '(' { .Round } else { .Square }, around)
             }
             '{' => {
                 if x.stack.len() >= MAX_DEPTH { break }
@@ -507,7 +522,7 @@ priv fn scan(s: [u8]) -> Scan {
                 if o.kind == .Template {
                     i = template_end(s, i + 1)
                     if i < s.len() && s[i] == '{' && s[i - 1] == '$' {
-                        x.open(.Template, Called {})
+                        x.open(i, .Template, Called {})
                         i += 1
                     } else { x.push(.Text, i - 1, i) }
                     continue
@@ -516,11 +531,15 @@ priv fn scan(s: [u8]) -> Scan {
                 if o.kind == .Function || o.kind == .Class { x.leave(i + 1) }
                 if o.kind == .Round {
                     x.stack[p].round_before = o.before
+                    x.stack[p].round_from = o.from
                     // `if (…)` is no value, so a slash after it starts a pattern.
                     x.push(if word_is(s, o.before, "if while for with") { .Sign } else { .Close }, i, i + 1)
-                } else { x.push(if o.kind == .Block { .Semi } else { .Close }, i, i + 1) }
-                // A block ends what came before it. An object or a function can go on: `x = {…}.y`.
-                if o.kind == .Block { x.aim(p, Called {}) }
+                } else {
+                    // A block ends what came before it. An object or the value of a function can go on: `x = {…}.y`.
+                    let ends = o.kind == .Block || o.statement
+                    x.push(if ends { .Semi } else { .Close }, i, i + 1)
+                    if ends { x.aim(p, Called {}) }
+                }
             }
             ';' => {
                 x.end_lambdas(i)
@@ -542,14 +561,16 @@ priv fn scan(s: [u8]) -> Scan {
                 if next == '>' {
                     i += 2
                     if x.stack.len() >= MAX_DEPTH { break }
+                    x.stack[t].round_from = if x.last.kind == .Close { x.stack[t].round_from } else { x.last.from }
                     x.push(.Arrow, i, i + 1)
                     // With a brace, that opens the function.
                     let j = i
                     while j < s.len() && s[j] <= ' ' { j += 1 }
                     if j < s.len() && s[j] != '{' {
                         let c = x.wanted()
-                        x.open(.Lambda, Called {})
-                        x.enter(i, c)
+                        let from = x.stack[t].round_from
+                        x.open(i, .Lambda, Called {})
+                        x.enter(from.to_u64(), c)
                     }
                     continue
                 }
@@ -630,15 +651,17 @@ priv fn Scan.open_brace(mut x: Scan, s: [u8], i: u64) {
     let o = x.stack[t]
     if x.last.kind == .Arrow {
         let c = x.wanted()
-        x.open(.Function, Called {})
-        x.enter(i, c)
+        x.open(i, .Function, Called {})
+        x.enter(o.round_from.to_u64(), c)
     } else if o.function && x.last.kind == .Close {
         x.stack[t].function = false
-        x.open(.Function, Called {})
-        x.enter(i, o.called)
+        x.open(i, .Function, Called {})
+        x.stack[t + 1].statement = o.alone
+        x.enter(o.round_from.to_u64(), o.called)
     } else if o.class {
         x.stack[t].class = false
-        x.open(.Class, o.called)
+        x.open(i, .Class, o.called)
+        x.stack[t + 1].statement = o.alone
         x.enter(i, Called { class: true, ..o.called })
     } else if x.last.kind == .Close && (o.kind == .Class || o.kind == .Object) {
         // A method: `name(…) {`.
@@ -648,8 +671,8 @@ priv fn Scan.open_brace(mut x: Scan, s: [u8], i: u64) {
             let front = x.own_name(t)
             Called { word: o.round_before, front }
         } else { Called {} }
-        x.open(.Function, Called {})
-        x.enter(i, c)
+        x.open(i, .Function, Called {})
+        x.enter(o.round_from.to_u64(), c)
     } else {
         let value = match x.last.kind {
             .Equals | .Key | .Comma | .Sign => true
@@ -660,7 +683,7 @@ priv fn Scan.open_brace(mut x: Scan, s: [u8], i: u64) {
         // `if (…) {` ends in a sign too, but one that closes.
         if x.last.kind == .Sign && s[x.last.from.to_u64()] == ')' { value = false }
         let around = if value { x.wanted() } else { Called {} }
-        x.open(if value { .Object } else { .Block }, around)
+        x.open(i, if value { .Object } else { .Block }, around)
     }
 }
 
@@ -720,6 +743,7 @@ priv fn pattern_end(s: [u8], from: u64) -> u64 {
 }
 
 /// Goes through a text from place to place, and counts lines and columns as browsers do: in pieces of 16 bits.
+@derive(Copy)
 priv struct Ruler { at: u64 = 0, line: u32 = 0, col: u32 = 0 }
 
 @overflow(wrap)
@@ -905,9 +929,18 @@ priv fn draw_map(move sent: Vec<u8>, head: Vec<u8>) -> Result<Vec<u8>, str> {
         let written = std.text.from_utf8_lossy(clip_bytes(script[b.from.to_u64()..b.to.to_u64()], 200))
         if b.kind == .Text { written = written.replace("\"", "").replace("'", "") }
         let spot = out.spots.find(ruler.line, ruler.col)
-        if spot is .Some(p) && p.col == ruler.col && b.kind == .Word {
-            if p.name != NOWHERE { written = out.names[p.name.to_u64()].clone() } else if p.source != NOWHERE { wishes.push(p.source.to_u64() << 32 | wished.len())
-                wished.push(Wish { line: p.at_line, col: p.at_col, name: i }) }
+        if spot is .Some(p) && b.kind == .Word {
+            // Some tools put the name at the end of the word.
+            let after = ruler
+            after.go(script, b.to.to_u64())
+            let end = out.spots.find(after.line, after.col) ?? p
+            let exact = p.col == ruler.col
+            let same = end.at_col == p.at_col && end.at_line == p.at_line && end.source == p.source
+            let name = if exact && p.name != NOWHERE { p.name } else if end.col == after.col && (same || !exact) { end.name } else { NOWHERE }
+            if name != NOWHERE { written = out.names[name.to_u64()].clone() } else if exact && p.source != NOWHERE {
+                wishes.push(p.source.to_u64() << 32 | wished.len())
+                wished.push(Wish { line: p.at_line, col: p.at_col, name: i })
+            }
         }
         words[i] = written
     }
