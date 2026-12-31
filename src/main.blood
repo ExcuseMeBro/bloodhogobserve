@@ -16,7 +16,7 @@ const HELP: str = "Bloodstat counts what people do in your app. It takes events 
   --port N        another port than 7777              (or PORT)
   --public        accept connections from outside, not only from this computer
   --keep DAYS     delete events, recordings and heat that are older
-  --postgres URL  copy events to this Postgres database       (or BLOODSTAT_POSTGRES)
+  --postgres URL  keep a copy of everything in this Postgres (or BLOODSTAT_POSTGRES)
   --events N      how many events the demo makes, 300000 if you leave it out
   --days N        over how many days the demo spreads them, 60 if you leave it out
   --print         write the events of the demo to the terminal, instead of starting a server
@@ -104,6 +104,11 @@ priv fn read_options(args: Vec<str>, port: str, data: str, postgres: str) -> Opt
     }
     if o.port == 0 || o.port > 65_535 { fail Usage { why: "A port is a number from 1 to 65535" } }
     if o.data.len() == 0 { o.data = if o.verb == "demo" { "bloodstat-demo" } else { "bloodstat-data" } }
+    // A made-up shop has no business in the copy of a real one.
+    if o.verb == "demo" && !args.contains("--postgres") { o.postgres = "" }
+    if o.postgres.len() > 0 && (o.verb == "serve" || o.verb == "demo" || o.verb == "import") {
+        let _ = postgres_goal(o.postgres) catch { e => fail Usage { why: "The address of Postgres isn't right: ${pg_trouble(e)}. It looks like postgresql://user:password@server/database" } }
+    }
     o
 }
 
@@ -318,7 +323,7 @@ priv fn import_files(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails {
         }
         Store.flush()?
         Heat.tidy(std.i64.MAX, 0)?
-        if o.postgres.len() > 0 { copy_import(o.data, o.postgres) }
+        if o.postgres.len() > 0 { copy_import(std.sync.Atomic.new<bool>(false), o.data, o.postgres) }
     }
 }
 
@@ -454,6 +459,9 @@ test "options" {
     assert read_options(["--postgres", "postgres://u:p@db/events"], "", "", "")?.warning.len() > 0
     assert read_options(["--postgres", "postgres://u@db/events"], "", "", "")?.warning.len() == 0
     assert read_options([], "", "", "postgres://u:p@db/from-env")?.warning.len() == 0
+    assert (try read_options(["--postgres", "mysql://u:p@db/events"], "", "", "")) is .Err(u) && u.why.contains("postgresql://") && !u.why.contains("u:p")
+    assert read_options(["ask", "SELECT 1"], "", "", "nonsense")?.verb == "ask"
+    assert read_options(["demo"], "", "", "postgres://u:p@db/real")?.postgres == "" && read_options(["demo", "--postgres", "postgres://u:p@db/x"], "", "", "")?.postgres.len() > 0
     let bad = try read_options(["--port", "many"], "", "", "")
     assert bad is .Err(u) && u.why == "--port needs a number, and got many"
 }

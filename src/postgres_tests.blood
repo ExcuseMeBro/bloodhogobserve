@@ -47,17 +47,20 @@ test "log reading resumes with the same generated UUIDs" {
             let expected = [stored_uuid(look.hot[0], 0), stored_uuid(look.hot[0], 1)]
             let fd = std.sys.Fs.open("/d/logs/00-1.log", .Read)?
             defer std.sys.Fs.close(move fd) ?? ()
-            let first = read_log_batch(fd, Store.seed(), 0, 1, LogCursor {}, 1, std.u64.MAX)?
+            let size = std.sys.Fs.size(fd)?
+            // What isn't on the disk for good yet has to wait.
+            assert read_log_batch(fd, Store.seed(), 0, 1, LogCursor {}, 10, 100, std.u64.MAX)?.records == 0
+            let first = read_log_batch(fd, Store.seed(), 0, 1, LogCursor {}, size, 1, std.u64.MAX)?
             assert first.records == 1 && !first.done && first.next.made == 1
             assert std.text.from_utf8_lossy(first.rows).split("\t")[0] == expected[0]
             std.sys.Fs.make_dir_all("/d/postgres")?
             save_cursor("/d/postgres/00-1.log.cursor", first.next)?
             let resumed = read_cursor("/d/postgres/00-1.log.cursor")?
             assert resumed.offset == first.next.offset && resumed.made == 1
-            let second = read_log_batch(fd, Store.seed(), 0, 1, resumed, 1, std.u64.MAX)?
+            let second = read_log_batch(fd, Store.seed(), 0, 1, resumed, size, 1, std.u64.MAX)?
             assert second.records == 1 && second.done && second.next.made == 2
             assert std.text.from_utf8_lossy(second.rows).split("\t")[0] == expected[1]
-            assert read_log_batch(fd, Store.seed(), 0, 1, second.next, 1, std.u64.MAX)?.records == 0
+            assert read_log_batch(fd, Store.seed(), 0, 1, second.next, size, 1, std.u64.MAX)?.records == 0
         }
     }
 }
@@ -107,10 +110,93 @@ test "a log batch has a byte bound, and one large record still goes" {
             assert Store.add(body.replace("one", "two"), a, false)?.events == 1
             let fd = std.sys.Fs.open("/d/logs/00-1.log", .Read)?
             defer std.sys.Fs.close(move fd) ?? ()
-            let first = read_log_batch(fd, Store.seed(), 0, 1, LogCursor {}, 100, 1)?
+            let first = read_log_batch(fd, Store.seed(), 0, 1, LogCursor {}, std.sys.Fs.size(fd)?, 100, 1)?
             assert first.records == 1 && !first.done
         }
     }
+}
+
+test "only what is on the disk for good goes to Postgres" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, People.Disk("/d"), Store.Disk("/d", true) } {
+        let a = Arrival { now: 1, tokens: ["phc_a"] }
+        let body = "{\"api_key\":\"phc_a\",\"event\":\"one\",\"distinct_id\":\"ada\"}"
+        assert Store.add(body, a, false)?.events == 1
+        assert Store.settled(0, 1) == 0
+        Store.sync()?
+        let size = std.sys.Fs.stat("/d/logs/00-1.log")?.len
+        assert Store.settled(0, 1) == size
+        assert Store.add(body.replace("one", "two"), a, false)?.events == 1
+        assert Store.settled(0, 1) == size && std.sys.Fs.stat("/d/logs/00-1.log")?.len > size
+        Store.flush()?
+        assert Store.settled(0, 1) == std.u64.MAX && Store.settled(0, 2) == 0 && Store.settled(0, 3) == 0
+    }
+}
+
+test "a person keeps the number that the copy has" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = Arrival { now: 1, tokens: ["phc_a"] }
+        let numbers: Vec<u32> = []
+        provide { People.Disk("/d"), Store.Disk("/d", true) } {
+            for id in ["ada", "bea"] { assert Store.add("{\"api_key\":\"phc_a\",\"event\":\"one\",\"distinct_id\":\"$id\"}", a, false)?.events == 1 }
+            for id in ["ada", "bea"] { numbers.push(People.person(std.hash.wyhash(id, Store.seed()))) }
+            Store.sync()?
+        }
+        // Whoever comes first after the restart takes nobody's number.
+        provide { People.Disk("/d") } { for (i, id) in [(1u64, "bea"), (0u64, "ada")] {
+            assert People.person(std.hash.wyhash(id, std.bytes.load_u64_le(std.sys.Fs.read("/d/seed")?, 0))) == numbers[i]
+        } }
+    }
+}
+
+test "a log that waits for Postgres keeps its number to itself" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        let a = Arrival { now: 1, tokens: ["phc_a"] }
+        let body = "{\"api_key\":\"phc_a\",\"event\":\"one\",\"distinct_id\":\"ada\"}"
+        provide { People.Disk("/d"), Store.Disk("/d", true) } {
+            assert Store.add(body, a, false)?.events == 1
+            Store.flush()?
+            // As `--keep` does it: the events go, and their log still waits.
+            assert Store.forget(5000)? == 1
+        }
+        let waits = std.sys.Fs.read("/d/postgres/00-1.log")?
+        assert std.sys.Fs.list("/d/parts")?.len() == 0 && std.sys.Fs.list("/d/logs")?.len() == 0
+        // With and without the copy, the next log has another number.
+        provide { People.Disk("/d"), Store.Disk("/d", false) } {
+            assert Store.add(body.replace("one", "two"), a, false)?.events == 1
+            assert std.sys.Fs.exists("/d/logs/00-2.log")?
+        }
+        provide { People.Disk("/d"), Store.Disk("/d", true) } { Store.flush()? }
+        assert std.sys.Fs.read("/d/postgres/00-1.log")? == waits && std.sys.Fs.exists("/d/postgres/00-2.log")?
+        // A cursor whose log is gone counts too: the next log with that number would be read from the middle.
+        std.sys.Fs.make_dir_all("/e/postgres")?
+        save_cursor("/e/postgres/03-7.log.cursor", LogCursor { offset: 99, made: 1 })?
+        provide { People.Disk("/e"), Store.Disk("/e", true) } { assert Store.settled(3, 7) == std.u64.MAX && Store.settled(3, 8) == 0 }
+    }
+}
+
+test "waiting for Postgres ends when the program stops" {
+    provide { std.sys.Poll.Live } {
+        assert !waits(std.sync.Atomic.new<bool>(true), .None)?
+        // While it runs, a wait with a time of its own just takes that long.
+        assert waits(std.sync.Atomic.new<bool>(false), .Some(1000))?
+    }
+}
+
+/// Whether waiting for nothing at all ends without a complaint.
+priv fn waits(stop: std.sync.Atomic<bool>, time: Option<u64>) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    provide { Patience(stop) } {
+        let p = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut p) ?? ()
+        let out: Vec<std.sys.PollEvent> = []
+        let n: Option<u64> = try std.sys.Poll.wait(mut p, mut out, time)
+        n is .Some(_)
+    }
+}
+
+test "what is wrong with Postgres is said in its own words" {
+    assert pg_trouble(pg.Error.Server(pg.ServerError { code: "28P01", message: "password authentication failed for user \"ada\"" })) == "password authentication failed for user \"ada\""
+    assert pg_trouble(pg.Error.Closed) == "the connection was closed"
+    assert pg_trouble(pg.Error.Tls("Error.Cert { fault: CertError.UnknownIssuer, depth: 0 }")).contains("sslrootcert")
 }
 
 test "a cursor past what survived a power cut starts the log again" {
@@ -169,6 +255,9 @@ test "Postgres gets no null, not even escaped, and an escaped backslash stays" {
     assert pg_safe_json("{\"a\":\"\\\\\\u0000\"}") == "{\"a\":\"\\\\\\ufffd\"}"
     assert pg_safe_json("\"\\u000\"") == "\"\\u000\""
     assert pg_safe_json("plain") == "plain"
+    // Half an emoji, as a text that was cut off has it. A whole one stays, and so does an escaped backslash before it.
+    assert pg_safe_json("[\"cut \\ud83d\",\"\\uDE00 cut\",\"\\uD83D\\uDE00\",\"\\\\ud83d\",\"\\ud83d\\ud83d\\ude00\"]") == "[\"cut \\ufffd\",\"\\ufffd cut\",\"\\uD83D\\uDE00\",\"\\\\ud83d\",\"\\ufffd\\ud83d\\ude00\"]"
+    assert pg_safe_json("\"\\u00e9\\n\\u12") == "\"\\u00e9\\n\\u12"
     let s = Settings { key: "phx_secret", groups: ["te\0am"] }
     assert !settings_copy_json(s).contains("\\u0000") && !settings_copy_json(s).contains("phx_secret")
 }
@@ -181,12 +270,21 @@ test "a batch is split between rows" {
     assert middle_row(p, 5, p.len()) == 5
 }
 
-test "without sslmode the copy checks the certificate, unless Postgres is on this computer" {
-    assert postgres_config("postgresql://u:p@db.example.com/events")?.sslmode is .VerifyFull
-    assert postgres_config("postgresql://u:p@localhost/events")?.sslmode is .Prefer
-    assert postgres_config("postgresql://u:p@127.0.0.1/events")?.sslmode is .Prefer
-    assert postgres_config("postgresql://u:p@db.example.com/events?sslmode=require")?.sslmode is .Require
-    assert postgres_config("postgresql://u:p@db.example.com/events?sslmode=disable")?.sslmode is .Disable
+priv fn goal_at(rest: str) -> PgGoal fails { pg.Error } { postgres_goal("postgresql://u:p@$rest")? }
+
+test "the address says how sure the copy has to be of who it talks to" {
+    assert goal_at("db.example.com/events")?.config.sslmode is .VerifyFull
+    assert goal_at("localhost/events")?.config.sslmode is .Disable && goal_at("127.0.0.1/events")?.config.sslmode is .Disable
+    assert goal_at("db.example.com/events?sslmode=require")?.config.sslmode is .Require
+    assert goal_at("db.example.com/events?sslmode=disable")?.config.sslmode is .Disable
+    // As Neon gives it, and one with an authority of its own.
+    let neon = goal_at("db.example.com/events?sslmode=require&channel_binding=require&application_name=x")?
+    assert neon.config.sslmode is .Require && neon.config.application_name == "x" && neon.roots == ""
+    let own = goal_at("localhost/events?sslrootcert=/etc/my%20ca.pem")?
+    assert own.roots == "/etc/my ca.pem" && own.config.sslmode is .VerifyFull
+    assert own.config.connect_timeout_ms == 5000 && goal_at("db/events?connect_timeout=20")?.config.connect_timeout_ms == 20_000
+    let bad = try goal_at("db/events?nonsense=1")
+    assert bad is .Err(e) && pg_trouble(e).contains("nonsense")
 }
 
 test "rejected rows have an end" {
@@ -195,9 +293,9 @@ test "rejected rows have an end" {
         let big = Vec.with_capacity<u8>(REJECTED_MAX - 100)
         for _ in 0..REJECTED_MAX - 100 { big.push('x') }
         std.sys.Fs.write(rejected_path("/d", 1), big)?
-        append_rejected("/d", 1, std.bytes.of_str("${"x".repeat(200)}\n"), pg.Error.Server(pg.ServerError { code: "22000" }))?
+        assert append_rejected("/d", 1, std.bytes.of_str("${"x".repeat(200)}\n"), pg.Error.Server(pg.ServerError { code: "22000" }))?.contains("is full")
         assert std.sys.Fs.stat(rejected_path("/d", 1))?.len == REJECTED_MAX - 100
-        append_rejected("/d", 2, std.bytes.of_str("one\n"), pg.Error.Server(pg.ServerError { code: "22000" }))?
+        assert append_rejected("/d", 2, std.bytes.of_str("one\n"), pg.Error.Server(pg.ServerError { code: "22000" }))? == "They are in /d/postgres/rejected-2"
         assert std.sys.Fs.read_text(rejected_path("/d", 2))?.contains("one")
     }
 }

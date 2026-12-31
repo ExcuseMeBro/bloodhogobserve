@@ -15,7 +15,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 | --- | --- |
 | `logs` | The newest events, as they came in |
 | `parts` | Older events, in columns |
-| `postgres` | If Postgres copy is on: closed logs, cursors, and rows Postgres rejected |
+| `postgres` | Logs that still have to go to Postgres, if you [keep a copy there](postgres.md) |
 | `people.ids`, `people.merges`, `sessions.ids` | Who is who |
 | `replays` | Recordings, one file for each visit |
 | `heat` | Where people clicked, moved and scrolled, one file for each day |
@@ -39,5 +39,6 @@ The code is in [`src`](../src), about 20,000 lines with its tests.
 - [`flags.blood`](../src/flags.blood) decides who gets a flag, and [`experiments.blood`](../src/experiments.blood) what came of it. [`crowd.blood`](../src/crowd.blood) knows in advance what flags need to know about people.
 - [`prices.blood`](../src/prices.blood) works out what calls to AI models cost.
 - [`told.blood`](../src/told.blood) knows what your app told about people and groups.
+- [`postgres.blood`](../src/postgres.blood) reads the logs once more for the copy in Postgres.
 - [`api.blood`](../src/api.blood) speaks PostHog's API.
 - [`pages.blood`](../src/pages.blood) draws the dashboard.

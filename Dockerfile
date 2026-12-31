@@ -8,6 +8,8 @@ RUN name=bloodstat-linux-$([ "$(uname -m)" = aarch64 ] && echo arm64 || echo x64
 
 FROM debian:13-slim
 COPY --from=get /get/bloodstat /usr/local/bin/bloodstat
+# To know a Postgres by its certificate.
+COPY --from=get /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 RUN useradd --system --home-dir /data --create-home bloodstat
 USER bloodstat
 VOLUME /data
