@@ -1,0 +1,143 @@
+namespace bloodstat
+
+priv fn sent(token: str, name: str, who: str, more: str) -> str { "{\"api_key\":\"$token\",\"event\":${js(name)},\"distinct_id\":\"$who\",\"properties\":{$more}}" }
+
+test "flags, cohorts, experiments and surveys over the API" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let me = "Authorization: Bearer ${s.key}\r\n"
+        let api = "/api/projects/1"
+        for i in 0..40u64 { assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"$$identify\",\"distinct_id\":\"p$i\",\"properties\":{\"$$set\":{\"plan\":\"${if i % 4 == 0 { "castle" } else { "free" }}\",\"age\":${i * 10}}}}").status == 200 }
+
+        // A cohort with its people, and a flag for them.
+        let cohort = http.call(.Post, "$api/cohorts/", me, "{\"name\":\"Castles\",\"filters\":{\"properties\":{\"type\":\"OR\",\"values\":[{\"type\":\"AND\",\"values\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":[\"castle\"]},{\"key\":\"age\",\"type\":\"person\",\"operator\":\"gt\",\"value\":100}]}]}}}")
+        assert cohort.status == 201 && body_of(cohort).contains("\"id\":1,") && body_of(cohort).contains("\"count\":7")
+        assert get_json("$api/cohorts/1/persons/", s.key).split("\"distinct_ids\"").len() == 8
+        assert ask("SELECT uniq(person_id) FROM events WHERE person_id IN COHORT 'Castles'", 1_798_711_200_000)?.rows[0][0].num() == .Some(7.0)
+        for bad in ["{}", "[]", "{\"name\":\"Castles\"}", "{\"name\":\"x\",\"filters\":{\"properties\":{\"type\":\"OR\",\"values\":[{\"key\":\"a\",\"type\":\"person\",\"operator\":\"sounds_like\",\"value\":1}]}}}", "{\"name\":\"y\",\"filters\":{\"properties\":{\"key\":\"id\",\"type\":\"cohort\",\"value\":99}}}"] { assert http.call(.Post, "$api/cohorts/", me, bad).status == 400 }
+        let flag = body_of(http.call(.Post, "$api/feature_flags/", me, "{\"key\":\"red\",\"name\":\"Red\",\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"id\",\"type\":\"cohort\",\"value\":1}],\"rollout_percentage\":100}],\"payloads\":{\"true\":\"[1,2]\"}}}"))
+        assert flag.contains("\"id\":2,") && flag.contains("\"active\":true") && flag.contains("\"version\":1")
+        assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p12\"}")).contains("\"red\":{\"key\":\"red\",\"enabled\":true")
+        assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p4\"}")).contains("\"red\":{\"key\":\"red\",\"enabled\":false")
+        // What the app says about somebody goes before what is known.
+        assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"new\",\"person_properties\":{\"plan\":\"castle\",\"age\":500}}")).contains("\"red\":{\"key\":\"red\",\"enabled\":true")
+        assert !body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"phc_wrong\",\"distinct_id\":\"p12\"}")).contains("\"red\"")
+        assert get_json("$api/feature_flags/red/remote_config/", s.key).contains("[1,2]")
+        assert body_of(http.call(.Patch, "$api/feature_flags/2/", me, "{\"active\":false}")).contains("\"version\":2")
+        assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p12\"}")).contains("\"flags\":{}")
+        assert get_json("$api/feature_flags/?search=RED", s.key).contains("\"count\":1") && get_json("$api/feature_flags/?active=true", s.key).contains("\"count\":0")
+        for bad in ["{\"key\":\"red\"}", "{\"key\":\"a b\"}", "{\"key\":\"v\",\"filters\":{\"groups\":[],\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":60},{\"key\":\"b\",\"rollout_percentage\":60}]}}}"] { assert http.call(.Post, "$api/feature_flags/", me, bad).status == 400 }
+        assert http.call(.Delete, "$api/feature_flags/2/", me).status == 204 && http.call(.Get, "$api/feature_flags/2/", me).status == 404 && http.call(.Delete, "$api/feature_flags/2/", me).status == 404
+
+        // An experiment: draft, running, and what people did after they saw a variant.
+        let made = body_of(http.call(.Post, "$api/experiments/", me, "{\"name\":\"Short\",\"feature_flag_key\":\"short\",\"metrics\":[{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\"}]}]}"))
+        assert made.contains("\"id\":4,") && made.contains("\"status\":\"draft\"") && made.contains("\"key\":\"short\"")
+        assert !body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p1\"}")).contains("\"short\":{\"key\":\"short\",\"enabled\":true")
+        assert http.call(.Post, "$api/experiments/4/end/", me, "{}").status == 400
+        assert body_of(http.call(.Post, "$api/experiments/4/launch/", me, "{}")).contains("\"status\":\"running\"") && http.call(.Post, "$api/experiments/4/launch/", me, "{}").status == 400
+        assert body_of(http.call(.Post, "/flags/?v=2", "", "{\"token\":\"${s.token}\",\"distinct_id\":\"p1\"}")).contains("\"short\":{\"key\":\"short\",\"enabled\":true")
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        for i in 0..200u64 {
+            let arm = if i % 2 == 0 { "control" } else { "test" }
+            // Two paid before they saw anything, and that doesn't count.
+            if i == 0 || i == 1 { assert http.call(.Post, "/e/", "", sent(s.token, "paid", "q$i", "")).status == 200 }
+            std.sys.Clock.Test.advance(std.time.millis(5))
+            assert http.call(.Post, "/e/", "", sent(s.token, "$$feature_flag_called", "q$i", "\"$$feature_flag\":\"short\",\"$$feature_flag_response\":\"$arm\"")).status == 200
+            if i > 1 && i % (if i % 2 == 0 { 10 } else { 3 }) == 0 { assert http.call(.Post, "/e/", "", sent(s.token, "paid", "q$i", "\"amount\":2")).status == 200 }
+        }
+        assert http.call(.Post, "/e/", "", sent(s.token, "$$feature_flag_called", "q5", "\"$$feature_flag\":\"short\",\"$$feature_flag_response\":\"control\"")).status == 200
+        std.sys.Clock.Test.advance(std.time.seconds(5))
+        let r = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"ExperimentQuery\",\"experiment_id\":4,\"metric\":{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"series\":[{\"kind\":\"EventsNode\",\"event\":\"paid\"}]}}}"))
+        assert r.contains("\"baseline\":{\"key\":\"control\",\"number_of_samples\":100,\"sum\":19,") && r.contains("\"key\":\"test\",\"number_of_samples\":99,\"sum\":33,") && r.contains("\"excluded_multiple_variants\":1") && r.contains("\"significant\":true")
+        let sums = body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"ExperimentQuery\",\"experiment_id\":4,\"metric\":{\"kind\":\"ExperimentMetric\",\"metric_type\":\"mean\",\"source\":{\"kind\":\"EventsNode\",\"event\":\"paid\",\"math\":\"sum\",\"math_property\":\"amount\"}}}}"))
+        assert sums.contains("\"key\":\"control\",\"number_of_samples\":100,\"sum\":38,\"sum_squares\":76") && sums.contains("\"sum\":66,\"sum_squares\":132")
+        assert body_of(http.call(.Post, "$api/experiments/4/ship_variant/", me, "{\"variant_key\":\"test\",\"conclusion\":\"won\"}")).contains("\"conclusion\":\"won\"")
+        assert get_json("$api/experiments/4/", s.key).contains("\"status\":\"stopped\"") && get_json("$api/feature_flags/3/", s.key).contains("\"key\":\"test\",\"name\":\"\",\"rollout_percentage\":100")
+        for bad in ["{\"name\":\"x\"}", "{\"name\":\"x\",\"feature_flag_key\":\"short\"}", "{\"name\":\"x\",\"feature_flag_key\":\"y\",\"metrics\":[{\"metric_type\":\"ratio\",\"series\":[{\"event\":\"a\"}]}]}", "{\"name\":\"x\",\"feature_flag_key\":\"not a key\"}"] { assert http.call(.Post, "$api/experiments/", me, bad).status == 400 }
+
+        // A survey: posthog-js gets it while it runs, and the answers are counted once, however often they are sent.
+        let survey = body_of(http.call(.Post, "$api/surveys/", me, "{\"name\":\"How\",\"questions\":[{\"type\":\"rating\",\"question\":\"Good?\",\"scale\":10},{\"type\":\"multiple_choice\",\"question\":\"What?\",\"choices\":[\"a\",\"b\"]},{\"type\":\"open\",\"question\":\"Why?\"}],\"targeting_flag_filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}}"))
+        let id = survey.split("\"id\":\"")[1].split("\"")[0].clone()
+        let sdk = "/api/surveys/?token=${s.token}"
+        assert id.len() == 36 && body_of(http.call(.Get, sdk)) == "{\"surveys\":[]}" && http.call(.Get, "/api/surveys/?token=phc_wrong").status == 401
+        assert http.call(.Post, "$api/surveys/$id/launch/", me, "{}").status == 200
+        let shown = body_of(http.call(.Get, sdk))
+        assert shown.contains("\"id\":\"$id\"") && shown.contains("\"targeting_flag_key\":\"survey-targeting-5\"") && !shown.contains("created_at")
+        let ids = [(Fields.read(q) ?? Fields {}).text("id") for q in list_of((Fields.read(survey) ?? Fields {}).raw("questions"))]
+        let base = "\"$$survey_id\":\"$id\""
+        for i in 0..4u64 { assert http.call(.Post, "/e/", "", sent(s.token, "survey shown", "a$i", base)).status == 200 }
+        for (person, more) in [
+            // The first person answers in two steps, and the second time has everything.
+            ("a0", "\"$$survey_submission_id\":\"one\",\"$$survey_response_${ids[0]}\":10")
+            ("a0", "\"$$survey_submission_id\":\"one\",\"$$survey_response_${ids[0]}\":9,\"$$survey_response_${ids[1]}\":[\"a\",\"b\"],\"$$survey_response_${ids[2]}\":\"Because\"")
+            ("a1", "\"$$survey_response\":2,\"$$survey_response_1\":[\"something else\"]")
+        ] {
+            std.sys.Clock.Test.advance(std.time.millis(10))
+            assert http.call(.Post, "/e/", "", sent(s.token, "survey sent", person, "$base,$more")).status == 200
+        }
+        assert http.call(.Post, "/e/", "", sent(s.token, "survey dismissed", "a2", base)).status == 200 && http.call(.Post, "/e/", "", sent(s.token, "survey dismissed", "a1", base)).status == 200
+        let stats = get_json("$api/surveys/$id/stats/?include_per_question_stats=true", s.key)
+        assert stats.contains("\"survey shown\":{\"total_count\":4,\"total_count_only_seen\":0,\"unique_persons\":4,\"unique_persons_only_seen\":1") && stats.contains("\"survey sent\":{\"total_count\":2,") && stats.contains("\"survey dismissed\":{\"total_count\":2,\"total_count_only_seen\":0,\"unique_persons\":1,")
+        assert stats.contains("\"response_rate\":50,") && stats.contains("\"distribution\":{\"2\":1,\"9\":1},\"average\":5.5}") && stats.contains("\"distribution\":{\"a\":1,\"b\":1,\"<other>\":1}")
+        let answers = get_json("$api/surveys/$id/responses/?limit=1", s.key)
+        assert answers.contains("\"has_more\":true") && answers.contains("\"distinct_id\":\"a1\"") && answers.contains("\"answer\":[\"something else\"]")
+        assert get_json("$api/surveys/responses_count/", s.key) == "{\"$id\":2}"
+        assert http.call(.Post, "$api/surveys/$id/stop/", me, "{}").status == 200 && body_of(http.call(.Get, sdk)) == "{\"surveys\":[]}"
+        for bad in ["{\"name\":\"x\"}", "{\"name\":\"x\",\"questions\":[{\"type\":\"dance\",\"question\":\"a\"}]}", "{\"name\":\"x\",\"questions\":[{\"type\":\"single_choice\",\"question\":\"a\",\"choices\":[\"one\"]}]}", "{\"name\":\"x\",\"questions\":[{\"type\":\"open\",\"question\":\"a\"}],\"targeting_flag_filters\":{\"groups\":[{\"properties\":[{\"key\":\"a\",\"operator\":\"sounds_like\",\"type\":\"person\"}]}]}}"] { assert http.call(.Post, "$api/surveys/", me, bad).status == 400 }
+        // Nothing of what was refused stayed behind.
+        assert Desk.read().of_kind("survey").len() == 1 && Desk.read().of_kind("experiment").len() == 1 && Desk.read().of_kind("flag").len() == 2 && Desk.read().of_kind("cohort").len() == 1
+    }
+}
+
+test "forms make the same things, and what people type stays text" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let me = signed_in(s.key)
+        let evil = "<script>alert(1)</script>'\"--"
+        let x = encode(evil)
+        assert http.call(.Post, "/cohort", me, "do=save&plain=1&every=any&name=$x&d_did=yes&d_event=$x&d_times=2&d_days=7&t_key=$x&t_op=icontains&t_val=$x").status == 303
+        assert http.call(.Post, "/flag", me, "do=save&plain=1&key=red&name=$x&share=40&cohort=1&t_key=$x&t_op=exact&t_val=${encode("a, b")}&v_key=a&v_share=50&v_payload=${encode("{\"a\":1}")}&v_key=b&v_share=50&v_payload=").status == 303
+        assert http.call(.Post, "/experiment", me, "do=save&name=$x&key=short&v_key=control&v_share=50&v_key=test&v_share=50&g_event=$x&g_how=did&g_of=&g_event=$x&g_how=sum&g_of=$x").status == 303
+        assert http.call(.Post, "/survey", me, "do=save&name=$x&q_text=$x&q_kind=open&q_more=&q_id=&q_text=$x&q_kind=single_choice&q_more=$x%2Cb&q_id=&url=$x&flag=2").status == 303
+        let flag = Desk.read().of_kind("flag")[0].1.clone()
+        assert flag.raw("filters").contains("\"value\":[\"a\",\"b\"]") && flag.raw("filters").contains("\"type\":\"cohort\",\"operator\":\"in\",\"value\":1") && flag.raw("filters").contains("\"rollout_percentage\":40")
+        for (p, form) in [("/experiment", "id=4&do=launch"), ("/survey", "id=5&do=launch"), ("/flag", "id=2&do=off"), ("/flag", "id=2&do=on")] { assert http.call(.Post, p, me, form).status == 303 }
+        let id = survey_uuid(5)
+        let q = (Fields.read(list_of(Desk.read().of_kind("survey")[0].1.raw("questions"))[0]) ?? Fields {}).text("id")
+        let json = js(evil)
+        for (name, more) in [
+            ("survey shown", "\"$$survey_id\":\"$id\"")
+            ("survey sent", "\"$$survey_id\":\"$id\",\"$$current_url\":$json,\"$$survey_response_$q\":$json")
+            ("$$feature_flag_called", "\"$$feature_flag\":\"red\",\"$$feature_flag_response\":$json")
+            ("$$ai_generation", "\"$$ai_trace_id\":$json,\"$$ai_model\":$json,\"$$ai_input\":[{\"role\":$json,\"content\":[{\"type\":\"text\",\"text\":$json}]},{\"role\":\"user\",\"content\":$json}],\"$$ai_output_choices\":[{\"role\":\"assistant\",\"content\":null,\"tool_calls\":[{\"function\":{\"name\":$json,\"arguments\":$json}}]}],\"$$ai_is_error\":true,\"$$ai_error\":$json,\"$$ai_total_cost_usd\":0.5,\"$$ai_latency\":1.5")
+            ("$$pageview", "\"$$pathname\":${js("/$evil")},\"$$browser\":$json")
+            (evil, "\"$$browser\":$json")
+        ] { assert http.call(.Post, "/e/", "", sent(s.token, name, "ada", more)).status == 200 }
+        for p in ["/cohorts", "/cohort", "/cohort?id=1", "/feature-flags", "/flag", "/flag?id=2", "/experiments", "/experiment", "/experiment?id=4", "/surveys", "/survey", "/survey?id=5", "/ai", "/ai?model=$x&who=ada", "/trace?id=$x", "/funnels", "/funnels?s=%24pageview&s=$x&by=%24browser", "/funnels?s=%2F$x", "/retention", "/retention?every=Day&first=$x&again=%2F$x"] {
+            let r = http.call(.Get, p, me)
+            let html = body_of(r)
+            if r.status != 200 || html.contains("<script>alert") || html.contains("alert(1)</script>") || html.contains("undefined") { let _ = dbg(p.clone()) }
+            assert r.status == 200 && !html.contains("<script>alert") && !html.contains("alert(1)</script>")
+        }
+        assert body_of(http.call(.Get, "/survey?id=5", me)).contains("&lt;script&gt;alert(1)") && body_of(http.call(.Get, "/trace?id=$x", me)).contains("$$0.50")
+        // What can't be is refused, and what was typed stays in the form.
+        for (p, form, why) in [
+            ("/cohort", "do=save&plain=1&name=Me", "Say who is in it")
+            ("/flag", "do=save&plain=1&key=blue&payload=red&v_key=", "isn&#39;t JSON")
+            ("/flag", "do=save&plain=1&key=red", "red")
+            ("/experiment", "do=save&name=Mine&key=mine&v_key=a&v_share=50&v_key=b&v_share=50", "Say what people should do more")
+            ("/survey", "do=save&name=Mine", "needs a question")
+            ("/experiment", "id=4&do=launch", "launched already")
+        ] {
+            let r = http.call(.Post, p, me, form)
+            assert r.status == 400 && body_of(r).contains(why)
+        }
+        // Nobody else can use them, and other things stay as they are.
+        assert http.call(.Post, "/flag", "", "id=2&do=delete").status == 303 && Desk.read().of_kind("flag").len() == 2
+        assert http.call(.Post, "/flag", "${me}Sec-Fetch-Site: cross-site\r\n", "id=2&do=delete").status == 403
+        for (p, id) in [("/flag", 2u64), ("/cohort", 1), ("/survey", 5), ("/experiment", 4)] { assert http.call(.Post, p, me, "id=$id&do=delete").status == 303 && http.call(.Get, "$p?id=$id", me).status == 404 }
+        assert Desk.read().of_kind("flag").len() == 1
+    }
+}

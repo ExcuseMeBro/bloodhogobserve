@@ -334,6 +334,10 @@ priv fn act_on(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now
             if state != "stopped" { change.set("end_date", js_moment(now)) }
             for k in ["conclusion", "conclusion_comment"] { if sent.has(k) { change.set(k, sent.raw(k)) } }
         }
+        "resume" if kind == "survey" => {
+            if state != "stopped" { return .None }
+            change.set("end_date", "null")
+        }
         "pause" | "resume" if kind == "experiment" => {
             if state != (if what == "pause" { "running" } else { "paused" }) { return .Some("This experiment is $state.") }
             return change_flag(mut s, key, "active", if what == "pause" { "false" } else { "true" }, now)
@@ -347,7 +351,7 @@ priv fn act_on(mut s: Settings, kind: str, id: str, what: str, sent: Fields, now
     change_thing(mut s, kind, id, change, now)
 }
 
-pub fn is_action(kind: str, what: str) -> bool { is_one_of(if kind == "survey" { ["launch", "stop", "", "", "", "", "", ""] } else { ["launch", "end", "ship_variant", "pause", "resume", "archive", "unarchive", "reset"] }, what) && what.len() > 0 }
+pub fn is_action(kind: str, what: str) -> bool { is_one_of(if kind == "survey" { ["launch", "stop", "resume", "", "", "", "", ""] } else { ["launch", "end", "ship_variant", "pause", "resume", "archive", "unarchive", "reset"] }, what) && what.len() > 0 }
 
 /// The addresses behind one of them, such as `experiments/5/launch/` and `surveys/5/stats/`.
 pub fn action_answer(req: http.Request, ask: Ask, kind: str, id: str, what: str) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {

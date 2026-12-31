@@ -109,7 +109,7 @@ tr.fresh td { animation: fresh 1.6s ease-out }
 .pair { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 40px }
 .pair.thin { grid-template-columns: minmax(0, 1fr) 210px }
 .pair.wide { grid-template-columns: minmax(0, 1fr) 360px }
-.stack { display: grid; gap: 26px; align-content: start }
+.stack { display: grid; gap: 26px; align-content: start; grid-template-columns: minmax(0, 1fr) }
 dl { display: grid; grid-template-columns: minmax(110px, auto) minmax(0, 1fr); gap: 5px 18px; margin: 0; font-size: 14px }
 dt { color: var(--soft); overflow-wrap: anywhere }
 dd { margin: 0; overflow-wrap: anywhere }
@@ -159,11 +159,60 @@ button.quiet:hover, .button.quiet:hover { background: var(--line) }
 .line { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: center }
 .line .push { margin-left: auto }
 .wrong { color: var(--bad); font-weight: 500 }
-pre { background: var(--raised); border-radius: 8px; padding: 14px 16px; margin: 0; overflow-x: auto; line-height: 1.6 }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; background: var(--raised); border-radius: 8px; padding: 14px 16px; margin: 0; overflow-x: auto; line-height: 1.6 }
 pre del { text-decoration: none; opacity: .55; display: block }
 pre ins { text-decoration: none; display: block; color: var(--good) }
 .steps { counter-reset: s; display: grid; gap: 34px; max-width: 760px; padding: 0; margin: 0; list-style: none }
 .steps li { display: grid; gap: 10px }
+
+.make { display: grid; gap: 18px; align-content: start; max-width: 620px; grid-template-columns: minmax(0, 1fr); container-type: inline-size }
+.make > .line:last-of-type { margin-top: 2px }
+.field { display: grid; gap: 5px; font-weight: 500 }
+.field input, .field select, .field textarea { width: 100%; margin: 0; font-weight: 400 }
+fieldset { border: 0; margin: 0; padding: 0; display: grid; gap: 8px; min-width: 0 }
+legend { font-weight: 700; font-size: 16px; padding: 0; margin-bottom: 8px }
+.cond { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr) minmax(0, 1.2fr); gap: 7px }
+.cond.two { grid-template-columns: minmax(0, 1fr) 96px }
+.cond.wide { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr) minmax(0, 1fr) }
+.deed { display: grid; grid-template-columns: auto minmax(0, 1fr) 62px auto 66px auto; gap: 7px; align-items: center }
+.deed span { white-space: nowrap }
+.deed input, .cond input, .cond select { min-width: 0; width: 100% }
+.deed input[type=number] { padding: 7px 6px 7px 9px }
+.make .line input[type=number] { width: 92px }
+@container (max-width: 500px) {
+  .cond, .cond.wide { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); padding-bottom: 5px }
+  .cond:not(.two) > :nth-child(3) { grid-column: 1 / -1 }
+  .deed { grid-template-columns: 116px minmax(0, 1fr) auto minmax(0, 1fr) auto; padding-bottom: 5px }
+  .deed > :nth-child(2) { grid-column: 2 / -1 }
+  .deed > :nth-child(3) { justify-self: end; width: 66px }
+}
+.state { display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; color: var(--soft) }
+.state i { width: 9px; height: 9px; border-radius: 50%; border: 2px solid var(--glass) }
+.state.on { color: var(--ink); font-weight: 500 }
+.state.on i { border: 0; background: var(--blood) }
+.gone { color: var(--soft); font-size: 14px }
+.gone summary { cursor: pointer }
+.gone summary:hover { color: var(--bad) }
+.gone p { margin: 8px 0 10px }
+.table .up { color: var(--good); font-weight: 600 }
+.table .down { color: var(--bad); font-weight: 600 }
+.table .reaches { min-width: 190px; padding-right: 22px }
+.reach { position: relative; height: 22px; min-width: 170px; background: linear-gradient(var(--soft), var(--soft)) 50% 0 / 1px 100% no-repeat }
+.reach i { position: absolute; top: 7px; height: 8px; border-radius: 4px; background: var(--glass) }
+.reach b { position: absolute; top: 4px; width: 14px; height: 14px; margin-left: -7px; border-radius: 50%; background: var(--blood); border: 2px solid var(--page) }
+.columns { list-style: none; display: flex; align-items: flex-end; gap: 5px; margin: 16px 0 0; padding: 0; height: 170px }
+.columns li { flex: 1; max-width: 62px; height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr) auto; text-align: center; font-size: 14px }
+.columns i { align-self: end; min-height: 2px; background: var(--blood); border-radius: 4px 4px 0 0 }
+.columns li span { color: var(--soft); min-height: 20px }
+.columns b { font-weight: 500; padding-top: 5px; border-top: 1px solid var(--line) }
+.words { list-style: none; margin: 0; padding: 0; display: grid }
+.words li { padding: 11px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere }
+.words p { white-space: pre-wrap; font-size: 16px }
+.words span { font-size: 14px }
+.turn { padding: 11px 15px; border-radius: 8px; background: var(--raised); margin-top: 8px }
+.turn.out { background: none; box-shadow: inset 3px 0 0 var(--blood); border-radius: 0 }
+.turn b { font-size: 14px; color: var(--soft); font-weight: 500 }
+.turn p { white-space: pre-wrap; overflow-wrap: anywhere }
 
 /* Small charts */
 .chart { position: relative; height: 200px }
@@ -263,7 +312,8 @@ pre ins { text-decoration: none; display: block; color: var(--good) }
   .tubes li { width: 92px }
   .tube { height: 190px }
   .split, .pair, .pair.thin, .pair.wide { grid-template-columns: minmax(0, 1fr); gap: 26px }
-  .table .wide { display: none }
+  .table .wide, .table .reaches { display: none }
+  .table td:first-child { min-width: 96px }
   .heats .pages { max-height: 172px; overflow-y: auto }
   .heats .ranges { flex-wrap: wrap }
   .table .t { white-space: normal }

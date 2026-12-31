@@ -162,16 +162,16 @@ priv fn push_common(mut o: std.bytes.Bytes, v: Visit, url: str, path: str, title
     o.push_str("\"$$recording_status\":\"active\",\"$$sdk_debug_replay_internal_buffer_length\":${d.below(40)},\"$$sdk_debug_replay_flushed_size\":${d.below(90000)},\"$$lib_custom_api_host\":\"https://stats.$SHOP_HOST\",\"$$pageview_id\":\"$pageview\",\"$$is_identified\":${v.known},\"$$process_person_profile\":${v.known},\"$$lib_rate_limit_remaining_tokens\":${90 + d.below(10)}")
 }
 
-priv struct Batch { out: std.bytes.Bytes, n: u64 = 0 }
+pub struct Batch { pub out: std.bytes.Bytes, pub n: u64 = 0 }
 
-priv fn Batch.open(mut b: Batch, name: str, at: i64, mut d: Dice) {
+pub fn Batch.open(mut b: Batch, name: str, at: i64, mut d: Dice) {
     b.out.push_str(if b.n == 0 { "{\"api_key\":\"phc_demo\",\"historical_migration\":true,\"batch\":[" } else { "," })
     b.n += 1
     b.out.push_str("{\"uuid\":\"${uuid_at(at, mut d)}\",\"event\":\"$name\",\"timestamp\":\"${iso(at)}\",\"properties\":{")
 }
 
 /// The body of a request with the events so far, and an empty batch again.
-priv fn Batch.close(mut b: Batch) -> Vec<u8> {
+pub fn Batch.close(mut b: Batch) -> Vec<u8> {
     b.out.push_str("]}")
     b.n = 0
     std.mem.replace(mut b.out, std.bytes.Bytes.with_capacity(700_000)).into_vec()

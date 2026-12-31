@@ -1,0 +1,711 @@
+/// Pages for what you try out: flags, experiments and surveys, and the cohorts that they can be for.
+namespace bloodstat
+
+// ---------------------------------------------------------------------------------------------------------
+// Parts of forms
+
+priv fn choices(list: Vec<(str, str)>, chosen: str) -> str {
+    let out = ""
+    for (id, name) in list { out.push("<option value=\"${esc(id)}\"${if id == chosen { " selected" } else { "" }}>${esc(name)}</option>") }
+    out
+}
+
+/// What a form can ask about somebody.
+const ASKS: [(str, str); 12] = [
+    ("exact", "is"), ("is_not", "isn't"), ("icontains", "contains"), ("not_icontains", "doesn't contain"), ("gt", "is more than"), ("lt", "is less than"),
+    ("is_date_after", "is after"), ("is_date_before", "is before"), ("is_set", "is known"), ("is_not_set", "isn't known"), ("regex", "matches"), ("not_regex", "doesn't match"),
+]
+
+priv fn asks() -> Vec<(str, str)> { [(a.0.clone(), a.1.clone()) for a in ASKS] }
+
+/// The properties of people, for a form to choose from.
+priv fn trait_choices(now: i64) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT person_id, max(timestamp) AS last FROM events WHERE event IN ('$$identify', '$$set') GROUP BY person_id ORDER BY last DESC LIMIT 200", now)
+    let known: Option<Map<u64, str>> = try told([(r[0].num() ?? 0.0).to_u64() for r in a.rows])
+    let names: Vec<str> = []
+    for (_, json) in (known ?? Map.new()).entries() { for (k, _) in (Fields.read(json) ?? Fields {}).all { if !names.contains(k) && names.len() < 200 { names.push(k.clone()) } } }
+    names.sort()
+    "<datalist id=\"traits\">${std.text.join(["<option>${esc(n)}</option>" for n in names], "")}</datalist>"
+}
+
+/// A value for people: a list with commas, and nothing for conditions without one.
+priv fn value_text(f: Fields) -> str { if f.text("operator") == "is_set" || f.text("operator") == "is_not_set" { "" } else { std.text.join(values_of(f), ", ") } }
+
+/// Rows for conditions about people, and two empty ones.
+priv fn trait_rows(all: Vec<Fields>) -> str {
+    let out = ""
+    for i in 0..all.len() + 2 {
+        let f = if i < all.len() { all[i].clone() } else { Fields {} }
+        out.push("<div class=\"cond\"><input name=\"t_key\" list=\"traits\" value=\"${esc(f.text("key"))}\" placeholder=\"Property, such as plan\" aria-label=\"Property\"><select name=\"t_op\" aria-label=\"Compare\">${choices(asks(), if f.text("operator").len() == 0 { "exact" } else { f.text("operator") })}</select><input name=\"t_val\" value=\"${esc(value_text(f))}\" placeholder=\"Value\" aria-label=\"Value\"></div>")
+    }
+    out
+}
+
+/// The conditions that somebody filled in, the way PostHog writes them.
+priv fn traits_in(req: http.Request) -> Vec<str> {
+    let keys = form_all(req, "t_key")
+    let ops = form_all(req, "t_op")
+    let vals = form_all(req, "t_val")
+    let out: Vec<str> = []
+    for i in 0..keys.len() {
+        if keys[i].len() == 0 || i >= ops.len() || i >= vals.len() { continue }
+        let list = [x.trim().clone() for x in vals[i].split(",")]
+        let value = if ops[i] == "is_set" || ops[i] == "is_not_set" { js(ops[i]) } else if ops[i] == "exact" || ops[i] == "is_not" { "[${std.text.join([js(x) for x in list], ",")}]" } else { js(vals[i]) }
+        out.push("{\"key\":${js(keys[i])},\"type\":\"person\",\"operator\":${js(ops[i])},\"value\":$value}")
+    }
+    out
+}
+
+priv fn capital(text: str) -> str {
+    if text.len() == 0 || std.bytes.of_str(text)[0] >= 128 { return text.clone() }
+    let first = text[0..1].clone()
+    let rest = text[1..].clone()
+    "${first.ascii_upper_str()}$rest"
+}
+
+/// A condition in words.
+priv fn say_condition(f: Fields, s: Settings) -> str {
+    match f.text("type") {
+        "cohort" => {
+            let name = "cohort ${plain(f.raw("value"))}"
+            for (t, c) in s.of_kind("cohort") { if "${t.id}" == plain(f.raw("value")) { name = c.text("name") } }
+            "${if f.text("operator") == "not_in" || f.yes("negation") { "not in" } else { "in" }} $name"
+        }
+        "behavioral" => {
+            let times = f.num("operator_value") ?? 1.0
+            let many = f.text("value") == "performed_event_multiple" && times > 1.0
+            "${if f.yes("negation") { "didn't do" } else { "did" }} ${event_name(f.text("key"))}${if many { " ${show_num(times)} times or more" } else { "" }}${if f.num("time_value") is .Some(n) { " in ${show_num(n)} ${f.text("time_interval")}${if n == 1.0 { "" } else { "s" }}" } else { "" }}"
+        }
+        _ => {
+            let how = f.text("operator")
+            for (id, name) in ASKS { if id == f.text("operator") { how = name.clone() } }
+            if how.len() == 0 { how = "is" }
+            "${f.text("key")} $how${if value_text(f).len() > 0 { " ${value_text(f)}" } else { "" }}"
+        }
+    }
+}
+
+/// On, off, or how far something is.
+priv fn state_mark(state: str) -> str {
+    let (class, name): (str, str) = match state { "on" => ("on", "On"), "off" => ("", "Off"), "draft" => ("", "Not started"), "running" => ("on", "Running"), "paused" => ("", "Paused"), _ => ("", "Ended") }
+    "<span class=\"state $class\"><i></i>$name</span>"
+}
+
+/// Changes one of these things, or says why not. The answer goes back to its page.
+priv fn settle_thing(req: http.Request, kind: str, now: i64, sent: Fields, to: str) -> Result<http.Response, str> needs { Desk } {
+    let id = form_value(req, "id")
+    let what = form_value(req, "do")
+    if what == "delete" {
+        let done: Option<()> = try change_desk({ mut s => if s.find_thing(kind, id) is .Some(i) { let _ = s.things.try_remove(i) } })
+        return if done is .None { .Err("The disk didn't take it. Try again.") } else { .Ok(see_other(if kind == "flag" { "/feature-flags" } else { "${to}s" })) }
+    }
+    if is_action(kind, what) || what == "on" || what == "off" {
+        let change = Fields {}
+        change.set("active", if what == "on" { "true" } else { "false" })
+        let done: Option<Option<str>> = try change_desk({ mut s => if what == "on" || what == "off" { change_thing(mut s, kind, id, change, now) } else { act_on(mut s, kind, id, what, sent, now) } })
+        return match done ?? return .Err("The disk didn't take it. Try again.") { .Some(why) => .Err(why.clone()), .None => .Ok(see_other("$to?id=${encode(id)}")) }
+    }
+    if id.len() == 0 {
+        let done: Option<Result<u64, str>> = try change_desk({ mut s => make_thing(mut s, kind, sent, now) })
+        return match done ?? return .Err("The disk didn't take it. Try again.") { .Ok(n) => .Ok(see_other("$to?id=$n")), .Err(why) => .Err(why.clone()) }
+    }
+    let done: Option<Option<str>> = try change_desk({ mut s => change_thing(mut s, kind, id, sent, now) })
+    match done ?? return .Err("The disk didn't take it. Try again.") { .Some(why) => .Err(why.clone()), .None => .Ok(see_other("$to?id=${encode(id)}")) }
+}
+
+priv fn wrong_line(why: str) -> str { if why.len() == 0 { "" } else { "<p class=\"wrong\">${esc(why)}</p>" } }
+
+/// A button that needs nothing but itself.
+priv fn do_button(id: str, what: str, name: str, quiet: bool) -> str { "<form method=\"post\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\"><button name=\"do\" value=\"$what\"${if quiet { " class=\"quiet\"" } else { "" }}>$name</button></form>" }
+
+/// Deleting asks once more, without a script.
+priv fn delete_button(id: str, name: str) -> str { "<details class=\"gone\"><summary>Delete</summary><p>$name</p>${do_button(id, "delete", "Yes, delete", false)}</details>" }
+
+priv fn is_json(text: str) -> bool {
+    let c = std.json.Cursor.new(text)
+    let ok: Option<()> = try {
+        let _ = c.raw()?
+    }
+    ok is .Some(_)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Flags
+
+/// Who a flag is for, in words.
+priv fn say_who(filters: Fields, s: Settings) -> str {
+    let out: Vec<str> = []
+    for raw in list_of(filters.raw("groups")) {
+        let g = Fields.read(raw) ?? Fields {}
+        let share = g.num("rollout_percentage") ?? 100.0
+        let all = [say_condition(Fields.read(p) ?? Fields {}, s) for p in list_of(g.raw("properties"))]
+        let people = if filters.num("aggregation_group_type_index") is .Some(i) { "every ${s.groups.get_cloned(round_off(i, FAR).to_u64()) ?? "group"}" } else { "everybody" }
+        out.push("${if share >= 100.0 { "" } else { "${show_num(share)}% of " }}$people${if all.len() > 0 { " with ${std.text.join(all, " and ")}" } else { "" }}")
+    }
+    if out.len() == 0 { return "Nobody" }
+    capital(std.text.join(out, ", or "))
+}
+
+pub fn flags_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let all = s.of_kind("flag")
+    let top = "<div class=\"top\"><h1>Flags</h1><a class=\"button\" href=\"/flag\">New flag</a></div>"
+    if all.len() == 0 { return page("Flags", "/feature-flags", "$top<div class=\"stack\" style=\"max-width:620px\"><p>A flag turns something in your app on for some of the people, without a new release. Apps with a PostHog SDK ask for it by themselves.</p></div>") }
+    let a = table("SELECT properties.$$feature_flag AS flag, uniq(person_id) FROM events WHERE event = '$$feature_flag_called' AND timestamp > now() - INTERVAL 7 DAY GROUP BY flag LIMIT 10000", ask.now)
+    let rows = ""
+    for k in 0..all.len() {
+        let (t, f) = all[all.len() - 1 - k]
+        let filters = Fields.read(f.raw("filters")) ?? Fields {}
+        let used: f64 = 0.0
+        for r in a.rows { if r[0].show() == f.text("key") { used = r[1].num() ?? 0.0 } }
+        let variants = variants_of(filters)
+        rows.push("<tr data-to=\"/flag?id=${t.id}\"><td><a href=\"/flag?id=${t.id}\"><b>${esc(f.text("key"))}</b></a>${if f.text("name").len() > 0 { "<br><span class=\"soft\">${esc(clip(f.text("name"), 120))}</span>" } else { "" }}</td><td>${state_mark(if f.raw("active") == "false" { "off" } else { "on" })}</td><td>${esc(clip(say_who(filters, s), 160))}</td><td>${if variants.len() == 0 { "" } else { esc(std.text.join([v.0.clone() for v in variants], ", ")) }}</td><td class=\"n\">${pretty(used)}</td></tr>")
+    }
+    page("Flags", "/feature-flags", "$top<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Flag</th><th>State</th><th>Who gets it</th><th>Variants</th><th class=\"n\">People, 7 days</th></tr></thead><tbody>$rows</tbody></table></div>")
+}
+
+/// PostHog keeps the value of a flag as text with JSON in it.
+priv fn payload_text(raw: str) -> str { if raw.starts_with("\"") { plain(raw) } else { raw.clone() } }
+
+/// Whether the form can show everything in a flag. If not, there is only the JSON.
+priv fn is_plain_flag(filters: Fields) -> bool {
+    let groups = list_of(filters.raw("groups"))
+    if groups.len() != 1 || filters.num("aggregation_group_type_index") is .Some(_) || filters.yes("early_exit") { return false }
+    let g = Fields.read(groups[0]) ?? return false
+    if g.text("variant").len() > 0 || g.num("aggregation_group_type_index") is .Some(_) { return false }
+    let cohorts: u64 = 0
+    for raw in list_of(g.raw("properties")) {
+        let p = Fields.read(raw) ?? return false
+        if p.text("type") == "cohort" && p.text("operator") != "not_in" && !p.yes("negation") {
+            cohorts += 1
+            continue
+        }
+        if p.text("type") != "person" || p.yes("negation") || (p.has("operator") && p.raw("operator") != "null" && !ASKS.any({ a => a.0 == p.text("operator") })) { return false }
+        if values_of(p).any({ v => v.contains(",") }) { return false }
+    }
+    cohorts <= 1
+}
+
+pub fn flag_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let id = ask.get("id")
+    let at = s.find_thing("flag", id)
+    if id.len() > 0 && at is .None { return with_status(page("Flag", "/feature-flags", "<h1>This flag isn't here</h1>"), 404) }
+    let f = sent ?? (if at is .Some(i) { s.things[i].fields() } else { Fields {} })
+    let filters = Fields.read(f.raw("filters")) ?? Fields {}
+    if !filters.has("groups") { filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]") }
+    let g = Fields.read((list_of(filters.raw("groups"))).get(0) ?? "{}") ?? Fields {}
+    let simple = is_plain_flag(filters)
+    let payloads = Fields.read(filters.raw("payloads")) ?? Fields {}
+    let body = ""
+    if simple {
+        let traits: Vec<Fields> = []
+        let cohort = ""
+        for raw in list_of(g.raw("properties")) {
+            let p = Fields.read(raw) ?? Fields {}
+            if p.text("type") == "cohort" { cohort = plain(p.raw("value")) } else { traits.push(p) }
+        }
+        let cohorts: Vec<(str, str)> = [("", "everybody")]
+        for (t, c) in s.of_kind("cohort") { cohorts.push(("${t.id}", c.text("name"))) }
+        let variants = variants_of(filters)
+        let rows = ""
+        for i in 0..std.num.max(variants.len() + 1, 3) {
+            let (key, share): (str, f64) = if i < variants.len() { variants[i].clone() } else { ("", 0.0) }
+            rows.push("<div class=\"cond\"><input name=\"v_key\" value=\"${esc(key)}\" placeholder=\"${if i == 0 { "control" } else { "Variant" }}\" aria-label=\"Variant\"><input name=\"v_share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${if key.len() > 0 { show_num(share) } else { "" }}\" placeholder=\"%\" aria-label=\"Percent\"><input name=\"v_payload\" value=\"${esc(payload_text(payloads.raw(key)))}\" placeholder=\"Value as JSON\" aria-label=\"Value as JSON\"></div>")
+        }
+        body = "<fieldset><legend>Who gets it</legend><div class=\"line\"><input name=\"share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${show_num(g.num("rollout_percentage") ?? 100.0)}\" aria-label=\"Percent\" size=\"5\"> % of <select name=\"cohort\" aria-label=\"Cohort\">${choices(cohorts, cohort)}</select> with</div>${trait_rows(traits)}</fieldset><fieldset><legend>Variants</legend><p class=\"soft\">Leave this empty for a flag that is on or off.</p>$rows</fieldset>${if variants.len() == 0 { "<label class=\"field\">A value for the app, as JSON<input name=\"payload\" value=\"${esc(payload_text(payloads.raw("true")))}\" placeholder=\"{&quot;color&quot;: &quot;red&quot;}\"></label>" } else { "" }}<input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}"
+    } else {
+        body = "<label class=\"field\">Who gets it, as PostHog writes it<textarea name=\"filters\" spellcheck=\"false\">${esc(spread_json(filters.json(), 0))}</textarea></label>"
+    }
+    let form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Key, the name in your code<input name=\"key\" required pattern=\"[A-Za-z0-9_\\-]+\" value=\"${esc(f.text("key"))}\" placeholder=\"new-checkout\"${if id.len() == 0 { " autofocus" } else { "" }}></label><label class=\"field\">What it is for<input name=\"name\" value=\"${esc(f.text("name"))}\"></label>$body<div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this flag" } else { "Save" }}</button></div></form>"
+    if id.len() == 0 { return page("New flag", "/feature-flags", "<div class=\"top\"><h1>New flag</h1></div>$form") }
+
+    let key = f.text("key")
+    let on = f.raw("active") != "false"
+    let used = table("SELECT toString(properties.$$feature_flag_response) AS answer, uniq(person_id) AS people FROM events WHERE event = '$$feature_flag_called' AND properties.$$feature_flag = ${quote(key)} AND timestamp > now() - INTERVAL 30 DAY GROUP BY answer ORDER BY people DESC LIMIT 20", ask.now)
+    let variants = variants_of(filters)
+    let code = if variants.len() == 0 { "if (posthog.isFeatureEnabled(\"$key\")) {\n  // the new way\n}" } else { "if (posthog.getFeatureFlag(\"$key\") === \"${variants[variants.len() - 1].0}\") {\n  // the new way\n}" }
+    let uses = ""
+    for (t, x) in s.of_kind("experiment") { if x.text("feature_flag_key") == key { uses.push("<p>The experiment <a href=\"/experiment?id=${t.id}\"><b>${esc(x.text("name"))}</b></a> uses this flag.</p>") } }
+    let rows: Vec<(str, f64, str)> = [(match r[0].show() { "true" => "On", "false" => "Off", x => x.clone() }, r[1].num() ?? 0.0, pretty(r[1].num() ?? 0.0)) for r in used.rows]
+    let answers = if rows.len() == 0 { "<p class=\"soft\">No app has asked for it in the last 30 days</p>" } else { bars(rows) }
+    page(key, "/feature-flags", "<div class=\"top\"><h1>${esc(key)}</h1>${state_mark(if on { "on" } else { "off" })}${do_button(id, if on { "off" } else { "on" }, if on { "Turn off" } else { "Turn on" }, on)}</div><div class=\"pair wide\">$form<div class=\"stack\">$uses<section><header><h2>People in 30 days, by answer</h2></header>$answers</section><section><header><h2>In your code</h2></header><pre>${esc(code)}</pre></section>${delete_button(id, "Apps that ask for it get nothing from then on.")}</div></div>")
+}
+
+priv fn indent(depth: u64) -> str {
+    let out = ""
+    for _ in 0..depth { out.push("  ") }
+    out
+}
+
+/// JSON with an indent, for people to read and change.
+priv fn spread_json(json: str, depth: u64) -> str {
+    let pad = indent(depth + 1)
+    if json.starts_with("{") {
+        let f = Fields.read(json) ?? return json.clone()
+        if f.all.len() == 0 { return "{}" }
+        return "{\n${std.text.join(["$pad${js(k)}: ${spread_json(v, depth + 1)}" for (k, v) in f.all], ",\n")}\n${indent(depth)}}"
+    }
+    if json.starts_with("[") {
+        let all = list_of(json)
+        if all.len() == 0 { return "[]" }
+        if !all.any({ x => x.starts_with("{") || x.starts_with("[") }) { return "[${std.text.join(all, ", ")}]" }
+        return "[\n${std.text.join(["$pad${spread_json(x, depth + 1)}" for x in all], ",\n")}\n${indent(depth)}]"
+    }
+    json.clone()
+}
+
+pub fn change_flag_page(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let what = form_value(req, "do")
+    let id = form_value(req, "id")
+    let sent = Fields {}
+    let why = ""
+    if what == "save" {
+        sent.set("key", js(form_value(req, "key").trim()))
+        sent.set("name", js(form_value(req, "name").trim()))
+        if form_value(req, "plain").len() > 0 {
+            let conditions = traits_in(req)
+            if form_value(req, "cohort").len() > 0 { conditions.push("{\"key\":\"id\",\"type\":\"cohort\",\"operator\":\"in\",\"value\":${std.num.parse_u64(form_value(req, "cohort")) ?? 0}}") }
+            let share = std.num.parse_f64(form_value(req, "share").trim()) ?? 100.0
+            let filters = Fields {}
+            filters.set("groups", "[{\"properties\":[${std.text.join(conditions, ",")}],\"rollout_percentage\":${show_num(std.f64.min(std.f64.max(share, 0.0), 100.0))}}]")
+            let payloads = Fields {}
+            let given: Vec<(str, str)> = [("true", form_value(req, "payload").trim().clone())]
+            let (keys, shares, values) = (form_all(req, "v_key"), form_all(req, "v_share"), form_all(req, "v_payload"))
+            let variants: Vec<str> = []
+            for i in 0..keys.len() {
+                if keys[i].len() == 0 { continue }
+                variants.push("{\"key\":${js(keys[i])},\"name\":\"\",\"rollout_percentage\":${show_num(if i < shares.len() { std.num.parse_f64(shares[i]) ?? 0.0 } else { 0.0 })}}")
+                if i < values.len() { given.push((keys[i].clone(), values[i].clone())) }
+            }
+            for (key, value) in given {
+                if value.len() == 0 { continue }
+                if !is_json(value) { why = "This value isn't JSON: $value. Text goes between quotes." }
+                payloads.set(key, js(value))
+            }
+            filters.set("multivariate", if variants.len() == 0 { "null" } else { "{\"variants\":[${std.text.join(variants, ",")}]}" })
+            filters.set("payloads", payloads.json())
+            sent.set("filters", filters.json())
+        } else {
+            let json = form_value(req, "filters").trim()
+            if Fields.read(json) is .None { why = "This isn't JSON." } else { sent.set("filters", json.clone()) }
+        }
+    }
+    if why.len() == 0 { match settle_thing(req, "flag", ask.now, sent, "/flag") { .Ok(r) => return r, .Err(x) => why = x } }
+    with_status(flag_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if what == "save" { .Some(sent) } else { .None }, why), 400)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Cohorts
+
+pub fn cohorts_page(ask: Ask) -> http.Response needs { Store, Desk, Crowd } {
+    let s = Desk.read()
+    let all = s.of_kind("cohort")
+    let top = "<div class=\"top\"><h1>Cohorts</h1><a class=\"button\" href=\"/cohort\">New cohort</a></div>"
+    if all.len() == 0 { return page("Cohorts", "/cohorts", "$top<div class=\"stack\" style=\"max-width:620px\"><p>A cohort is a group of people who have something in common, such as everybody who paid twice this month. It keeps itself up to date. You can use it for flags and surveys, and in SQL.</p></div>") }
+    let rows = ""
+    for (t, f) in all { rows.push("<tr data-to=\"/cohort?id=${t.id}\"><td><a href=\"/cohort?id=${t.id}\"><b>${esc(f.text("name"))}</b></a></td><td>${esc(clip(say_cohort(f, s), 200))}</td><td class=\"n\">${pretty(Crowd.size(t.id).to_f64())}</td></tr>") }
+    page("Cohorts", "/cohorts", "$top<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Cohort</th><th>Who</th><th class=\"n\">People</th></tr></thead><tbody>$rows</tbody></table></div>")
+}
+
+/// The conditions of a cohort: all of them, and whether all have to be true. Nothing if it is less simple than that.
+priv fn cohort_parts(f: Fields) -> Option<(Vec<Fields>, bool)> {
+    let top = Fields.read((Fields.read(f.raw("filters")) ?? Fields {}).raw("properties")) ?? Fields {}
+    let list = list_of(top.raw("values"))
+    let every = top.text("type").ascii_upper_str() == "AND"
+    let out: Vec<Fields> = []
+    // PostHog puts one more group around them.
+    if list.len() == 1 && (Fields.read(list[0]) ?? Fields {}).has("values") {
+        let inner = Fields.read(list[0]) ?? Fields {}
+        every = inner.text("type").ascii_upper_str() == "AND"
+        list = list_of(inner.raw("values"))
+    }
+    for raw in list {
+        let p = Fields.read(raw) ?? return .None
+        if p.has("values") { return .None }
+        out.push(p)
+    }
+    .Some((out, every || out.len() < 2))
+}
+
+priv fn say_cohort(f: Fields, s: Settings) -> str {
+    if f.raw("query").len() > 4 { return "What an SQL question finds" }
+    if f.yes("is_static") { return "A fixed list" }
+    let .Some((all, every)) = cohort_parts(f) else { return "Several groups of conditions" }
+    if all.len() == 0 { return "Everybody" }
+    capital(std.text.join([say_condition(p, s) for p in all], if every { ", and " } else { ", or " }))
+}
+
+pub fn cohort_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let id = ask.get("id")
+    let at = s.find_thing("cohort", id)
+    if id.len() > 0 && at is .None { return with_status(page("Cohort", "/cohorts", "<h1>This cohort isn't here</h1>"), 404) }
+    let f = sent ?? (if at is .Some(i) { s.things[i].fields() } else { Fields {} })
+    let traits: Vec<Fields> = []
+    let deeds: Vec<Fields> = []
+    let every = true
+    let simple = !f.yes("is_static") && f.raw("query").len() <= 4
+    if cohort_parts(f) is .Some((all, all_of_it)) {
+        every = all_of_it
+        for p in all {
+            let is_trait = p.text("type") == "person" && !p.yes("negation") && !values_of(p).any({ v => v.contains(",") })
+            let is_deed = p.text("type") == "behavioral" && is_one_of(["performed_event", "performed_event_multiple"], p.text("value")) && !p.has("event_filters") && !p.has("explicit_datetime") && is_one_of(["", "gte"], p.text("operator")) && is_one_of(["", "day"], p.text("time_interval"))
+            if is_trait { traits.push(p.clone()) } else if is_deed { deeds.push(p.clone()) } else { simple = false }
+        }
+    } else { simple = false }
+    let body = ""
+    if simple {
+        let rows = ""
+        for i in 0..deeds.len() + 2 {
+            let d = if i < deeds.len() { deeds[i].clone() } else { Fields {} }
+            rows.push("<div class=\"deed\"><select name=\"d_did\" aria-label=\"Did or didn't\">${choices([("yes", "Did"), ("no", "Didn't do")], if d.yes("negation") { "no" } else { "yes" })}</select><input name=\"d_event\" list=\"events\" value=\"${esc(d.text("key"))}\" placeholder=\"An event\" aria-label=\"Event\"><input name=\"d_times\" type=\"number\" min=\"1\" value=\"${show_num(d.num("operator_value") ?? 1.0)}\" aria-label=\"Times\"><span>× in</span><input name=\"d_days\" type=\"number\" min=\"1\" value=\"${show_num(d.num("time_value") ?? 30.0)}\" aria-label=\"Days\"><span>days</span></div>")
+        }
+        body = "<fieldset><legend>Who is in it</legend><div class=\"line\">People for whom <select name=\"every\" aria-label=\"All or any\">${choices([("all", "all"), ("any", "any")], if every { "all" } else { "any" })}</select> of this is true</div>$rows${trait_rows(traits)}</fieldset><input type=\"hidden\" name=\"plain\" value=\"1\">${trait_choices(ask.now)}${event_choices(ask.now)}"
+    } else { body = "<label class=\"field\">Who is in it, as PostHog writes it<textarea name=\"filters\" spellcheck=\"false\">${esc(spread_json(f.raw(if f.raw("query").len() > 4 { "query" } else { "filters" }), 0))}</textarea></label>" }
+    let form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Name<input name=\"name\" required value=\"${esc(f.text("name"))}\"${if id.len() == 0 { " autofocus" } else { "" }}></label>$body<div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this cohort" } else { "Save" }}</button></div></form>"
+    if id.len() == 0 { return page("New cohort", "/cohorts", "<div class=\"top\"><h1>New cohort</h1></div>$form") }
+    let n = if at is .Some(i) { Crowd.size(s.things[i].id) } else { 0 }
+    let people = if n == 0 { "<p class=\"soft\">Nobody yet</p>" } else { people_table("person_id IN COHORT $id", ask.now) }
+    page(f.text("name"), "/cohorts", "<div class=\"top\"><h1>${esc(f.text("name"))}</h1><span class=\"now\">${pretty(n.to_f64())} ${if n == 1 { "person" } else { "people" }}</span></div><div class=\"pair wide\"><div class=\"stack\">$people</div><div class=\"stack\">$form<section><header><h2>In SQL</h2></header><pre>person_id IN COHORT ${esc(quote(f.text("name")))}</pre></section>${delete_button(id, "The people stay. Flags that need this cohort are for nobody from then on.")}</div></div>")
+}
+
+pub fn change_cohort_page(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = form_value(req, "id")
+    let sent = Fields {}
+    let why = ""
+    let saves = form_value(req, "do") == "save"
+    if saves {
+        sent.set("name", js(form_value(req, "name").trim()))
+        if form_value(req, "plain").len() > 0 {
+            let all: Vec<str> = []
+            let (did, names, times, days) = (form_all(req, "d_did"), form_all(req, "d_event"), form_all(req, "d_times"), form_all(req, "d_days"))
+            for i in 0..names.len() {
+                if names[i].len() == 0 || i >= did.len() || i >= times.len() || i >= days.len() { continue }
+                let n = std.num.max(std.num.parse_u64(times[i]) ?? 1, 1)
+                let d = std.num.clamp(std.num.parse_u64(days[i]) ?? 30, 1, 3650)
+                all.push("{\"key\":${js(names[i])},\"type\":\"behavioral\",\"event_type\":\"events\",\"value\":\"${if n > 1 { "performed_event_multiple" } else { "performed_event" }}\",${if n > 1 { "\"operator\":\"gte\",\"operator_value\":$n," } else { "" }}\"time_value\":$d,\"time_interval\":\"day\",\"negation\":${did[i] == "no"}}")
+            }
+            for c in traits_in(req) { all.push(c.clone()) }
+            if all.len() == 0 { why = "Say who is in it: something they did, or a property." }
+            let how = if form_value(req, "every") == "any" { "OR" } else { "AND" }
+            sent.set("filters", "{\"properties\":{\"type\":\"$how\",\"values\":[{\"type\":\"$how\",\"values\":[${std.text.join(all, ",")}]}]}}")
+        } else {
+            let json = form_value(req, "filters").trim()
+            if Fields.read(json) is .Some(x) { sent.set(if x.has("kind") { "query" } else { "filters" }, json.clone()) } else { why = "This isn't JSON." }
+        }
+    }
+    if why.len() == 0 { match settle_thing(req, "cohort", ask.now, sent, "/cohort") { .Ok(r) => return r, .Err(x) => why = x } }
+    with_status(cohort_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if saves { .Some(sent) } else { .None }, why), 400)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Experiments
+
+pub fn experiments_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let all = s.of_kind("experiment")
+    let top = "<div class=\"top\"><h1>Experiments</h1><a class=\"button\" href=\"/experiment\">New experiment</a></div>"
+    if all.len() == 0 { return page("Experiments", "/experiments", "$top<div class=\"stack\" style=\"max-width:620px\"><p>Give half of the people something new, and see whether they do more of what you want. An experiment has a flag that your app asks for.</p></div>") }
+    let a = table("SELECT properties.$$feature_flag AS flag, uniq(person_id) FROM events WHERE event = '$$feature_flag_called' GROUP BY flag LIMIT 10000", ask.now)
+    let rows = ""
+    for k in 0..all.len() {
+        let (t, f) = all[all.len() - 1 - k]
+        let seen: f64 = 0.0
+        for r in a.rows { if r[0].show() == f.text("feature_flag_key") { seen = r[1].num() ?? 0.0 } }
+        rows.push("<tr data-to=\"/experiment?id=${t.id}\"><td><a href=\"/experiment?id=${t.id}\"><b>${esc(f.text("name"))}</b></a></td><td>${state_mark(stage_of(f, s))}</td><td>${esc(std.text.join(arms_of(f, s), ", "))}</td><td class=\"t\">${how_long(f, ask.now)}</td><td class=\"n\">${pretty(seen)}</td></tr>")
+    }
+    page("Experiments", "/experiments", "$top<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Experiment</th><th>State</th><th>Variants</th><th>For</th><th class=\"n\">People</th></tr></thead><tbody>$rows</tbody></table></div>")
+}
+
+/// How long something has been running, or ran.
+priv fn how_long(f: Fields, now: i64) -> str {
+    let from = parse_time(f.text("start_date")) ?? return ""
+    let days = ((parse_time(f.text("end_date")) ?? now) - from) / DAY_MS
+    if days < 1 { "less than a day" } else if days == 1 { "1 day" } else { "$days days" }
+}
+
+/// A line around zero that shows between which changes the truth is, and the change that was measured.
+priv fn reach(a: Arm, most: f64) -> str {
+    let (low, high) = (std.f64.min(std.f64.max((a.low / most + 1.0) * 50.0, 0.0), 100.0), std.f64.min(std.f64.max((a.high / most + 1.0) * 50.0, 0.0), 100.0))
+    let mid = std.f64.min(std.f64.max((a.change / most + 1.0) * 50.0, 0.0), 100.0)
+    "<div class=\"reach\" role=\"img\" aria-label=\"between ${signed(a.low)} and ${signed(a.high)}\"><i style=\"left:${one_decimal(low)}%;width:${one_decimal(std.f64.max(high - low, 1.0))}%\"></i><b style=\"left:${one_decimal(mid)}%\"></b></div>"
+}
+
+priv fn signed(x: f64) -> str { "${if x > 0.0 { "+" } else if x < 0.0 { "−" } else { "" }}${one_decimal(if x.abs() >= 0.1 { (x.abs() * 100.0).round() } else { x.abs() * 100.0 })}%" }
+
+/// How sure something is. Nothing is ever completely sure.
+priv fn sureness(x: f64) -> str { if x > 0.99 { "more than 99%" } else if x < 0.01 { "less than 1%" } else { percent(x, 1.0) } }
+
+/// What the numbers say, in one line.
+priv fn say_result(r: Results, g: Goal) -> str {
+    if r.arms.len() < 2 { return "" }
+    let enough = r.arms[0].is_enough(g, true)
+    let best: Option<u64> = .None
+    let sure: f64 = 0.0
+    let judged: u64 = 0
+    for i in 1..r.arms.len() {
+        if !enough || !r.arms[i].is_enough(g, false) { continue }
+        judged += 1
+        let chance = if g.less { 1.0 - r.arms[i].better } else { r.arms[i].better }
+        if best is .None || chance > sure {
+            best = .Some(i)
+            sure = chance
+        }
+    }
+    let .Some(i) = best else { return "Too early to say. Every variant needs 50 people, and ${if g.is_share() { "5 who do it and 5 who don't" } else { "something to add up" }}." }
+    let base = esc(r.arms[0].key)
+    if sure > 0.95 { return "<b>${esc(r.arms[i].key)}</b> does better than $base, and that is ${sureness(sure)} sure" }
+    if sure < 0.05 && judged + 1 == r.arms.len() { return "<b>$base</b> does better than ${if judged == 1 { esc(r.arms[i].key) } else { "the others" }}, and that is ${sureness(1.0 - sure)} sure" }
+    "No clear winner yet"
+}
+
+/// The table of one goal.
+priv fn goal_table(name: str, g: Goal, r: Results) -> str {
+    let most: f64 = 0.1
+    for i in 1..r.arms.len() { if r.arms[i].people >= 2 { most = std.f64.max(most, std.f64.min(std.f64.max(r.arms[i].high.abs(), r.arms[i].low.abs()), 3.0)) } }
+    let share = g.is_share()
+    let out = "<section><header><h2>${esc(name)}</h2></header><p class=\"say\" style=\"margin:0 0 12px\">${say_result(r, g)}</p><div class=\"scroll\"><table class=\"table\"><thead><tr><th>Variant</th><th class=\"n\">People</th><th class=\"n\">${if share { "Did it" } else { "Each" }}</th><th class=\"n\">Change</th><th class=\"reaches\">From ${signed(0.0 - most)} to ${signed(most)}</th><th class=\"n\">Chance it's better</th></tr></thead><tbody>"
+    for i in 0..r.arms.len() {
+        let a = r.arms[i]
+        let said = i > 0 && a.is_enough(g, false) && r.arms[0].is_enough(g, true)
+        let chance = if g.less { 1.0 - a.better } else { a.better }
+        let tone = if !said { "" } else if chance > 0.95 { " up" } else if chance < 0.05 { " down" } else { "" }
+        out.push("<tr><td><b>${esc(a.key)}</b></td><td class=\"n\">${pretty(a.people.to_f64())}</td><td class=\"n\">${if share { "${percent(a.sum, a.people.to_f64())}<br><span class=\"soft\">${pretty(a.sum)}</span>" } else { pretty(a.mean()) }}</td><td class=\"n$tone\">${if i == 0 || a.people == 0 || r.arms[0].sum == 0.0 { "" } else { signed(a.change) }}</td><td class=\"reaches\">${if said { reach(a, most) } else { "" }}</td><td class=\"n$tone\">${if said { esc(if chance > 0.99 { ">99%" } else if chance < 0.01 { "<1%" } else { percent(chance, 1.0) }) } else { "" }}</td></tr>")
+    }
+    out.push("</tbody></table></div></section>")
+    out
+}
+
+pub fn experiment_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let id = ask.get("id")
+    let at = s.find_thing("experiment", id)
+    if id.len() > 0 && at is .None { return with_status(page("Experiment", "/experiments", "<h1>This experiment isn't here</h1>"), 404) }
+    let f = sent ?? (if at is .Some(i) { s.things[i].fields() } else { Fields {} })
+    if id.len() == 0 {
+        let variants = list_of((Fields.read(f.raw("parameters")) ?? Fields {}).raw("feature_flag_variants"))
+        if variants.len() == 0 { variants = list_of(HALF_AND_HALF) }
+        let rows = ""
+        for i in 0..std.num.max(variants.len(), 4) {
+            let v = if i < variants.len() { Fields.read(variants[i]) ?? Fields {} } else { Fields {} }
+            rows.push("<div class=\"cond two\"><input name=\"v_key\" value=\"${esc(v.text("key"))}\" placeholder=\"Variant\" aria-label=\"Variant\"><input name=\"v_share\" type=\"number\" min=\"0\" max=\"100\" step=\"any\" value=\"${if v.num("rollout_percentage") is .Some(x) { show_num(x) } else { "" }}\" placeholder=\"%\" aria-label=\"Percent\"></div>")
+        }
+        let goals = ""
+        for i in 0..3u64 { goals.push("<div class=\"cond\"><input name=\"g_event\" list=\"events\"${if i == 0 { " required" } else { "" }} placeholder=\"${if i == 0 { "An event, such as order paid" } else { "One more, if you like" }}\" aria-label=\"Event\"><select name=\"g_how\" aria-label=\"What counts\">${choices([("did", "how many do it"), ("times", "how often they do it"), ("sum", "the sum of")], "did")}</select><input name=\"g_of\" placeholder=\"Property, for a sum\" aria-label=\"Property\"></div>") }
+        return page("New experiment", "/experiments", "<div class=\"top\"><h1>New experiment</h1></div><form method=\"post\" class=\"make\">${wrong_line(why)}<label class=\"field\">What you try<input name=\"name\" required autofocus value=\"${esc(f.text("name"))}\" placeholder=\"A shorter checkout\"></label><label class=\"field\">Flag, the name in your code<input name=\"key\" required pattern=\"[A-Za-z0-9_\\-]+\" value=\"${esc(f.text("feature_flag_key"))}\" placeholder=\"short-checkout\"></label><fieldset><legend>Variants</legend><p class=\"soft\">The first is how it is now. The others are compared with it.</p>$rows</fieldset><fieldset><legend>What should people do more?</legend>$goals</fieldset><div class=\"line\"><button name=\"do\" value=\"save\">Make this experiment</button></div>${event_choices(ask.now)}</form>")
+    }
+    let state = stage_of(f, s)
+    let variants = arms_of(f, s)
+    let key = f.text("feature_flag_key")
+    let flag: u64 = 0
+    for (t, x) in s.of_kind("flag") { if x.text("key") == key { flag = t.id } }
+    let buttons = match state {
+        "draft" => do_button(id, "launch", "Start", false)
+        "running" => "${do_button(id, "pause", "Pause", true)}${do_button(id, "end", "Stop", true)}"
+        "paused" => "${do_button(id, "resume", "Go on", false)}${do_button(id, "end", "Stop", true)}"
+        _ => do_button(id, "reset", "Start over", true)
+    }
+    let results = ""
+    let mixed: u64 = 0
+    if state == "draft" { results = "<p>Put this in your app, and press Start. From then on, people get one of the variants, and always the same one.</p>" } else {
+        let goals = list_of(f.raw("metrics"))
+        goals.append_cloned(list_of(f.raw("metrics_secondary")))
+        for m in goals {
+            match goal_of(m, s) {
+                .Ok(g) => match try experiment_outcome(f, g, variants, ask.now) {
+                    .Ok(r) => {
+                        mixed = r.mixed
+                        results.push(goal_table(event_name(g.name), g, r))
+                    }
+                    .Err(AskError.Sql(e)) => results.push(wrong_line(e.why))
+                    .Err(_) => results.push(wrong_line("A file with events couldn't be read."))
+                }
+                .Err(why) => results.push(wrong_line(why))
+            }
+        }
+        if mixed > 0 { results.push("<p class=\"soft\">${pretty(mixed.to_f64())} people saw more than one variant. They don't count.</p>") }
+    }
+    let ship = ""
+    if state != "draft" {
+        let list = ""
+        for v in variants { list.push("<button name=\"variant\" value=\"${esc(v)}\" class=\"quiet\">${esc(v)}</button>") }
+        ship = "<details class=\"gone\"><summary>Give everybody one variant</summary><p>${if state == "stopped" { "" } else { "This ends the experiment. " }}From then on everybody gets</p><form method=\"post\" class=\"line\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\"><input type=\"hidden\" name=\"do\" value=\"ship_variant\">$list</form></details>"
+    }
+    let code = std.text.join(["${if i == 1 { "" } else { "else " }}if (variant === \"${variants[i]}\") {\n  // ${if variants.len() == 2 { "the new way" } else { variants[i] }}\n}" for i in 1..variants.len()], "\n")
+    page(f.text("name"), "/experiments", "<div class=\"top\"><h1>${esc(f.text("name"))}</h1>${state_mark(state)}<span class=\"soft\">${how_long(f, ask.now)}</span>$buttons</div>${wrong_line(why)}<div class=\"pair wide\"><div class=\"stack\">$results</div><div class=\"stack\"><section><header><h2>In your code</h2></header><pre>${esc("const variant = posthog.getFeatureFlag(\"$key\");\n$code")}</pre></section>$ship<p>Its flag is <a href=\"/flag?id=$flag\"><b>${esc(key)}</b></a>.</p>${delete_button(id, "Its flag stays.")}</div></div>")
+}
+
+pub fn change_experiment_page(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let what = form_value(req, "do")
+    let id = form_value(req, "id")
+    let sent = Fields {}
+    let why = ""
+    if what == "ship_variant" { sent.set("variant_key", js(form_value(req, "variant"))) }
+    if what == "save" {
+        sent.set("name", js(form_value(req, "name").trim()))
+        sent.set("feature_flag_key", js(form_value(req, "key").trim()))
+        let (keys, shares) = (form_all(req, "v_key"), form_all(req, "v_share"))
+        let variants: Vec<str> = []
+        for i in 0..keys.len() { if keys[i].len() > 0 { variants.push("{\"key\":${js(keys[i])},\"name\":\"\",\"rollout_percentage\":${show_num(if i < shares.len() { std.num.parse_f64(shares[i]) ?? 0.0 } else { 0.0 })}}") } }
+        sent.set("parameters", "{\"feature_flag_variants\":[${std.text.join(variants, ",")}]}")
+        let (events, how, of) = (form_all(req, "g_event"), form_all(req, "g_how"), form_all(req, "g_of"))
+        let goals: Vec<str> = []
+        for i in 0..events.len() {
+            if events[i].len() == 0 || i >= how.len() || i >= of.len() { continue }
+            let node = step_json(events[i])
+            let name = js(events[i])
+            goals.push(match how[i] {
+                "times" => "{\"kind\":\"ExperimentMetric\",\"metric_type\":\"mean\",\"name\":$name,\"source\":$node}"
+                "sum" => "{\"kind\":\"ExperimentMetric\",\"metric_type\":\"mean\",\"name\":${js("${of[i]}, ${events[i]}")},\"source\":${node[0..node.len() - 1]},\"math\":\"sum\",\"math_property\":${js(of[i])}}}"
+                _ => "{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"name\":$name,\"series\":[$node]}"
+            })
+            if how[i] == "sum" && of[i].len() == 0 { why = "Say which property to add up." }
+        }
+        if goals.len() == 0 { why = "Say what people should do more." }
+        sent.set("metrics", "[${std.text.join(goals, ",")}]")
+    }
+    if why.len() == 0 { match settle_thing(req, "experiment", ask.now, sent, "/experiment") { .Ok(r) => return r, .Err(x) => why = x } }
+    with_status(experiment_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if what == "save" { .Some(sent) } else { .None }, why), 400)
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Surveys
+
+pub fn surveys_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let all = s.of_kind("survey")
+    let top = "<div class=\"top\"><h1>Surveys</h1><a class=\"button\" href=\"/survey\">New survey</a></div>"
+    if all.len() == 0 { return page("Surveys", "/surveys", "$top<div class=\"stack\" style=\"max-width:620px\"><p>Ask your visitors something. A small window opens on your site by itself, wherever posthog-js runs.</p></div>") }
+    let a = table("SELECT properties.$$survey_id AS survey, countIf(event = 'survey shown'), uniqExactIf($SENDING, $ANSWERED) FROM events WHERE event IN ('survey shown', 'survey sent', 'survey dismissed', 'survey abandoned') GROUP BY survey LIMIT 10000", ask.now)
+    let rows = ""
+    for k in 0..all.len() {
+        let (t, f) = all[all.len() - 1 - k]
+        let (shown, sent): (f64, f64) = (0.0, 0.0)
+        for r in a.rows { if r[0].show() == survey_uuid(t.id) {
+            shown = r[1].num() ?? 0.0
+            sent = r[2].num() ?? 0.0
+        } }
+        rows.push("<tr data-to=\"/survey?id=${t.id}\"><td><a href=\"/survey?id=${t.id}\"><b>${esc(f.text("name"))}</b></a></td><td>${state_mark(stage_of(f, s))}</td><td class=\"n\">${pretty(shown)}</td><td class=\"n\">${pretty(sent)}</td><td class=\"n\">${if shown > 0.0 { percent(sent, shown) } else { "" }}</td></tr>")
+    }
+    page("Surveys", "/surveys", "$top<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Survey</th><th>State</th><th class=\"n\">Shown</th><th class=\"n\">Answered</th><th class=\"n\">Of all</th></tr></thead><tbody>$rows</tbody></table></div>")
+}
+
+const ASK_KINDS: [(str, str); 6] = [("open", "Their own words"), ("rating10", "A number from 0 to 10"), ("rating5", "One of five faces"), ("single_choice", "One of these"), ("multiple_choice", "Some of these"), ("link", "A link to click")]
+
+/// Columns for a rating, as high as they were chosen often.
+priv fn rating_columns(q: Asked) -> str {
+    let max: u64 = 1
+    for g in q.given { max = std.num.max(max, g.1) }
+    let out = "<ol class=\"columns\">"
+    for g in q.given { out.push("<li title=\"${pretty(g.1.to_f64())} people\"><span>${if g.1 > 0 { short(g.1.to_f64()) } else { "" }}</span><i style=\"height:${one_decimal(g.1.to_f64() * 100.0 / max.to_f64())}%\"></i><b>${esc(g.0)}</b></li>") }
+    out.push("</ol>")
+    out
+}
+
+pub fn survey_page(ask: Ask, sent: Option<Fields>, why: str) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = Desk.read()
+    let id = ask.get("id")
+    let at = s.find_thing("survey", id)
+    if id.len() > 0 && at is .None { return with_status(page("Survey", "/surveys", "<h1>This survey isn't here</h1>"), 404) }
+    let f = sent ?? (if at is .Some(i) { s.things[i].fields() } else { Fields {} })
+    let state = stage_of(f, s)
+    // Its questions can change until it starts. After that, answers would no longer fit.
+    let form = ""
+    if state == "draft" {
+        let list = [Fields.read(q) ?? Fields {} for q in list_of(f.raw("questions"))]
+        let rows = ""
+        for i in 0..std.num.min(std.num.max(list.len() + 1, 3), 20) {
+            let q = if i < list.len() { list[i].clone() } else { Fields {} }
+            let kind = if q.text("type") == "rating" { if q.num("scale") == .Some(10.0) { "rating10" } else { "rating5" } } else if q.text("type").len() == 0 { "open" } else { q.text("type") }
+            let kinds = [(k.0.clone(), k.1.clone()) for k in ASK_KINDS]
+            rows.push("<div class=\"cond wide\"><input name=\"q_text\" value=\"${esc(q.text("question"))}\"${if i == 0 { " required" } else { "" }} placeholder=\"${if i == 0 { "How likely are you to recommend us?" } else { "Next question, if you like" }}\" aria-label=\"Question ${i + 1}\"><select name=\"q_kind\" aria-label=\"Kind of answer\">${choices(kinds, kind)}</select><input name=\"q_more\" value=\"${esc(if q.text("link").len() > 0 { q.text("link") } else { std.text.join([plain(c) for c in list_of(q.raw("choices"))], ", ") })}\" placeholder=\"Choices with commas, or the link\" aria-label=\"Choices\"><input type=\"hidden\" name=\"q_id\" value=\"${esc(q.text("id"))}\"></div>")
+        }
+        let flags: Vec<(str, str)> = [("", "everybody")]
+        for (t, x) in s.of_kind("flag") { flags.push(("${t.id}", "people with the flag ${x.text("key")}")) }
+        let where_to = (Fields.read(f.raw("conditions")) ?? Fields {}).text("url")
+        form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${wrong_line(why)}<label class=\"field\">Name, only for you<input name=\"name\" required value=\"${esc(f.text("name"))}\"${if id.len() == 0 { " autofocus" } else { "" }}></label><fieldset><legend>Questions</legend>$rows</fieldset><label class=\"field\">Only on pages with this in the address<input name=\"url\" value=\"${esc(where_to)}\" placeholder=\"/pricing\"></label><label class=\"field\">For<select name=\"flag\">${choices(flags, f.raw("linked_flag_id"))}</select></label><div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this survey" } else { "Save" }}</button></div></form>"
+    }
+    if id.len() == 0 { return page("New survey", "/surveys", "<div class=\"top\"><h1>New survey</h1></div>$form") }
+    let t = s.things[at ?? 0].clone()
+    let button = match state { "draft" => do_button(id, "launch", "Start", false), "running" => do_button(id, "stop", "Stop", true), _ => do_button(id, "resume", "Go on", true) }
+    let gone = delete_button(id, "The answers stay in your events.")
+    let top = "<div class=\"top\"><h1>${esc(f.text("name"))}</h1>${state_mark(state)}<span class=\"soft\">${how_long(f, ask.now)}</span>$button</div>"
+    if state == "draft" { return page(f.text("name"), "/surveys", "$top<p style=\"margin-bottom:22px\">Press Start, and it opens on your site for whoever comes by.</p>$form$gone") }
+    let from = parse_time(f.text("start_date")) ?? t.made
+    let to = (parse_time(f.text("end_date")) ?? ask.now) + DAY_MS
+    let r = match try survey_outcome(t, f, from, to, true, ask.now) { .Ok(r) => r, .Err(_) => return page(f.text("name"), "/surveys", "$top<p class=\"wrong\">A file with events couldn't be read.</p>") }
+    let given = match try survey_answers(t, f, from, to, 400, 0, ask.now) { .Ok(g) => g, .Err(_) => [] }
+    let figures = "<div class=\"figures\"><div class=\"figure\"><b>${short(r.shown.people.to_f64())}</b><span>people saw it</span></div><div class=\"figure\"><b>${short(r.sent.people.to_f64())}</b><span>answered<i>${if r.shown.people > 0 { percent(r.sent.people.to_f64(), r.shown.people.to_f64()) } else { "" }}</i></span></div><div class=\"figure\"><b>${short(r.dismissed.people.to_f64())}</b><span>closed it<i>${if r.shown.people > 0 { percent(r.dismissed.people.to_f64(), r.shown.people.to_f64()) } else { "" }}</i></span></div></div>"
+    let out = ""
+    let today = local_now(ask.now)
+    let zone = Zone.of(ask.now - 400 * DAY_MS, ask.now + DAY_MS)
+    for i in 0..r.questions.len() {
+        let q = r.questions[i]
+        out.push("<section><header><h2>${esc(q.text)}</h2><span class=\"soft\">${pretty(q.answers.to_f64())} ${if q.answers == 1 { "answer" } else { "answers" }}</span></header>")
+        if q.kind == "rating" {
+            let sum = if q.recommend() is .Some(n) { "<p class=\"say\"><b>${show_num(n.round())}</b> recommend score, and ${one_decimal(q.average ?? 0.0)} on average</p>" } else if q.average is .Some(x) { "<p class=\"say\"><b>${one_decimal(x)}</b> of ${q.scale} on average</p>" } else { "" }
+            out.push("$sum${rating_columns(q)}")
+        } else if q.given.len() > 0 {
+            out.push(bars([(if g.0 == "<other>" { "Something else" } else { g.0.clone() }, g.1.to_f64(), "${pretty(g.1.to_f64())}${if q.answers > 0 { " &nbsp;${percent(g.1.to_f64(), q.answers.to_f64())}" } else { "" }}") for g in q.given]))
+        } else {
+            out.push("<ol class=\"words\">")
+            let n: u64 = 0
+            for g in given {
+                if n >= 40 || i >= g.answers.len() || g.answers[i].trim().len() == 0 { continue }
+                n += 1
+                let watch = if Replays.find(g.visit) is .Some(_) { " <a href=\"/replay?id=${encode(g.visit)}&at=${g.at}\"><b>Watch</b></a>" } else { "" }
+                out.push("<li><p>${esc(clip(g.answers[i], 2000))}</p><span class=\"soft\"><a href=\"/person?id=${encode(g.who)}\">${esc(short_id(g.who))}</a>, ${when(.Time(zone.local(g.at)), today)}${if g.place.len() > 0 { ", ${esc(url_path(g.place).to_owned())}" } else { "" }}$watch</span></li>")
+            }
+            if n == 0 { out.push("<li class=\"soft\">No answers yet</li>") }
+            out.push("</ol>")
+        }
+        out.push("</section>")
+    }
+    page(f.text("name"), "/surveys", "$top${wrong_line(why)}$figures<div class=\"stack\" style=\"max-width:820px;gap:36px;margin-top:22px\">$out$gone</div>")
+}
+
+pub fn change_survey_page(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = form_value(req, "id")
+    let saves = form_value(req, "do") == "save"
+    let sent = Fields {}
+    let why = ""
+    if saves {
+        sent.set("name", js(form_value(req, "name").trim()))
+        let (texts, kinds, mores, ids) = (form_all(req, "q_text"), form_all(req, "q_kind"), form_all(req, "q_more"), form_all(req, "q_id"))
+        let out: Vec<str> = []
+        for i in 0..texts.len() {
+            if texts[i].len() == 0 || i >= kinds.len() || i >= mores.len() || i >= ids.len() { continue }
+            let q = Fields {}
+            if ids[i].len() > 0 { q.set("id", js(ids[i])) }
+            q.set("type", js(if kinds[i].starts_with("rating") { "rating" } else { kinds[i] }))
+            q.set("question", js(texts[i]))
+            match kinds[i] {
+                "rating10" => {
+                    q.set("scale", "10")
+                    q.set("display", "\"number\"")
+                    q.set("lowerBoundLabel", "\"Not at all\"")
+                    q.set("upperBoundLabel", "\"Very\"")
+                }
+                "rating5" => {
+                    q.set("scale", "5")
+                    q.set("display", "\"emoji\"")
+                    q.set("lowerBoundLabel", "\"Bad\"")
+                    q.set("upperBoundLabel", "\"Good\"")
+                }
+                "single_choice" | "multiple_choice" => q.set("choices", "[${std.text.join([js(c.trim()) for c in mores[i].split(",") if c.trim().len() > 0], ",")}]")
+                "link" => q.set("link", js(mores[i]))
+                _ => {}
+            }
+            out.push(q.json())
+        }
+        sent.set("type", "\"popover\"")
+        sent.set("questions", "[${std.text.join(out, ",")}]")
+        let url = form_value(req, "url").trim()
+        sent.set("conditions", if url.len() == 0 { "null" } else { "{\"url\":${js(url)},\"urlMatchType\":\"icontains\"}" })
+        let flag: Option<u64> = try std.num.parse_u64(form_value(req, "flag"))
+        sent.set("linked_flag_id", if flag is .Some(n) { "$n" } else { "null" })
+    }
+    if why.len() == 0 { match settle_thing(req, "survey", ask.now, sent, "/survey") { .Ok(r) => return r, .Err(x) => why = x } }
+    with_status(survey_page(Ask { query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, ..ask.clone() }, if saves { .Some(sent) } else { .None }, why), 400)
+}

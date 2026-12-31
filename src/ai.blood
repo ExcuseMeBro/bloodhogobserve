@@ -1,0 +1,140 @@
+/// What an app's calls to AI models cost, how long they take, and what was said.
+namespace bloodstat
+
+const AI_CALL: str = "event IN ('$$ai_generation', '$$ai_embedding')"
+
+/// Dollars, with as many digits as say something.
+pub fn dollars(x: f64) -> str {
+    let a = x.abs()
+    if a > 0.0 && a < 0.00005 { return "<$$0.0001" }
+    let out = if x < 0.0 { "-$$" } else { "$$" }
+    if a >= 1000.0 { return "$out${with_commas(a.round().to_u64())}" }
+    let s = ""
+    s.push_f64(a, if a >= 0.1 || a == 0.0 { 2 } else if a >= 0.01 { 3 } else { 4 })
+    "$out$s"
+}
+
+/// How long a call took.
+priv fn took(seconds: f64) -> str { if seconds < 1.0 { "${pretty((seconds * 1000.0).round())} ms" } else if seconds < 10.0 { "${one_decimal(seconds)} s" } else { length(seconds) } }
+
+pub fn ai_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let s = span_of(ask)
+    let model = ask.get("model")
+    let who = ask.get("who")
+    let filter = "$AI_CALL AND timestamp >= ${time_of(s.from)}"
+    if model.len() > 0 { filter.push(" AND properties.$$ai_model = ${quote(model)}") }
+    if who.len() > 0 { filter.push(" AND distinct_id = ${quote(who)}") }
+    let sum = table("SELECT sum(toFloat(properties.$$ai_total_cost_usd)), count(), sum(toFloat(properties.$$ai_input_tokens)), sum(toFloat(properties.$$ai_output_tokens)), quantile(0.5)(toFloat(properties.$$ai_latency)), countIf(toString(properties.$$ai_is_error) = 'true'), countIf(properties.$$ai_total_cost_usd IS NULL) FROM events WHERE $filter", ask.now)
+    let calls = count_in(sum, 0, 1)
+    let rest = "${if model.len() > 0 { "&model=${encode(model)}" } else { "" }}${if who.len() > 0 { "&who=${encode(who)}" } else { "" }}"
+    let chips = ""
+    for (name, value, other) in [("Model", model.clone(), if who.len() > 0 { "&who=${encode(who)}" } else { "" }), ("Person", who.clone(), if model.len() > 0 { "&model=${encode(model)}" } else { "" })] {
+        if value.len() > 0 { chips.push("<a class=\"chip\" href=\"/ai?range=${s.name}$other\" title=\"Remove this filter\">$name <b>${esc(if name == "Person" { short_id(value) } else { value })}</b> ×</a>") }
+    }
+    let top = "<div class=\"top\"><h1>AI</h1><div class=\"chips\">$chips</div>${range_tabs("/ai", s.name, rest)}</div>"
+    if calls == 0.0 {
+        let none = if rest.len() > 0 || s.name != "all" && count_in(table("SELECT count() FROM events WHERE $AI_CALL", ask.now), 0, 0) > 0.0 { "<p class=\"soft\">No calls in this period</p>" } else { "<div class=\"stack\" style=\"max-width:640px\"><p>Here you see what your app's calls to AI models cost. Let PostHog's library wrap the client that you use, with your token and address from Set up:</p><pre>import { OpenAI } from '@posthog/ai'\nimport { PostHog } from 'posthog-node'\n\nconst posthog = new PostHog('${esc(Desk.read().token)}', { host: '${esc(ask.home)}' })\nconst openai = new OpenAI({ apiKey, posthog })</pre><p class=\"soft\">It does the same for Anthropic, Gemini, LangChain and the Vercel AI SDK, and in Python.</p></div>" }
+        return page("AI", "/ai", "$top$none")
+    }
+    let unknown = count_in(sum, 0, 6)
+    let figures = "<div class=\"figures\"><div class=\"figure\"><b>${dollars(count_in(sum, 0, 0))}</b><span>spent</span></div><div class=\"figure\"><b>${short(calls)}</b><span>calls</span></div><div class=\"figure\"><b>${short(count_in(sum, 0, 2))}</b><span>tokens in</span></div><div class=\"figure\"><b>${short(count_in(sum, 0, 3))}</b><span>tokens out</span></div>${if cell(sum, 0, 4).is_null() { "" } else { "<div class=\"figure\"><b>${took(count_in(sum, 0, 4))}</b><span>usual wait</span></div>" }}<div class=\"figure\"><b>${pretty(count_in(sum, 0, 5))}</b><span>failed</span></div></div>"
+    let line = Series { unit: "", money: true, open_end: true, values: buckets(s, "sum(toFloat(properties.$$ai_total_cost_usd))", filter, 0, ask.now) }
+    name_points(mut line, s)
+    let lists = ""
+    for (col, title, key) in [("properties.$$ai_model", "Models", "model"), ("distinct_id", "People", "who")] {
+        let a = table("SELECT $col AS name, sum(toFloat(properties.$$ai_total_cost_usd)) AS cost, count() AS calls FROM events WHERE $filter GROUP BY name ORDER BY cost DESC, calls DESC LIMIT 8", ask.now)
+        let max = std.f64.max(count_in(a, 0, 1), 0.0)
+        lists.push("<section><header><h2>$title</h2></header><ol class=\"rows\">")
+        for i in 0..a.rows.len() {
+            let v = cell(a, i, 0).show()
+            lists.push("<li><a href=\"/ai?range=${s.name}${if key == "model" { "&model=${encode(v)}${if who.len() > 0 { "&who=${encode(who)}" } else { "" }}" } else { "&who=${encode(v)}${if model.len() > 0 { "&model=${encode(model)}" } else { "" }}" }}\" style=\"--w:${one_decimal(if max > 0.0 { count_in(a, i, 1) / max * 100.0 } else { 0.0 })}%\"><span>${esc(if key == "who" { short_id(v) } else if v.len() == 0 { "(none)" } else { v })} <span class=\"soft\">${pretty(count_in(a, i, 2))}×</span></span><b>${esc(dollars(count_in(a, i, 1)))}</b></a></li>")
+        }
+        lists.push("</ol></section>")
+    }
+    let a = table("SELECT timestamp, toUnixTimestamp(timestamp), uuid, distinct_id, properties.$$ai_model, properties.$$ai_input_tokens, properties.$$ai_output_tokens, properties.$$ai_total_cost_usd, properties.$$ai_latency, toString(properties.$$ai_is_error), properties.$$ai_trace_id, person.properties.name FROM events WHERE $filter ORDER BY timestamp DESC LIMIT 60", ask.now)
+    let today = local_now(ask.now)
+    let rows = ""
+    for i in 0..a.rows.len() {
+        let trace = cell(a, i, 10).show()
+        let to = if trace.len() > 0 { "/trace?id=${encode(trace)}" } else { "/event?id=${cell(a, i, 2).show()}&at=${show_num(count_in(a, i, 1))}" }
+        let name = if cell(a, i, 11).is_null() { short_id(cell(a, i, 3).show()) } else { cell(a, i, 11).show() }
+        rows.push("<tr data-to=\"$to\"><td class=\"t\"><a href=\"$to\">${when(cell(a, i, 0), today)}</a></td><td>${esc(name)}</td><td>${esc(cell(a, i, 4).show())}${if cell(a, i, 9).show() == "true" { " <b class=\"wrong\">failed</b>" } else { "" }}</td><td class=\"n wide\">${amount(cell(a, i, 5))}</td><td class=\"n wide\">${amount(cell(a, i, 6))}</td><td class=\"n\">${if cell(a, i, 8).num() is .Some(x) { took(x) } else { "" }}</td><td class=\"n\">${if cell(a, i, 7).num() is .Some(x) { esc(dollars(x)) } else { "" }}</td></tr>")
+    }
+    let missing = if unknown > 0.0 { "<p class=\"soft\">${pretty(unknown)} of these calls have no cost, because nobody told their tokens or the model has no known price.</p>" } else { "" }
+    page("AI", "/ai", "$top$figures${pool(line)}<div class=\"lists\">$lists</div><section style=\"margin-top:34px\"><header><h2>Latest calls</h2></header><div class=\"scroll\"><table class=\"table\"><thead><tr><th>When</th><th>Who</th><th>Model</th><th class=\"n wide\">Tokens in</th><th class=\"n wide\">Out</th><th class=\"n\">Took</th><th class=\"n\">Cost</th></tr></thead><tbody>$rows</tbody></table></div>$missing</section>")
+}
+
+priv fn amount(v: Value) -> str { if v.num() is .Some(x) { pretty(x) } else { "" } }
+
+// ---------------------------------------------------------------------------------------------------------
+// One conversation
+
+/// The text of a message, which can be text, a list of parts, or something else.
+priv fn words_of(raw: str) -> str {
+    if raw.len() == 0 || raw == "null" { return "" }
+    if raw.starts_with("\"") { return plain(raw) }
+    if raw.starts_with("[") {
+        let out: Vec<str> = []
+        for x in list_of(raw) {
+            let w = words_of(x)
+            if w.len() > 0 { out.push(w) }
+        }
+        return std.text.join(out, "\n")
+    }
+    let f = Fields.read(raw) ?? return raw.clone()
+    for key in ["text", "content", "message", "thinking"] { if f.has(key) && f.raw(key) != "null" { return words_of(f.raw(key)) } }
+    let call = Fields.read(f.raw("function")) ?? f.clone()
+    if call.text("name").len() > 0 { return "${call.text("name")}(${if call.has("arguments") { plain(call.raw("arguments")) } else if call.has("input") { call.raw("input") } else { "" }})" }
+    raw.clone()
+}
+
+/// What went in and what came out, as people and models take turns.
+priv fn turns(raw: str, who: str) -> str {
+    if raw.len() == 0 || raw == "null" { return "" }
+    let list: Vec<str> = if raw.starts_with("[") { list_of(raw) } else { [raw.clone()] }
+    let out = ""
+    for x in list {
+        let f = Fields.read(x) ?? Fields {}
+        let inner = Fields.read(f.raw("message")) ?? f.clone()
+        let role = if inner.text("role").len() > 0 { inner.text("role") } else { who.clone() }
+        let words = words_of(x)
+        for call in list_of(inner.raw("tool_calls")) { words.push("${if words.len() > 0 { "\n" } else { "" }}${words_of(call)}") }
+        if words.trim().len() == 0 { continue }
+        let name = match role { "user" => "Person", "assistant" => "Model", "system" | "developer" => "Instructions", "tool" => "Tool", r => r.clone() }
+        out.push("<div class=\"turn ${if role == "assistant" { "out" } else { "" }}\"><b>${esc(name)}</b><p>${esc(clip(words, 6000))}</p></div>")
+    }
+    out
+}
+
+pub fn trace_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = ask.get("id")
+    let a = table("SELECT event, timestamp, properties, distinct_id, $$session_id, toUnixTimestamp64Milli(timestamp), uuid FROM events WHERE properties.$$ai_trace_id = ${quote(id)} ORDER BY timestamp, uuid LIMIT 200", ask.now)
+    if a.rows.len() == 0 { return with_status(page("Conversation", "/ai", "<h1>This conversation isn't here</h1>"), 404) }
+    let out = ""
+    let cost: f64 = 0.0
+    let calls: u64 = 0
+    let title = ""
+    for i in 0..a.rows.len() {
+        let f = Fields.read(cell(a, i, 2).show()) ?? Fields {}
+        let e = cell(a, i, 0).show()
+        if e == "$$ai_trace" && f.text("$$ai_span_name").len() > 0 { title = f.text("$$ai_span_name") }
+        if e != "$$ai_generation" && e != "$$ai_embedding" && e != "$$ai_span" { continue }
+        let spent = f.num("$$ai_total_cost_usd")
+        cost += spent ?? 0.0
+        if e != "$$ai_span" { calls += 1 }
+        let facts: Vec<str> = []
+        if f.num("$$ai_input_tokens") is .Some(x) { facts.push("${pretty(x)} tokens in") }
+        if f.num("$$ai_output_tokens") is .Some(x) { facts.push("${pretty(x)} out") }
+        if f.num("$$ai_latency") is .Some(x) { facts.push(took(x)) }
+        if spent is .Some(x) { facts.push(esc(dollars(x))) }
+        let name = if f.text("$$ai_model").len() > 0 { f.text("$$ai_model") } else if f.text("$$ai_span_name").len() > 0 { f.text("$$ai_span_name") } else { event_name(e) }
+        let failed = plain(f.raw("$$ai_is_error")) == "true"
+        let input = f.raw(if f.has("$$ai_input") { "$$ai_input" } else { "$$ai_input_state" })
+        let output = f.raw(if f.has("$$ai_output_choices") { "$$ai_output_choices" } else { "$$ai_output_state" })
+        out.push("<section><header><h2>${esc(name)}</h2><span class=\"soft\">${std.text.join(facts, ", ")} &nbsp;<a href=\"/event?id=${cell(a, i, 6).show()}&at=${show_num((count_in(a, i, 5) / 1000.0).trunc())}\">All of it</a></span></header>${turns(input, "user")}${turns(output, "assistant")}${if failed { "<p class=\"wrong\">${esc(clip(words_of(f.raw("$$ai_error")), 2000))}</p>" } else { "" }}</section>")
+    }
+    let who = cell(a, 0, 3).show()
+    let session = cell(a, 0, 4).show()
+    let watch = if Replays.find(session) is .Some(_) { "<a class=\"button quiet\" href=\"/replay?id=${encode(session)}&at=${show_num(count_in(a, 0, 5))}\">Watch the visit</a>" } else { "" }
+    page("Conversation", "/ai", "<div class=\"top\"><h1>${if title.len() > 0 { esc(title) } else { "Conversation" }}</h1>$watch</div><p style=\"margin-bottom:24px\">${esc(cell(a, 0, 1).show())} by <a href=\"/person?id=${encode(who)}\"><b>${esc(short_id(who))}</b></a>, $calls ${if calls == 1 { "call" } else { "calls" }} for ${esc(dollars(cost))}</p><div class=\"stack\" style=\"max-width:860px;gap:34px\">$out</div>")
+}

@@ -97,6 +97,8 @@ pub struct Series {
     pub unit: str = ""
     /// The last value is still growing.
     pub open_end: bool = false
+    /// The values are dollars.
+    pub money: bool = false
 }
 
 priv fn Series.json(s: Series) -> str {
@@ -104,7 +106,7 @@ priv fn Series.json(s: Series) -> str {
     for i in 0..s.values.len() { out.push("${if i > 0 { "," } else { "" }}${show_num(s.values[i])}") }
     out.push("],\"before\":[")
     for i in 0..s.before.len() { out.push("${if i > 0 { "," } else { "" }}${show_num(s.before[i])}") }
-    out.push("],\"unit\":${std.json.encode(s.unit)}}")
+    out.push("],\"unit\":${std.json.encode(s.unit)},\"money\":${s.money}}")
     esc(out)
 }
 
@@ -112,8 +114,11 @@ priv fn Series.top(s: Series) -> f64 {
     let max: f64 = 0.0
     for v in s.values { max = std.f64.max(max, v) }
     for v in s.before { max = std.f64.max(max, v) }
-    round_up(max)
+    // A few cents are also something.
+    if s.money && max > 0.0 && max < 1.0 { round_up(max * 1_000_000.0) / 1_000_000.0 } else { round_up(max) }
 }
+
+priv fn Series.mark(s: Series, x: f64) -> str { if s.money { dollars(x) } else { short(x) } }
 
 priv fn Series.places(s: Series) -> Vec<f64> {
     let n = s.values.len()
@@ -135,7 +140,7 @@ pub fn pool(s: Series) -> str {
     }
     out.push("<path class=\"floor\" d=\"M0 236H1000V264H0Z\"/>")
     if s.before.len() == n && n > 1 { out.push("<path class=\"before\" d=\"M${curve(xs, [236.0 - v / top * 212.0 for v in s.before])}\"/>") }
-    out.push("</svg><span class=\"tick\">${short(top)}</span>")
+    out.push("</svg><span class=\"tick\">${esc(s.mark(top))}</span>")
     for k in 0..s.marks.len() {
         let (i, name) = s.marks[k]
         out.push("<span class=\"day k${k % 4}\" style=\"left:${coord(i.to_f64() * 100.0 / std.num.max(n - 1, 1).to_f64())}%\">${esc(name)}</span>")

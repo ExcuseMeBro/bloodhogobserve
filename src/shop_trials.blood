@@ -1,0 +1,121 @@
+/// What the made-up shop tries out: a shorter checkout, a few flags, a survey after an order, and an assistant that
+/// knows about vampires. It is made from the visits that are already there, so everything fits together.
+namespace bloodstat
+
+const TRIAL_FLAG: str = "short-checkout"
+
+/// What customers of the shop ask, and what the assistant says.
+const TALKS: [(str, str); 10] = [
+    ("How much garlic do I need for a house with six windows?", "One braid for each window and two for every door. For a house like yours that is eight to ten braids. Change them every ten days."),
+    ("Does holy water expire?", "It doesn't. Keep the bottle closed and out of the sun, and it is as good after ten years as on the first day."),
+    ("My neighbour never eats with us. Should I worry?", "On its own that says little. Offer a small mirror as a present, and look at the reflection when you hand it over."),
+    ("Ash or oak for a first stake?", "Ash is lighter and easier to hold. Oak lasts longer. For a first night I would take ash, and one spare."),
+    ("Is the night kit allowed in hand luggage?", "The garlic and the mirror are. The stakes and the crossbow have to go in the hold."),
+    ("They came in without an invitation. How?", "Somebody in the house invited them earlier, maybe years ago. Take the invitation back, out loud, at the front door."),
+    ("Can I return a mirror that shows nobody?", "Yes, within 30 days. But check first who was standing in front of it."),
+    ("Do you deliver after dark?", "No. For the safety of our drivers we deliver between sunrise and one hour before sunset."),
+    ("What do I bring to a castle in winter?", "Warm boots, the night kit, a second lamp, and somebody who can run. The guide for your first castle has the whole list."),
+    ("Is there a discount for villages?", "From 20 braids you get 15% off, and from 100 braids we also bring them. Shall I make a quote?"),
+]
+
+const MISSED: [str; 16] = [
+    "Delivery on the same day. The full moon doesn't wait.", "A smaller mirror for in my bag", "Nothing, everything came before sunset", "Garlic without the smell?", "Instructions with pictures",
+    "I would like to pay with silver", "The crossbow was out of stock", "A left-handed stake", "Gift wrapping", "Somebody on the phone at night", "Bigger braids", "Holy water by the liter",
+    "Reviews from people who came back", "A version for children", "Quicker checkout, I was in a hurry", "All good. My village says thanks!",
+]
+
+priv fn node(event: str) -> str { "{\"kind\":\"EventsNode\",\"event\":${js(event)}}" }
+
+/// Adds one more event of somebody who was there.
+priv fn Batch.add(mut b: Batch, name: str, at: i64, who: str, visit: str, more: str, mut d: Dice) needs { Visitors } {
+    b.open(name, at, mut d)
+    b.out.push_str("\"distinct_id\":${js(who)},\"$$session_id\":${js(visit)},\"$$lib\":\"web\",\"$$lib_version\":\"$SDK_VERSION\",\"token\":\"phc_demo\",$more}}")
+    if b.n >= 200 { Visitors.send(b.close()) }
+}
+
+pub fn make_trials(now: i64) needs { Visitors, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let start = now - 24 * DAY_MS
+    let survey: u64 = 0
+    let made: Vec<str> = []
+    change_desk({ mut s =>
+        let cohort = make_thing(mut s, "cohort", Fields.read("{\"name\":\"Regulars\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"AND\",\"values\":[{\"key\":\"order paid\",\"type\":\"behavioral\",\"event_type\":\"events\",\"value\":\"performed_event_multiple\",\"operator\":\"gte\",\"operator_value\":2,\"time_value\":60,\"time_interval\":\"day\"}]}]}}}") ?? Fields {}, start)
+        let id: u64 = if cohort is .Ok(n) { n } else { 0 }
+        for raw in [
+            "{\"name\":\"Whitby\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"AND\",\"values\":[{\"key\":\"village\",\"type\":\"person\",\"operator\":\"exact\",\"value\":[\"Whitby\"]}]}]}}}",
+        ] { let _ = make_thing(mut s, "cohort", Fields.read(raw) ?? Fields {}, start) }
+        for raw in [
+            "{\"key\":\"full-moon-banner\",\"name\":\"The banner that says how many nights are left\",\"active\":true,\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":35}],\"payloads\":{\"true\":\"{\\\"nights\\\": 3}\"}}}",
+            "{\"key\":\"pay-with-silver\",\"name\":\"Silver as a way to pay\",\"active\":true,\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"id\",\"type\":\"cohort\",\"operator\":\"in\",\"value\":$id}],\"rollout_percentage\":100}]}}",
+            "{\"key\":\"night-delivery\",\"name\":\"Nobody wants to drive\",\"active\":false,\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}}",
+        ] { let _ = make_thing(mut s, "flag", Fields.read(raw) ?? Fields {}, start) }
+        let trial = "{\"name\":\"A shorter checkout\",\"feature_flag_key\":\"$TRIAL_FLAG\",\"start_date\":\"${iso(start)}\",\"parameters\":{\"feature_flag_variants\":[{\"key\":\"control\",\"name\":\"\",\"rollout_percentage\":50},{\"key\":\"short\",\"name\":\"\",\"rollout_percentage\":50}]},\"metrics\":[{\"kind\":\"ExperimentMetric\",\"metric_type\":\"funnel\",\"name\":\"order paid\",\"series\":[${node("order paid")}]},{\"kind\":\"ExperimentMetric\",\"metric_type\":\"mean\",\"name\":\"amount, order paid\",\"source\":{\"kind\":\"EventsNode\",\"event\":\"order paid\",\"math\":\"sum\",\"math_property\":\"amount\"}}]}"
+        let _ = make_thing(mut s, "experiment", Fields.read(trial) ?? Fields {}, start)
+        let asks = "{\"name\":\"After an order\",\"type\":\"popover\",\"start_date\":\"${iso(start)}\",\"conditions\":{\"url\":\"/checkout\",\"urlMatchType\":\"icontains\"},\"questions\":[{\"type\":\"rating\",\"question\":\"How likely are you to recommend us to another village?\",\"display\":\"number\",\"scale\":10,\"lowerBoundLabel\":\"Not at all\",\"upperBoundLabel\":\"Very\"},{\"type\":\"single_choice\",\"question\":\"Who is it for?\",\"choices\":[\"My own house\",\"The whole village\",\"A castle\",\"A present\"]},{\"type\":\"open\",\"question\":\"What did you miss?\"}]}"
+        let _ = make_thing(mut s, "survey", Fields.read(asks) ?? Fields {}, start)
+        for (title, sql) in [
+            ("From a visit to an order", "{\"kind\":\"FunnelsQuery\",\"series\":[${node("$$pageview")},${node("added to basket")},${node("order paid")}],\"dateRange\":{\"date_from\":\"-30d\"},\"bloodstat_page\":\"/funnels?range=30d&s=%24pageview&s=added+to+basket&s=order+paid\"}"),
+            ("Who comes back", "{\"kind\":\"RetentionQuery\",\"retentionFilter\":{\"period\":\"Week\",\"totalIntervals\":6,\"retentionType\":\"retention_first_time\",\"targetEntity\":{\"id\":\"$$pageview\",\"type\":\"events\"},\"returningEntity\":{\"id\":\"$$pageview\",\"type\":\"events\"}},\"bloodstat_page\":\"/retention?every=Week\"}"),
+        ] { let _ = s.add_chart(Chart { title: title.clone(), sql: sql.clone(), kind: "insight", made: now, changed: now }) }
+    })?
+    let s = Desk.read()
+    let d = Dice { x: 1431 }
+    let b = Batch { out: std.bytes.Bytes.with_capacity(700_000) }
+
+    // The app asks for its flags on the basket page, and people with the short checkout pay more often.
+    let filters = Fields {}
+    for (_, f) in s.of_kind("flag") { if f.text("key") == TRIAL_FLAG { filters = Fields.read(f.raw("filters")) ?? Fields {} } }
+    let variants = variants_of(filters)
+    let a = table("SELECT person_id, argMin(distinct_id, timestamp), argMin($$session_id, timestamp), min(toUnixTimestamp64Milli(timestamp)), countIf(event = 'order paid') FROM events WHERE timestamp > ${time_of(start)} AND (event = 'order paid' OR (event = '$$pageview' AND properties.$$pathname IN ('/basket', '/checkout'))) GROUP BY person_id LIMIT 100000", now)
+    for r in a.rows {
+        let (who, visit, at) = (r[1].show(), r[2].show(), (r[3].num() ?? 0.0).to_i64())
+        let got = variant_at(variants, chance(TRIAL_FLAG, who, "variant"))
+        b.add("$$feature_flag_called", at + 40, who, visit, "\"$$feature_flag\":\"$TRIAL_FLAG\",\"$$feature_flag_response\":\"$got\"", mut d)
+        if d.chance(300) { b.add("$$feature_flag_called", at + 55, who, visit, "\"$$feature_flag\":\"full-moon-banner\",\"$$feature_flag_response\":${chance("full-moon-banner", who, "") <= 0.35}", mut d) }
+        if got == "short" && (r[4].num() ?? 0.0) == 0.0 && d.chance(95) { b.add("order paid", at + 60_000 + d.below(90_000).to_i64(), who, visit, "\"amount\":${20 + d.below(120)}.${d.below(10)},\"currency\":\"EUR\",\"plan\":\"single\"", mut d) }
+    }
+
+    // Who paid is asked how it was.
+    let id = ""
+    let questions: Vec<str> = []
+    for (t, f) in s.of_kind("survey") {
+        id = survey_uuid(t.id)
+        questions = [(Fields.read(q) ?? Fields {}).text("id") for q in list_of(f.raw("questions"))]
+    }
+    let paid = table("SELECT distinct_id, $$session_id, toUnixTimestamp64Milli(timestamp) FROM events WHERE timestamp > ${time_of(start)} AND event = 'order paid' ORDER BY timestamp LIMIT 20000", now)
+    for r in paid.rows {
+        let (who, visit, at) = (r[0].show(), r[1].show(), (r[2].num() ?? 0.0).to_i64() + 2500)
+        let base = "\"$$survey_id\":\"$id\",\"$$survey_name\":\"After an order\",\"$$current_url\":\"https://$SHOP_HOST/checkout\",\"$$pathname\":\"/checkout\",\"$$device_type\":\"Desktop\""
+        b.add("survey shown", at, who, visit, base, mut d)
+        if d.chance(310) {
+            let score = d.pick([4, 2, 3, 4, 5, 9, 12, 28, 52, 78, 96])
+            let forwhom = ["My own house", "The whole village", "A castle", "A present"][d.pick([46, 27, 9, 14])]
+            let words = if d.chance(420) { ",\"$$survey_response_${questions[2]}\":${js(MISSED[d.below(16)])}" } else { "" }
+            b.add("survey sent", at + 9_000 + d.below(40_000).to_i64(), who, visit, "$base,\"$$survey_response_${questions[0]}\":$score,\"$$survey_response_${questions[1]}\":${js(forwhom)}$words,\"$$survey_completed\":true", mut d)
+        } else if d.chance(560) { b.add("survey dismissed", at + 3_000, who, visit, base, mut d) }
+    }
+
+    // People who read the guides ask the assistant.
+    let read = table("SELECT distinct_id, $$session_id, toUnixTimestamp64Milli(timestamp) FROM events WHERE event = '$$pageview' AND properties.$$pathname IN ('/guides/first-castle', '/guides/how-to-spot-one') ORDER BY timestamp LIMIT 200000", now)
+    for r in read.rows {
+        if !d.chance(110) { continue }
+        let (who, visit, at) = (r[0].show(), r[1].show(), (r[2].num() ?? 0.0).to_i64() + 8_000)
+        let trace = uuid_at(at, mut d)
+        let past = ""
+        for k in 0..1 + d.pick([60, 28, 12]) {
+            if at > now { break }
+            let (asked, said) = TALKS[d.below(10)]
+            let model = ["claude-sonnet-5", "claude-haiku-5-5", "gpt-5.1"][d.pick([58, 30, 12])]
+            let wait = 700 + d.below(d.below(5200) + 400)
+            b.add("$$ai_embedding", at, who, visit, "\"$$ai_trace_id\":\"$trace\",\"$$ai_provider\":\"openai\",\"$$ai_model\":\"text-embedding-3-small\",\"$$ai_input\":${js(asked)},\"$$ai_input_tokens\":${9 + asked.len() / 4},\"$$ai_latency\":0.${100 + d.below(200)},\"$$ai_http_status\":200", mut d)
+            let head = "\"$$ai_trace_id\":\"$trace\",\"$$ai_provider\":\"${if model.starts_with("gpt") { "openai" } else { "anthropic" }}\",\"$$ai_model\":\"$model\",\"$$ai_input\":[{\"role\":\"system\",\"content\":\"You are Abraham, who helps the customers of Van Helsing Supplies. Answer in three sentences at most.\"}$past,{\"role\":\"user\",\"content\":${js(asked)}}],\"$$ai_input_tokens\":${1800 + d.below(2600) + k * 700},\"$$ai_latency\":${wait / 1000}.${three((wait % 1000).to_i64())}"
+            if d.chance(14) {
+                b.add("$$ai_generation", at + 400, who, visit, "$head,\"$$ai_is_error\":true,\"$$ai_error\":\"The model is too busy. Try again later.\",\"$$ai_http_status\":529", mut d)
+            } else {
+                b.add("$$ai_generation", at + 400, who, visit, "$head,\"$$ai_output_choices\":[{\"role\":\"assistant\",\"content\":${js(said)}}],\"$$ai_output_tokens\":${40 + said.len() / 4 + d.below(160)},\"$$ai_http_status\":200", mut d)
+                past.push(",{\"role\":\"user\",\"content\":${js(asked)}},{\"role\":\"assistant\",\"content\":${js(said)}}")
+            }
+            at += 20_000 + d.below(60_000).to_i64()
+        }
+    }
+    if b.n > 0 { Visitors.send(b.close()) }
+}

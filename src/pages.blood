@@ -6,7 +6,7 @@ priv fn wordmark() -> str { "<svg viewBox=\"3 -69 433 71\" role=\"img\" aria-lab
 /// The pages in the menu, with a little room between groups: what happens, who does it, what you try out, and what breaks or costs money.
 const MENU: [(str, str); 18] = [
     ("/", "Overview"), ("/events", "Events"), ("/funnels", "Funnels"), ("/retention", "Retention"), ("/heatmaps", "Heatmaps"), ("/replays", "Replays"), ("", ""),
-    ("/people", "People"), ("/cohorts", "Cohorts"), ("", ""), ("/flags", "Flags"), ("/experiments", "Experiments"), ("/surveys", "Surveys"), ("", ""),
+    ("/people", "People"), ("/cohorts", "Cohorts"), ("", ""), ("/feature-flags", "Flags"), ("/experiments", "Experiments"), ("/surveys", "Surveys"), ("", ""),
     ("/errors", "Errors"), ("/ai", "AI"), ("/sql", "SQL"), ("/setup", "Set up"),
 ]
 
@@ -40,7 +40,7 @@ pub fn login_page(wrong: bool) -> http.Response {
     whole("Sign in", "<div class=\"gate\"><form method=\"post\"><div class=\"mark\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</div><label for=\"key\">Your key. The server printed it when it started, and it is in <code>settings.json</code>.</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" autofocus required>${if wrong { "<p class=\"wrong\">That isn't the key.</p>" } else { "" }}<button>Sign in</button></form></div>")
 }
 
-pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, Heat, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match ask.path {
         "/" => overview(ask)
         "/events" => events_page(ask)
@@ -48,6 +48,17 @@ pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, S
         "/funnels" => funnels_page(ask)
         "/retention" => retention_page(ask)
         "/people" => people_page(ask)
+        "/cohorts" => cohorts_page(ask)
+        "/cohort" => if ask.post { change_cohort_page(req, ask) } else { cohort_page(ask, .None, "") }
+        "/experiments" => experiments_page(ask)
+        "/experiment" => if ask.post { change_experiment_page(req, ask) } else { experiment_page(ask, .None, "") }
+        "/surveys" => surveys_page(ask)
+        "/survey" => if ask.post { change_survey_page(req, ask) } else { survey_page(ask, .None, "") }
+        "/ai" => ai_page(ask)
+        "/trace" => trace_page(ask)
+        // The SDKs ask for their flags at /flags.
+        "/feature-flags" => flags_page(ask)
+        "/flag" => if ask.post { change_flag_page(req, ask) } else { flag_page(ask, .None, "") }
         "/person" => person_page(ask)
         "/replays" => replays_page(ask)
         "/replay" => replay_page(ask)
@@ -143,6 +154,11 @@ pub fn event_name(e: str) -> str {
         "$$create_alias" => "Alias"
         "$$groupidentify" => "Group changed"
         "$$feature_flag_called" => "Asked for a flag"
+        "$$dead_click" => "Dead click"
+        "$$ai_generation" => "AI answer"
+        "$$ai_embedding" => "AI embedding"
+        "$$ai_trace" => "AI conversation"
+        "$$ai_span" => "AI step"
         _ => e.clone()
     }
 }
@@ -324,11 +340,12 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
     out.push("<div class=\"lists\">")
     for (key, title, extra) in [
         ("$$pathname", "Pages", " AND event = '$$pageview'"),
-        ("$$referring_domain", "Sources", ""),
+        ("$$referring_domain", "Sources", " AND properties.$$referring_domain IS NOT NULL"),
         ("event", "Events", " AND event NOT IN ('$$pageview', '$$pageleave', '$$web_vitals')"),
-        ("$$browser", "Browsers", ""),
-        ("$$device_type", "Devices", ""),
-        ("$$timezone", "Time zones", ""),
+        // Events from a server have no browser.
+        ("$$browser", "Browsers", " AND properties.$$browser IS NOT NULL"),
+        ("$$device_type", "Devices", " AND properties.$$device_type IS NOT NULL"),
+        ("$$timezone", "Time zones", " AND properties.$$timezone IS NOT NULL"),
     ] {
         out.push(list(key, title, "$where_now$extra", "metric=$metric&$keep", ask.now))
     }
@@ -337,7 +354,7 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
     // Charts that people or agents saved
     let desk = Desk.read()
     if desk.charts.len() > 0 {
-        out.push("<div class=\"lists\" style=\"grid-template-columns:repeat(auto-fit,minmax(380px,1fr))\">")
+        out.push("<div class=\"lists\" style=\"grid-template-columns:repeat(auto-fit,minmax(min(380px,100%),1fr))\">")
         for c in desk.charts {
             out.push("<section><header><h2>${esc(c.title)}</h2><form method=\"post\" action=\"/chart\"><input type=\"hidden\" name=\"remove\" value=\"${c.id}\">${if c.is_insight() { insight_link(c) } else { "<a href=\"/sql?q=${encode(c.sql)}&as=${c.kind}\">SQL</a>" }} <button class=\"quiet\" style=\"padding:2px 8px;font-size:13px\">Remove</button></form></header>")
             if c.is_insight() {
@@ -526,17 +543,22 @@ priv fn people_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.
         let like_this = quote("%${find.replace("%", "\\%").replace("_", "\\_")}%")
         filter.push(" AND (distinct_id ILIKE $like_this OR person.properties.name ILIKE $like_this OR person.properties.email ILIKE $like_this)")
     }
-    let a = table("SELECT any(distinct_id), any(person.properties.name), any(person.properties.email), min(timestamp), max(timestamp) AS last, count(), uniq($$session_id), any(properties.$$timezone) FROM events WHERE $filter GROUP BY person_id ORDER BY last DESC LIMIT 100", ask.now)
-    let now = local_now(ask.now)
+    page("People", "/people", "<div class=\"top\"><h1>People</h1><form class=\"line\"><input name=\"find\" type=\"search\" value=\"${esc(find)}\" placeholder=\"Name, email or id\" aria-label=\"Find a person\"><button class=\"quiet\">Find</button></form></div>${people_table(filter, ask.now)}")
+}
+
+/// The newest people for whom something is true.
+priv fn people_table(filter: str, at: i64) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = table("SELECT any(distinct_id), any(person.properties.name), any(person.properties.email), min(timestamp), max(timestamp) AS last, count(), uniq($$session_id), any(properties.$$timezone) FROM events WHERE $filter GROUP BY person_id ORDER BY last DESC LIMIT 100", at)
+    let now = local_now(at)
     let rows = ""
     for i in 0..a.rows.len() {
         let id = cell(a, i, 0).show()
         let name = if cell(a, i, 1).is_null() { short_id(id) } else { cell(a, i, 1).show() }
         let times: (i64, i64) = (if cell(a, i, 3) is .Time(t) { t } else { now }, if cell(a, i, 4) is .Time(t) { t } else { now })
-        rows.push("<tr data-to=\"/person?id=${encode(id)}\"><td><a href=\"/person?id=${encode(id)}\"><b>${esc(name)}</b></a> <span class=\"soft\">${esc(cell(a, i, 2).show())}</span></td><td class=\"t\">${ago(now - times.1)}</td><td class=\"t\">${ago(now - times.0)}</td><td class=\"n\">${pretty(count_in(a, i, 6))}</td><td class=\"n\">${pretty(count_in(a, i, 5))}</td><td class=\"soft\">${esc(value_name("$$timezone", cell(a, i, 7).show()))}</td></tr>")
+        rows.push("<tr data-to=\"/person?id=${encode(id)}\"><td><a href=\"/person?id=${encode(id)}\"><b>${esc(name)}</b></a> <span class=\"soft\">${esc(cell(a, i, 2).show())}</span></td><td class=\"t\">${ago(now - times.1)}</td><td class=\"t wide\">${ago(now - times.0)}</td><td class=\"n\">${pretty(count_in(a, i, 6))}</td><td class=\"n wide\">${pretty(count_in(a, i, 5))}</td><td class=\"soft wide\">${esc(value_name("$$timezone", cell(a, i, 7).show()))}</td></tr>")
     }
     if a.rows.len() == 0 { rows = "<tr><td colspan=\"6\" class=\"soft\">Nobody like that in the last 90 days</td></tr>" }
-    page("People", "/people", "<div class=\"top\"><h1>People</h1><form class=\"line\"><input name=\"find\" type=\"search\" value=\"${esc(find)}\" placeholder=\"Name, email or id\" aria-label=\"Find a person\"><button class=\"quiet\">Find</button></form></div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>Person</th><th>Last seen</th><th>First seen</th><th class=\"n\">Visits</th><th class=\"n\">Events</th><th>Time zone</th></tr></thead><tbody>$rows</tbody></table></div>")
+    "<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Person</th><th>Last seen</th><th class=\"wide\">First seen</th><th class=\"n\">Visits</th><th class=\"n wide\">Events</th><th class=\"wide\">Time zone</th></tr></thead><tbody>$rows</tbody></table></div>"
 }
 
 priv fn person_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
