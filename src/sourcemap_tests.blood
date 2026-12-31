@@ -49,3 +49,127 @@ test "a place in a small script leads to the developer's own line and function" 
     assert place_in(SMALL, SMALL_MAP, "t(41)") == "../src/main.ts:8:67 <anonymous>"
     assert place_in(SMALL, SMALL_MAP, "o=new") == "../src/main.ts:3:7 "
 }
+
+test "names of functions, however they are written" {
+    // Every place marked with @ is in the function that the list says. There is no map with names, so these are the ones in the script.
+    for (script, names) in [
+        ("function a(){@}@", "a|")
+        ("var b=function(){@},c=()=>@1,d=async x=>{@};e.f=function(){@}", "b|c|d|f")
+        ("var g=function h(){@}", "h")
+        ("class A{constructor(){@}m(){@}static n(){@}get o(){@}#p(){@}q=()=>{@}['r'](){@}}", "new A|A.m|A.n|A.o|A.#p|A.q|<anonymous>")
+        ("var B=class{m(){@}};var o={k(){@},l:()=>{@},'s t':function(){@}}", "B.m|o.k|o.l|o.s t")
+        ("var u=wrap(()=>{@},[()=>@2]);go(()=>{@})", "u|u|<anonymous>")
+        ("function v(x=()=>{@},{y:z}={}){@}", "x|v")
+        ("var w=a?()=>@1:()=>@2;@", "w|w|")
+        // Signs in texts and patterns are no brackets.
+        ("function a(){}/[{(]\\/{12}/.test('}')&&`$${(()=>{@})()}}`;function b(){return/}/g.test(x)/2/1,@}", "<anonymous>|b")
+        ("if(x)/}/.test(y);else{}function c(){a++/2;@/*}*/}//}\n@", "c|")
+        ("x=>x\nfunction d(){@}", "d")
+        // What makes no sense ends the search.
+        ("function e(){@}}}}function f(){@}", "e|")
+    ] {
+        let marks: Vec<u64> = []
+        let clean: Vec<u8> = []
+        for b in std.bytes.of_str(script) { if b == '@' { marks.push(clean.len()) } else { clean.push(b) } }
+        let x = scan(clean)
+        let words = [std.text.from_utf8_lossy(clean.view_range(c.word.from.to_u64(), c.word.to.to_u64())).replace("'", "") for c in x.names]
+        let found: Vec<str> = []
+        for m in marks {
+            let id = OUTSIDE
+            for (at, n) in x.turns { if at.to_u64() <= m { id = n } }
+            found.push(if id == OUTSIDE { "" } else if id == NAMELESS { "<anonymous>" } else { whole_name(x.names, words, id.to_u64() - 2) })
+        }
+        if std.text.join(found, "|") != names { let _ = dbg("$script: ${std.text.join(found, "|")}") }
+        assert std.text.join(found, "|") == names
+    }
+}
+
+test "the original name comes from the map, or from the developer's code" {
+    // Without names in the map, the word in the code counts.
+    let nameless = SMALL_MAP.replace("\"priceOf\"", "\"\"")
+    assert place_in(SMALL, nameless.replace("SAASA", "SAAS").replace("AAGO,", "AAGO,"), "new TypeError").starts_with("../src/pay.ts:6:11")
+    let script = "function a(b){throw b}"
+    // `a` is at column 9, and was at column 22 of `export async function pay(money) {`.
+    let map = "{\"version\":3,\"sources\":[\"x.js\"],\"sourcesContent\":[\"// é€😀\\nexport async function pay(money) {\\n  throw money\\n}\"],\"names\":[],\"mappings\":\"AACA,SAAsB,KACpB\"}"
+    assert place_in(script, map, "throw") == "x.js:3:3 pay"
+}
+
+test "columns count as in browsers, and a map can have sections" {
+    // é is one step, and 😀 two. The place after both is column 12 here.
+    let script = "a='é😀';f=()=>{b()}"
+    let one = "{\"version\":3,\"sources\":[\"a.js\"],\"names\":[],\"mappings\":\"AAAA,UACA,MAAK\"}"
+    provide { std.sys.MemFs } {
+        for (map, line, col, want) in [
+            (one.clone(), 1u64, 10u64, "a.js 1:1 ")
+            (one.clone(), 1, 11, "a.js 2:1 f")
+            (one.clone(), 1, 17, "a.js 2:6 f")
+            (one.clone(), 2, 1, "nowhere")
+            (one.clone(), 0, 5, "nowhere")
+            (one.clone(), 18_446_744_073_709_551_615, 18_446_744_073_709_551_615, "nowhere")
+            // Two sections: the second one starts at column 17, and has a folder of its own.
+            ("{\"version\":3,\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":$one},{\"offset\":{\"line\":0,\"column\":16},\"map\":{\"version\":3,\"sourceRoot\":\"lib\",\"sources\":[\"b.js\"],\"mappings\":\"AAUA;AACA\"}}]}", 1, 17, "lib/b.js 11:1 f")
+            ("{\"version\":3,\"sections\":[{\"offset\":{\"line\":4,\"column\":7},\"map\":$one}]}", 5, 9, "a.js 1:1 ")
+        ] {
+            let sent: Vec<u8> = Vec.filled(32, 0)
+            sent.push_bytes(packed_map(script, map))
+            std.sys.Fs.write("/m", make_map(move sent, 5))?
+            let t = open_table("/m")? ?? return
+            let got = "nowhere"
+            if t.step(line, col) is .Some(step) && step.read("/m", true)? is .Some(o) { got = "${o.source} ${o.line}:${o.col} ${o.name}" }
+            assert got == want
+        }
+    }
+}
+
+test "the code around a line, also where a piece ends" {
+    let code = ""
+    let mappings = ""
+    for i in 0..450u64 {
+        code.push(if i == 7 { "${"é".repeat(400)}\\n" } else { "line ${i + 1}\\r\\n" })
+        mappings.push(if i == 0 { "AAAA" } else { ";AACA" })
+    }
+    let map = "{\"version\":3,\"sources\":[\"node_modules/x/a.js\"],\"sourcesContent\":[\"$code\"],\"mappings\":\"$mappings\"}"
+    provide { std.sys.MemFs } {
+        let sent: Vec<u8> = Vec.filled(32, 0)
+        sent.push_bytes(packed_map("", map))
+        std.sys.Fs.write("/m", make_map(move sent, 5))?
+        let t = open_table("/m")? ?? return
+        for line in [1u64, 3, 8, 195, 196, 199, 200, 201, 205, 206, 399, 400, 401, 406, 446, 450] {
+            let step = t.step(line, 1) ?? return
+            let o = step.read("/m", true)? ?? return
+            let from = std.num.max(line, 6) - 5
+            assert o.line == line && o.first == from && o.code.len() == std.num.min(line + 5, 450) - from + 1 && o.ignored
+            for i in 0..o.code.len() { assert o.code[i] == (if from + i == 8 { "${"é".repeat(150)} …" } else { "line ${from + i}" }) }
+        }
+        assert (t.step(451, 1) is .Some(x)) && x.read("/m", true)? is .None
+    }
+}
+
+test "a broken map says why, and never stops the server" {
+    for (map, why) in [
+        ("", "damaged"), ("[]", "damaged"), ("7", "damaged"), ("{", "damaged"), ("{}", "damaged"), ("{\"mappings\":7}", "damaged"), ("{\"mappings\":\"\"}", "empty"), ("{\"mappings\":\";;;,,,\"}", "empty"),
+        ("{\"mappings\":\"AAAA\"}", "nowhere"), ("{\"mappings\":\"A!\"}", "damaged"), ("{\"mappings\":\"g\"}", "damaged"), ("{\"mappings\":\"AA\"}", "damaged"), ("{\"mappings\":\"AAAAAA\"}", "damaged"), ("{\"mappings\":\"D\"}", "damaged"),
+        ("{\"mappings\":\"ggggggggggggggggB\"}", "damaged"), ("{\"mappings\":\"AggggggC\"}", "damaged"), ("{\"sources\":[null,5],\"mappings\":\"AAAA\"}", ":1:1 "), ("{\"sources\":7,\"mappings\":\"AAAA\"}", "damaged"),
+        ("{\"sources\":[\"a\"],\"names\":[\"b\"],\"sourcesContent\":7,\"mappings\":\"AAAAC\"}", "a:1:1 "), ("{\"sources\":[\"a\"],\"ignoreList\":[-1,9,\"x\",{}],\"mappings\":\"AAAA\"}", "a:1:1 "), ("{\"sections\":[{\"offset\":{\"line\":0,\"column\":0},\"map\":{\"sections\":[]}}]}", "damaged"),
+        ("{\"sections\":[{\"offset\":{\"line\":-1},\"map\":{\"mappings\":\"AAAA\"}}]}", "damaged"), ("{\"sections\":[]}", "empty"), ("{\"sections\":[7]}", "damaged")
+    ] {
+        let got = place_in("x()", map, "x")
+        if !got.contains(why) { let _ = dbg("$map: $got") }
+        assert got.contains(why)
+    }
+    // Everything that can be wrong with the package around it.
+    let good: Vec<u8> = Vec.filled(32, 0)
+    good.push_bytes(packed_map(SMALL, SMALL_MAP))
+    assert make_map(good.clone(), 1).len() > 500
+    for n in [0u64, 1, 31, 32, 40, 60, 62, 63, 70, 80, 500, good.len() - 1] { assert make_map(good.view_range(0, n).to_vec(), 1).len() < 200 }
+    for i in 32..good.len() {
+        if i > 100 && i % 7 != 0 { continue }
+        for wrong in [255u8, 0, '"', 'A'] {
+            let other = good.clone()
+            other[i] = wrong
+            assert make_map(other, 1).len() >= HEAD
+        }
+    }
+    // Brackets without an end, and names inside of names.
+    for script in ["(".repeat(100_000), "${"{".repeat(100_000)}", "`$${".repeat(50_000), "()=>".repeat(100_000), "a={a:".repeat(20_000), "class A{x=".repeat(20_000), "function ".repeat(50_000), "'\\", "/", "`", "/*", "`\\", "?.", "é€("] { let _ = scan(script) }
+}

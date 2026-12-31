@@ -833,12 +833,12 @@ priv fn Code.add_map(mut c: Code, map: std.json.Cursor, number: u64, sources: Ve
     for k in first..sources.len() {
         if sources[k].map != number { break }
         let text = ""
-        if more {
-            if list.next_elem()? is .Some(e) {
-                let s: Option<str> = try e.as_str()
-                text = s ?? ""
-            } else { more = false }
-        }
+        // Without the code, the names of the files still help.
+        let next: Option<Option<std.json.Cursor>> = if more { try list.next_elem() } else { .None }
+        if (next ?? .None) is .Some(e) {
+            let s: Option<str> = try e.as_str()
+            text = s ?? ""
+        } else { more = false }
         c.add_text(text, k, sources[k])
     }
 }
