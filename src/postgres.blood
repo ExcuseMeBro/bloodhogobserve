@@ -77,7 +77,8 @@ pub struct EventRow {
     pub uuid: str
     pub event: str
     pub distinct_id: str
-    pub person_id: u32
+    /// Nothing for an event without a person.
+    pub person_id: Option<u32>
     pub timestamp: i64
     pub properties: str
     pub received_at: i64
@@ -111,7 +112,7 @@ pub fn push_copy_row(mut out: std.bytes.Bytes, row: EventRow) {
     out.push_byte('\t')
     push_copy_text(mut out, row.distinct_id)
     out.push_byte('\t')
-    out.push_u64(row.person_id.to_u64())
+    if row.person_id is .Some(n) { out.push_u64(n.to_u64()) } else { out.push_str("\\N") }
     out.push_byte('\t')
     push_copy_text(mut out, iso(row.timestamp))
     out.push_byte('\t')
@@ -156,7 +157,7 @@ priv fn event_row(t: Hot, r: u64, received_at: i64, mut keys: Vec<str>) -> Event
         uuid: std.bytes.Bytes.into_str_lossy(move uuid)
         event: entry_text(t.cols[COL_EVENT].dict.entry(event_code))
         distinct_id: entry_text(t.cols[COL_PERSON].dict.entry(person_code))
-        person_id: if person_code == 0 { 0 } else { t.cols[COL_PERSON].numbers[person_code - 1] }
+        person_id: if person_code == 0 { .None } else { .Some(t.cols[COL_PERSON].numbers[person_code - 1]) }
         timestamp: t.ts[r]
         properties: pg_safe_json(properties_of(t, r, mut keys))
         received_at
@@ -300,7 +301,7 @@ pub fn read_log_batch(fd: std.os.Fd, seed: u64, shard: u64, gen: u64, cursor: Lo
 /// Makes the tables that aren't there. The workers start together, so the first one makes them and the others wait for
 /// it. Somebody without the right to make tables can use tables that somebody else made. The numbers of people only mean
 /// something within one Bloodstat, so a second one can't have its copy in the same place.
-priv fn set_up_postgres(mut c: pg.Conn, seed: u64) needs { std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+priv fn set_up_postgres(mut c: pg.Conn, seed: u64) needs { People, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     let bytes: Vec<u8> = []
     bytes.push_u64_le(seed)
     let me = std.enc.hex_str(std.hash.blake3(bytes)[0..8])
@@ -308,15 +309,30 @@ priv fn set_up_postgres(mut c: pg.Conn, seed: u64) needs { std.sys.Net, std.sys.
         let _ = c.simple_query("SET LOCAL statement_timeout = ${PATIENCE_MS}; SELECT pg_advisory_xact_lock(7266683003)")?
         let _ = c.simple_query(TABLES.replace("THIS_BLOODSTAT", me))?
     })?
+    // A folder that was put back from a backup gives numbers to new people that others have in Postgres already. So the
+    // newest person there has to be the same one here. One with a letter that Postgres couldn't keep says nothing.
+    let last = c.simple_query("SELECT person_id, distinct_id FROM bloodstat_events WHERE person_id IS NOT NULL AND strpos(distinct_id, U&'\\FFFD') = 0 ORDER BY person_id DESC LIMIT 1")?
+    if last.len() == 0 { return }
+    for row in last[0].rows {
+        let .Some(text) = row[0].clone() else { return }
+        let .Some(id) = row[1].clone() else { return }
+        let number = std.num.parse_u64(std.text.from_utf8_lossy(text)) ?? return
+        let known: Option<u32> = People.find(std.hash.wyhash(id, seed))
+        if !same_person(known, number) { fail pg.Error.Config("this folder is older than the copy, as when a backup was put back. Use an empty database, or drop the tables that begin with bloodstat_") }
+    }
 }
+
+/// Whether the newest person in Postgres is who this folder thinks it is.
+pub fn same_person(known: Option<u32>, number: u64) -> bool { if known is .Some(n) { n.to_u64() == number } else { false } }
 
 /// Bloodstat tells events apart by their id, their name and who did it, as PostHog does. So does the index, which has
 /// a number for the last two, because a text can be too long for an index.
 const TABLES: str = r#"DO $$ BEGIN
 IF to_regclass('bloodstat_events') IS NULL THEN
-    CREATE TABLE bloodstat_events (uuid uuid not null, event text not null, distinct_id text not null, person_id bigint not null, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null);
+    CREATE TABLE bloodstat_events (uuid uuid not null, event text not null, distinct_id text not null, person_id bigint, timestamp timestamptz not null, properties jsonb not null, received_at timestamptz not null);
     CREATE UNIQUE INDEX bloodstat_events_once ON bloodstat_events (uuid, hashtextextended(event, 0), hashtextextended(distinct_id, 0));
     CREATE INDEX bloodstat_events_timestamp ON bloodstat_events (timestamp);
+    CREATE INDEX bloodstat_events_person ON bloodstat_events (person_id);
 END IF;
 IF to_regclass('bloodstat_merges') IS NULL THEN CREATE TABLE bloodstat_merges (person_id bigint primary key, belongs_to bigint not null); END IF;
 IF to_regclass('bloodstat_things') IS NULL THEN CREATE TABLE bloodstat_things (kind text, id text, body jsonb not null, changed_at timestamptz not null, primary key (kind, id)); END IF;
@@ -365,7 +381,7 @@ layer Patience(stop: std.sync.Atomic<bool>): std.sys.Poll needs { std.sys.Poll }
 /// What is wrong, for the person who runs this. The password is in none of these.
 pub fn pg_trouble(e: pg.Error) -> str {
     match e {
-        .Server(s) => if s.code == TOO_LONG { "it took longer than ${PATIENCE_MS / 1000} seconds, because the line or Postgres is slow" } else { s.message.clone() }
+        .Server(s) => if s.code == TOO_LONG { "a statement took longer than ${PATIENCE_MS / 1000} seconds. The line or Postgres is slow, or something holds a table" } else { s.message.clone() }
         .Config(s) => s.clone()
         .Io(s) => if s.contains("DnsError.NotFound") { "there is no server with that name" } else { s.clone() }
         .Protocol(s) => s.clone()
@@ -480,17 +496,15 @@ priv fn copy_state(mut c: pg.Conn, dir: str, mut sent: Sent) -> bool needs { Des
     true
 }
 
-const MERGES_AT_ONCE: u64 = 50_000
-
 /// An event has the number of its `distinct_id`. This says which of those numbers are the same person, now that they
 /// logged in. A row changes when that person turns out to be yet another one.
-priv fn copy_merges(mut c: pg.Conn, mut sent: Sent) -> bool needs { People, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
+priv fn copy_merges(mut c: pg.Conn, mut sent: Sent, size: u64) -> bool needs { People, std.sys.Clock, std.sys.Net, std.sys.Poll, tls.Tls } fails { pg.Error } {
     if now_ms() - sent.merges_at < 1000 { return false }
     sent.merges_at = now_ms()
     let .Some(all) = People.settled() else { return false }
     let rows = std.bytes.Bytes.new()
     let (n, to): (u64, u64) = (0, 0)
-    while to < all.len() && n < MERGES_AT_ONCE {
+    while to < all.len() && rows.len() < size {
         if to >= sent.merges.len() || sent.merges[to] != all[to] {
             rows.push_u64(all[to].0.to_u64())
             rows.push_byte('\t')
@@ -522,18 +536,31 @@ pub fn middle_row(p: [u8], from: u64, to: u64) -> u64 {
     if first < to - 1 { first + 1 } else { from }
 }
 
+/// The rows in pieces of about this size, the last one first. One request can be much larger than what a slow line can take.
+pub fn pieces(p: [u8], most: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while from < p.len() {
+        let to = if p.len() - from <= most { p.len() } else { std.num.min(std.bytes.find_byte(p, from + most, p.len(), '\n') + 1, p.len()) }
+        out.push((from, to))
+        from = to
+    }
+    out.reverse()
+    out
+}
+
 /// One bad row can't hold back the others. A batch with a data error is split in halves until the bad rows are alone,
-/// so one bad row among n costs about 2 log n tries, and not n. A batch that takes too long is split as well.
-priv fn send_rows(mut c: pg.Conn, dir: str, part: u64, payload: [u8]) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
-    let todo: Vec<(u64, u64)> = [(0, payload.len())]
+/// so one bad row among n costs about 2 log n tries, and not n.
+priv fn send_rows(mut c: pg.Conn, dir: str, part: u64, payload: [u8], most: u64) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio, tls.Tls } fails { pg.Error, std.sys.IoError } {
+    let todo = pieces(payload, most)
     let rejected: u64 = 0
     let (why, place) = ("", "")
     while todo.len() > 0 {
         let (from, to) = todo.pop() ?? break
         let sent: Result<u64, pg.Error> = try send_batch(mut c, payload[from..to])
         let .Err(e) = sent else { continue }
+        if !pg_data_error(e) { fail e }
         let m = middle_row(payload, from, to)
-        if !pg_data_error(e) && (m == from || !(e is .Server(s) && s.code == TOO_LONG)) { fail e }
         if m == from {
             place = append_rejected(dir, part, payload[from..to], e)?
             rejected += 1
@@ -576,7 +603,7 @@ priv fn copy_log(mut c: pg.Conn, dir: str, part: u64, file: LogFile, mut size_no
     let batch = read_log_batch(fd, Store.seed(), file.shard, file.gen, cursor, end, COPY_AT_ONCE, size_now)?
     if batch.records > 0 {
         let began = now_ms()
-        if batch.rows.len() > 0 { send_rows(mut c, dir, part, batch.rows)? }
+        if batch.rows.len() > 0 { send_rows(mut c, dir, part, batch.rows, size_now * 2)? }
         let took = now_ms() - began
         if took > 10_000 { size_now = std.num.max(size_now / 2, COPY_BYTES_LEAST) } else if took < 1000 { size_now = std.num.min(size_now * 2, COPY_BYTES) }
         save_cursor(cursor_path, batch.next)?
@@ -661,7 +688,7 @@ priv fn copy_along(stop: std.sync.Atomic<bool>, worries: std.sync.Mutex<Worries>
         let busy = copy_logs(mut conn, dir, part, parts, mut pace.size)?
         if part == 0 {
             if copy_state(mut conn, dir, mut sent)? { busy = true }
-            if copy_merges(mut conn, mut sent)? { busy = true }
+            if copy_merges(mut conn, mut sent, pace.size)? { busy = true }
         }
         // Only now is it sure that it works.
         if !fine { tell(worries, dir, part, "") }
@@ -704,9 +731,9 @@ pub fn copy_import(stop: std.sync.Atomic<bool>, dir: str, url: str) needs { Stor
             defer conn.close()
             set_up_postgres(mut conn, Store.seed())?
             let sent = Sent {}
-            let size = COPY_BYTES_FIRST
-            while copy_logs(mut conn, dir, 0, 1, mut size)? {}
-            while copy_merges(mut conn, mut sent)? {}
+            let pace = Pace {}
+            while copy_logs(mut conn, dir, 0, 1, mut pace.size)? {}
+            while copy_merges(mut conn, mut sent, pace.size)? {}
         } catch {
             std.sys.IoError { path, kind } => why = "$path: ${std.text.show(kind)}"
             e => why = pg_trouble(e)

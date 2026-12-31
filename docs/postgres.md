@@ -12,7 +12,7 @@ Bloodstat makes the tables, and a new event is there about a second later. With 
 
 - **It starts with what comes in now.** Older events aren't copied, except for the newest ones, which are still in the log.
 - **From a file:** give `bloodstat import` the same address. Otherwise those events can be missing in Postgres.
-- **One database for each Bloodstat.** A second one can't write in the tables of the first. If you start again with an empty folder, first drop the tables that begin with `bloodstat_`.
+- **One database for each Bloodstat.** A second one can't write in the tables of the first. If you start again with an empty folder, or put back a backup, use an empty database or first drop the tables that begin with `bloodstat_`. Bloodstat says so if you forget it.
 
 ## What is in it
 

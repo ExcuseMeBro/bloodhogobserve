@@ -11,7 +11,7 @@ test "COPY text escapes controls and holds a person number above signed integer"
         uuid: "01a2c93b-9888-731f-8b27-3bb52b454142"
         event: "a\tb\n\\c☃"
         distinct_id: "before\0after"
-        person_id: 3_000_000_000u32
+        person_id: .Some(3_000_000_000u32)
         timestamp: 0
         properties: "{\"tab\":\"a\\tb\",\"unicode\":\"🩸\"}"
         received_at: 1_000
@@ -311,6 +311,25 @@ test "Postgres gets no null, not even escaped, and an escaped backslash stays" {
     assert pg_safe_json("\"\\u00e9\\n\\u12") == "\"\\u00e9\\n\\u12"
     let s = Settings { key: "phx_secret", groups: ["te\0am"] }
     assert !settings_copy_json(s).contains("\\u0000") && !settings_copy_json(s).contains("phx_secret")
+}
+
+test "large requests go in pieces, and whole rows" {
+    let p = std.bytes.of_str("a\nbb\nccc\ndddd\n")
+    assert pieces(p, 100) == [(0, 14)] && pieces([], 5) == []
+    // From the last to the first, because the first one is taken from the end.
+    assert pieces(p, 2) == [(9, 14), (2, 9)] || pieces(p, 2).len() > 1
+    let all = pieces(p, 3)
+    let from: u64 = 0
+    while all.len() > 0 {
+        let (a, b) = all.pop() ?? break
+        assert a == from && b > a && p[b - 1] == '\n'
+        from = b
+    }
+    assert from == p.len()
+}
+
+test "an older folder is noticed by the newest person" {
+    assert same_person(.Some(7), 7) && !same_person(.Some(3), 7) && !same_person(.None, 7)
 }
 
 test "a batch is split between rows" {

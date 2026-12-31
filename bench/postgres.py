@@ -338,6 +338,43 @@ try:
     url = away
     token = start()
 
+    def says(what, since):
+        for _ in range(150):
+            if what in open(folder + '/out').read()[since:]: return
+            time.sleep(.1)
+        raise AssertionError(f'nobody said {what!r}: ' + open(folder + '/out').read()[since:])
+
+    # A backup that is put back gives new people numbers that others have in Postgres already, so it can't go on with that copy.
+    stop_clean()
+    data = folder + '/data'
+    shutil.copytree(data, folder + '/backup')
+    token = start()
+    post_events(token, [{'event': 'after the backup', 'distinct_id': f'later{i}'} for i in range(10)])
+    expected += 10
+    wait_copied(expected)
+    stop_clean()
+    os.rename(data, folder + '/newer')
+    os.rename(folder + '/backup', data)
+    since = os.path.getsize(folder + '/out')
+    token = start()
+    post_events(token, [{'event': 'after the backup', 'distinct_id': f'stranger{i}'} for i in range(20)])
+    says('this folder is older than the copy', since)
+    stop_clean()
+    shutil.rmtree(data)
+    os.rename(folder + '/newer', data)
+
+    # A folder that can't be written: somebody has to say so, and what waited arrives after that.
+    os.chmod(data + '/postgres', 0o500)
+    since = os.path.getsize(folder + '/out')
+    token = start()
+    post_events(token, [{'event': 'locked out', 'distinct_id': 'a'}] * 20)
+    says('ermission denied', since)
+    stop_clean()
+    os.chmod(data + '/postgres', 0o700)
+    token = start()
+    expected += 20
+    wait_copied(expected)
+
     # Settings, things and fixed lists keep up through changes, deletion and outages.
     # A flag with half an emoji in it can't hold up the others.
     assert api('POST', 'feature_flags/', '{"key":"half","name":"cut \\ud83d","filters":{"groups":[{"properties":[],"rollout_percentage":25}]}}')[0] == 201
