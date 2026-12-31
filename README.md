@@ -53,7 +53,7 @@ This opens a made-up shop for vampire hunters, with 300,000 events to look aroun
 
 It runs on Macs with Apple silicon and macOS 15, and on Linux with glibc 2.34, such as Ubuntu 22.04 and Debian 12, or newer. For a real website, follow the [server guide](docs/server.md). There is a [Dockerfile](Dockerfile) too.
 
-> **Bloodstat is new.** Version 0.3.0 came out on 31 December 2026, and Blood itself is still in early development. Nobody from outside has checked its security yet. Let it count next to what you have for a while, and keep secrets out of your events.
+> **Bloodstat is new.** Version 0.3.1 came out on 31 December 2026, and Blood itself is still in early development. Nobody from outside has checked its security yet. Let it count next to what you have for a while, and keep secrets out of your events.
 
 ## Switch from PostHog by changing 2 lines
 

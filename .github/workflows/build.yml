@@ -27,14 +27,19 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install Blood, and a compiler for it
         run: |
-          curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version "$BLOOD_VERSION"
+          # The installer of this very version, which checks what it downloads.
+          curl -fsSLo "$RUNNER_TEMP/install-blood.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install-blood.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
           if [ "$RUNNER_OS" = Linux ]; then
             sudo apt-get update -q && sudo apt-get install -yq --no-install-recommends clang-18 lld-18 llvm-18
-            echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"; echo BLOOD_CC=/usr/lib/llvm-18/bin/clang >> "$GITHUB_ENV"
+            # Blood asks the linker for a format that only glibc 2.36 and newer can start. Without it, older systems can too.
+            printf '%s\n' '#!/bin/bash' 'for a do shift; [ "$a" = "-Wl,-z,pack-relative-relocs" ] || set -- "$@" "$a"; done' 'exec /usr/lib/llvm-18/bin/clang "$@"' | sudo tee /usr/lib/llvm-18/bin/clang-older > /dev/null
+            sudo chmod +x /usr/lib/llvm-18/bin/clang-older
+            echo /usr/lib/llvm-18/bin >> "$GITHUB_PATH"; echo BLOOD_CC=/usr/lib/llvm-18/bin/clang-older >> "$GITHUB_ENV"
           else
             brew install -q llvm lld; echo "BLOOD_CC=$(brew --prefix llvm)/bin/clang" >> "$GITHUB_ENV"
           fi
@@ -49,6 +54,9 @@ jobs:
           cp bloodstat LICENSE THIRD-PARTY-NOTICES.md "dist/bloodstat-${{ matrix.name }}/"
           tar czf "dist/bloodstat-${{ matrix.name }}.tar.gz" -C dist "bloodstat-${{ matrix.name }}"
           ls -l bloodstat dist
+      - name: See that it starts on an older Linux
+        if: runner.os == 'Linux'
+        run: docker run --rm -v "$PWD:/b:ro" ubuntu:22.04 /b/bloodstat --version
       - name: Try it
         run: sh bench/try.sh ./bloodstat && python3 bench/copies.py ./bloodstat && python3 bench/odd.py ./bloodstat && python3 bench/crash.py ./bloodstat 4
       - name: Let PostHog's own SDKs do everything in the table of the README
@@ -57,7 +65,7 @@ jobs:
       - name: Compare flags, experiments, funnels, retention and the costs of AI with PostHog's own code and plain Python
         if: matrix.name == 'linux-x64'
         run: pip install -q --break-system-packages numpy && node bench/flags.mjs ./bloodstat && node bench/costs.mjs ./bloodstat && python3 bench/chances.py ./bloodstat && python3 bench/insights.py ./bloodstat && python3 bench/mistakes.py ./bloodstat
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "bloodstat-${{ matrix.name }}", path: dist/*.tar.gz }
 
   postgres:
@@ -99,7 +107,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions: { contents: write }
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { path: dist, merge-multiple: true }
       - run: cd dist && sha256sum *.tar.gz | tee SHA256SUMS
       - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}" }
