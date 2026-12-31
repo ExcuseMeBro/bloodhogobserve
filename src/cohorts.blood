@@ -12,6 +12,7 @@ pub fn cohort_sql(f: Fields, s: Settings, id: u64, inside: u64, depth: u64) -> R
     let conditions = list_of(group.raw("values")).len()
     if query.text("query").len() > 0 {
         if conditions > 0 { return .Err("A cohort has a query or filters, and not both.") }
+        if says(query, "limit") || says(query, "offset") { return .Err(LIMIT_IN_SQL) }
         let parsed = try parse_sql(query.text("query"))
         return match parsed {
             .Ok(q) => if q.items.len() == 1 { .Ok("person_id IN (${query.text("query").trim()})") } else { .Err("The question of a cohort has one column: person_id.") }
@@ -19,7 +20,7 @@ pub fn cohort_sql(f: Fields, s: Settings, id: u64, inside: u64, depth: u64) -> R
         }
     }
     if conditions == 0 { return .Err("A cohort needs a condition.") }
-    if depth == 0 && gap_in(filters.raw("properties"), 0) is .Some(why) { return .Err(why.clone()) }
+    if depth == 0 && gap_in(filters.raw("properties"), ["person", "behavioral", "cohort"], 0) is .Some(why) { return .Err(why.clone()) }
     let r = filter_sql(filters.raw("properties"), "person", s, inside, depth)
     if r is .Ok(sql) {
         let tried = try parse_sql("SELECT person_id FROM events WHERE $sql")
@@ -29,18 +30,23 @@ pub fn cohort_sql(f: Fields, s: Settings, id: u64, inside: u64, depth: u64) -> R
 }
 
 /// What is missing in the conditions of a cohort. With a gap in them it would be about everybody.
-priv fn gap_in(raw: str, depth: u64) -> Option<str> {
-    let f = Fields.read(raw) ?? return .Some("A condition has to be a JSON object.")
+priv fn gap_in(raw: str, kinds: Vec<str>, depth: u64) -> Option<str> {
     if depth > 8 { return .Some("These conditions go too deep.") }
-    if f.has("values") {
-        let all = list_of(f.raw("values"))
-        if all.len() == 0 { return .Some("A group of conditions has to have one in it.") }
-        for x in all { if gap_in(x, depth + 1) is .Some(why) { return .Some(why.clone()) } }
-        return .None
-    }
+    let f = Fields.read(raw) ?? return .Some("A condition has to be a JSON object.")
+    if f.has("values") { return gap_in_list(f.raw("values"), kinds, depth) }
     let kind = f.text("type")
-    if !is_one_of(["person", "behavioral", "cohort"], kind) { return .Some("A condition of a cohort has a type: person, behavioral or cohort.") }
-    if kind == "person" && !is_one_of(["is_set", "is_not_set"], f.text("operator")) && values_of(f).len() == 0 { return .Some("The condition about ${f.text("key")} needs a value.") }
+    if !kinds.contains(kind) { return .Some(if kinds.len() == 1 { "A condition on the event has the type event." } else { "A condition of a cohort has a type: person, behavioral or cohort." }) }
+    if kind == "behavioral" {
+        let more = f.raw("event_filters")
+        return if more.len() == 0 || more == "null" || more == "[]" { .None } else if more.starts_with("[") { gap_in_list(more, ["event"], depth) } else { gap_in(more, ["event"], depth + 1) }
+    }
+    if kind == "cohort" || is_one_of(["is_set", "is_not_set"], f.text("operator")) || values_of(f).len() > 0 { .None } else { .Some("The condition about ${f.text("key")} needs a value.") }
+}
+
+priv fn gap_in_list(raw: str, kinds: Vec<str>, depth: u64) -> Option<str> {
+    let all = list_of(raw)
+    if all.len() == 0 { return .Some("A group of conditions has to have one in it.") }
+    for x in all { if gap_in(x, kinds, depth + 1) is .Some(why) { return .Some(why.clone()) } }
     .None
 }
 
@@ -91,7 +97,9 @@ pub fn has_conditions(f: Fields) -> bool { (Fields.read(f.raw("query")) ?? Field
 /// Makes a fixed cohort: of the people that somebody names, or of everybody who fits its conditions now.
 pub fn make_fixed(ask: Ask, sent: Fields) -> http.Response needs { Store, People, Desk, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let named = [plain(x) for x in list_of(sent.raw("_create_static_person_ids"))]
+    if named.len() > 0 && has_conditions(sent) { return wrong_input("Say who is on the list with _create_static_person_ids or with conditions, and not with both.") }
     let who: Vec<str> = if named.len() > 0 { ids_of_people(named, ask.now) } else if has_conditions(sent) { match list_now(sent, Desk.read(), 0, ask.now) { .Ok(x) => x.clone(), .Err(why) => return wrong_input(why) } } else { [] }
+    if named.len() > 0 && who.len() == 0 { return wrong_input("None of these people is here. I need their uuid, as persons/ gives it.") }
     let done: Option<Result<u64, str>> = try change_desk({ mut s => make_thing(mut s, "cohort", sent, ask.now) })
     match done ?? return cant_write() {
         .Ok(id) => {

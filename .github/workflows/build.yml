@@ -50,7 +50,7 @@ jobs:
           tar czf "dist/bloodstat-${{ matrix.name }}.tar.gz" -C dist "bloodstat-${{ matrix.name }}"
           ls -l bloodstat dist
       - name: Try it
-        run: sh bench/try.sh ./bloodstat && python3 bench/odd.py ./bloodstat && python3 bench/crash.py ./bloodstat 4
+        run: sh bench/try.sh ./bloodstat && python3 bench/copies.py ./bloodstat && python3 bench/odd.py ./bloodstat && python3 bench/crash.py ./bloodstat 4
       - name: Let PostHog's own SDKs do everything in the table of the README
         if: matrix.name == 'linux-x64'
         run: npm ci --prefix tools && node bench/parity.mjs ./bloodstat

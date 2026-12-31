@@ -73,7 +73,7 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 - **Less SQL:** there are no joins and no `WITH`.
 - **Fewer kinds of questions.** A `TrendsQuery` splits by one property, a `FunnelsQuery` counts steps in their order, and an `ExperimentQuery` compares funnels and means. None of them can compare with the time before. What Bloodstat can't answer, it refuses with a reason.
 - **No list of test accounts.** `filterTestAccounts` leaves nobody out. Put such conditions in `properties`.
-- **Flags, cohorts, experiments and surveys** keep every field that you send. [What isn't there](flags.md#things-to-know)
+- **Flags, cohorts, experiments and surveys** take the fields of PostHog's API, and refuse a name that isn't one of them. A typing mistake can't turn a flag on for everybody. [What isn't there](flags.md#things-to-know)
 - **Types of groups** get their number when an app first says something about one, so it can be another number than in PostHog.
 - **The costs of AI calls** come from PostHog's price list, but sound and pictures count [at the price of text](ai-costs.md#things-to-know).
 - **No IP addresses.** Bloodstat doesn't note them or look them up. `$ip` and `$geoip_country_code` are only there if your app or an import sends them. `$timezone` says roughly where somebody is.

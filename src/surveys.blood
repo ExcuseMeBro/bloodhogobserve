@@ -3,6 +3,24 @@ namespace bloodstat
 
 const QUESTIONS: [str; 5] = ["open", "link", "rating", "single_choice", "multiple_choice"]
 
+/// What is wrong with the conditions of a survey. posthog-js doesn't say so, and would open it everywhere.
+priv fn wrong_when(f: Fields) -> Option<str> {
+    let odd = unknown_in(f, "url urlMatchType selector seenSurveyWaitPeriodInDays events cancelEvents actions deviceTypes deviceTypesMatchType linkedFlagVariant")
+    if odd.len() > 0 { return .Some("I don't know $odd in the conditions of a survey.") }
+    if wrong_kind(f, [("url", "text"), ("urlMatchType", "text"), ("selector", "text"), ("seenSurveyWaitPeriodInDays", "number"), ("events", "object"), ("cancelEvents", "object"), ("deviceTypes", "list"), ("deviceTypesMatchType", "text"), ("linkedFlagVariant", "text")]) is .Some(why) { return .Some(why.clone()) }
+    for name in ["urlMatchType", "deviceTypesMatchType"] { if !is_one_of(["", "exact", "is_not", "icontains", "not_icontains", "regex", "not_regex"], f.text(name)) { return .Some("$name is exact, is_not, icontains, not_icontains, regex or not_regex.") } }
+    for name in ["events", "cancelEvents"] {
+        let e = Fields.read(f.raw(name)) ?? Fields {}
+        let odd = unknown_in(e, "values repeatedActivation")
+        if odd.len() > 0 || !is_a(e, "values", "list") { return .Some("$name has values in it: a list such as [{\"name\": \"order paid\"}].") }
+        for raw in list_of(e.raw("values")) {
+            let v = Fields.read(raw) ?? Fields {}
+            if v.text("name").len() == 0 || unknown_in(v, "id name propertyFilters").len() > 0 { return .Some("$name has values in it: a list such as [{\"name\": \"order paid\"}].") }
+        }
+    }
+    .None
+}
+
 pub fn check_survey(mut f: Fields, s: Settings, id: u64, sent: Fields) -> Option<str> {
     if f.text("name").len() == 0 { return .Some("A survey needs a name.") }
     if f.text("type").len() == 0 { f.set("type", "\"popover\"") }
@@ -12,6 +30,7 @@ pub fn check_survey(mut f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if (f.num("iteration_count") ?? 0.0) > 0.0 || f.yes("repeat_until_stopped") || (f.num("iteration_frequency_days") ?? 0.0) > 0.0 { return .Some("I can't ask a survey again after some days. Leave out iteration_count, iteration_frequency_days and repeat_until_stopped.") }
     if f.num("response_sampling_limit") is .Some(_) { return .Some("I can't spread the answers over days. Use responses_limit to stop after a number of them.") }
     if list_of((Fields.read((Fields.read(f.raw("conditions")) ?? Fields {}).raw("actions")) ?? Fields {}).raw("values")).len() > 0 { return .Some("There are no actions here. Name the events in conditions.") }
+    if id == 0 || sent.has("conditions") { if wrong_when(Fields.read(f.raw("conditions")) ?? Fields {}) is .Some(why) { return .Some(why.clone()) } }
     for name in ["linked_flag_id", "targeting_flag_id"] {
         if (id == 0 || sent.has(name)) && f.num(name) is .Some(_) && s.find_thing("flag", f.raw(name)) is .None { return .Some("There is no flag ${f.raw(name)}.") }
     }

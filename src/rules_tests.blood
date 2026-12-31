@@ -360,7 +360,7 @@ test "cohorts by what people did, and lists that stay as they are" {
         // The form gives back what it shows, and has no place for the rest.
         let odd = plain((Fields.read(made_by("cohorts", s.key, "{\"name\":\"odd\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{$paid,\"value\":\"performed_event\",\"operator\":\"gte\",\"operator_value\":4,$week}]}}}")) ?? Fields {}).raw("id"))
         let form = body_of(http.call(.Get, "/cohort?id=$odd", signed_in(s.key)))
-        assert form.contains("name=\"d_times\" type=\"number\" min=\"1\" value=\"1\"") && !form.contains("name=\"d_times\" type=\"number\" min=\"1\" value=\"4\"")
+        assert form.contains("name=\"d_times\" type=\"number\" min=\"1\" required value=\"1\"") && !form.contains("name=\"d_times\" type=\"number\" min=\"1\" required value=\"4\"")
     }
 }
 
@@ -460,5 +460,144 @@ test "what isn't sent stays, and nothing is for everybody by accident" {
         // A condition of a cohort with a gap in it would be about everybody.
         for (rule, why) in [("{}", "has a type"), ("{\"type\":\"OR\",\"values\":[]}", "has to have one in it"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\"}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_not\",\"value\":[]}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"value\":null}", "plan needs a value"), ("5", "a JSON object")] { assert says_no("cohorts", s.key, "{\"name\":\"gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},$rule]}}}", why) }
         assert made_by("cohorts", s.key, "{\"name\":\"no gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"OR\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\",\"value\":\"\"}]}]}}}").contains("\"name\":\"no gap\"")
+    }
+}
+
+test "a mistake in a name is refused, and not left out" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let me = "Authorization: Bearer ${s.key}\r\n"
+        let api = "/api/projects/1"
+        assert made_by("feature_flags", s.key, "{\"key\":\"on\",\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}}").contains("\"id\":1,")
+        assert made_by("feature_flags", s.key, "{\"key\":\"two\",\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}],\"multivariate\":{\"variants\":[{\"key\":\"control\",\"rollout_percentage\":50},{\"key\":\"test\",\"rollout_percentage\":50}]}}}").contains("\"id\":2,")
+        let before = [x.0.json.clone() for x in s_flags()]
+        // Flags, when they are made and when they change.
+        for (body, why) in [
+            ("\"groups\":[{\"rollout_percentage\":10}]", "I don't know groups"),
+            ("\"rollout\":10", "I don't know rollout"),
+            ("\"enabled\":false", "I don't know enabled"),
+            ("\"status\":\"INACTIVE\"", "Change active"),
+            ("\"rollout_percentage\":10,\"filters\":{}", "Say the share"),
+            ("\"rollout_percentage\":10,\"filters\":{\"payloads\":{}}", "Say the share"),
+            ("\"rollout_percentage\":10,\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}", "Say the share"),
+            ("\"rollout_percentage\":\"ten\"", "has to be a number"),
+            ("\"deleted\":\"yes\"", "deleted has to be true or false"),
+            ("\"active\":[]", "active has to be true or false"),
+            ("\"filters\":null", "filters has to be"),
+            ("\"id\":7,\"groups\":[{\"rollout_percentage\":10}]", "I don't know groups")
+        ] {
+            assert says_no("feature_flags", s.key, "{\"key\":\"x\",$body}", why)
+            let r = http.call(.Patch, "$api/feature_flags/1/", me, "{$body}")
+            if r.status != 400 { let _ = dbg("$body: ${body_of(r)}") }
+            assert r.status == 400 && body_of(r).contains(why)
+        }
+        // An experiment, for a new flag and for one that is here already.
+        for (body, why) in [
+            ("\"feature_flag\":{\"filters\":{\"rollout_percentage\":10}}", "I don't know rollout_percentage"),
+            ("\"feature_flag\":{\"filters\":{\"group\":[{\"rollout_percentage\":10}]}}", "I don't know group"),
+            ("\"feature_flag\":{\"filters\":{\"groups\":[{\"rollout_percentages\":10}]}}", "I don't know rollout_percentages"),
+            ("\"feature_flag\":{\"groups\":[{\"rollout_percentage\":10}],\"filters\":{\"groups\":[{\"rollout_percentage\":100}]}}", "I don't know groups"),
+            ("\"feature_flag\":{\"filters\":{\"groups\":[]}}", "how many percent"),
+            ("\"feature_flag\":{\"filters\":{\"groups\":[{\"properties\":[]}]}}", "how many percent"),
+            ("\"feature_flag\":{\"filters\":{\"groups\":[{\"rollout_percentage\":\"ten\"}]}}", "how many percent"),
+            ("\"feature_flag\":{\"rollout_percentage\":10}", "I don't know rollout_percentage"),
+            ("\"feature_flag\":{\"active\":false}", "I don't know active"),
+            ("\"feature_flag\":{\"filters\":{\"multivariate\":{\"variant\":[]}}}", "multivariate has variants"),
+            ("\"feature_flag\":5", "feature_flag has to be"),
+            ("\"parameters\":{\"rollout_percent\":10}", "I don't know rollout_percent"),
+            ("\"parameters\":{\"rollout_percentage\":\"ten\"}", "rollout_percentage has to be a number"),
+            ("\"parameters\":{\"feature_flag_variants\":{}}", "has to be a list"),
+            ("\"rollout_percentage\":10", "I don't know rollout_percentage"),
+            ("\"metrics\":{\"metric_type\":\"mean\"}", "metrics has to be a list"),
+            ("\"stats_config\":{\"baseline\":\"test\"}", "I don't know baseline"),
+            ("\"stats_config\":{\"bayesian\":{\"ci\":0.9}}", "I don't know ci"),
+            ("\"filters\":{\"events\":[{\"id\":\"paid\"}]}", "the oldest form"),
+            ("\"start_date\":\"soon\"", "as a time"),
+            ("\"start_date\":\"2026-12-31T10:00:00Z\",\"end_date\":\"2026-12-30T10:00:00Z\"", "ends after its start"),
+            ("\"status\":\"running\"", "Start it with launch/")
+        ] { for key in ["new", "two"] { assert says_no("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"$key\",$body}", why) } }
+        for (body, why) in [
+            ("\"is_static\":true,\"_create_static_person_ids\":\"u1\"", "has to be a list"),
+            ("\"is_static\":true,\"person_ids\":[\"u1\"]", "I don't know person_ids"),
+            ("\"is_static\":true,\"_create_static_person_ids\":[\"u1\"]", "None of these people"),
+            ("\"is_static\":\"maybe\"", "is_static has to be true or false"),
+            ("\"is_static\":true,\"filters\":{\"property\":{\"type\":\"AND\",\"values\":[]}}", "I don't know property"),
+            ("\"is_static\":true,\"filters\":{\"properties\":[{\"key\":\"a\",\"value\":\"b\"}]}", "a list of conditions"),
+            ("\"is_static\":true,\"filters\":{\"properties\":{\"type\":\"AND\",\"value\":[]}}", "a list of conditions"),
+            ("\"is_static\":true,\"query\":{\"kind\":\"ActorsQuery\"}", "a HogQLQuery"),
+            ("\"static\":true,\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"person\",\"key\":\"a\",\"operator\":\"is_set\"}]}}", "I don't know static"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"OR\",\"values\":[{\"type\":\"person\",\"key\":\"a\",\"operator\":\"is_set\"}],\"negate\":true}]}}", "I don't know negate"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":[{}]}]}}", "the type event"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":[{\"type\":\"event\",\"key\":\"big\"}]}]}}", "big needs a value"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":[{\"type\":\"event\",\"key\":\"big\",\"value\":[]}]}]}}", "big needs a value"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":[{\"type\":\"person\",\"key\":\"big\",\"value\":\"x\"}]}]}}", "the type event"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":{\"type\":\"AND\",\"values\":[]}}]}}", "has to have one in it"),
+            ("\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT person_id FROM events\",\"limit\":5}", "LIMIT")
+        ] { assert says_no("cohorts", s.key, "{\"name\":\"C\",$body}", why) }
+        for (body, why) in [
+            ("\"conditions\":{\"urls\":\"/pricing\"}", "I don't know urls"),
+            ("\"conditions\":{\"url\":\"/a\",\"urlMatchType\":\"contains\"}", "urlMatchType is exact"),
+            ("\"conditions\":{\"events\":{\"value\":[{\"name\":\"paid\"}]}}", "events has values"),
+            ("\"conditions\":{\"events\":{\"values\":[\"paid\"]}}", "events has values"),
+            ("\"conditions\":\"/pricing\"", "conditions has to be"),
+            ("\"url\":\"/pricing\"", "I don't know url"),
+            ("\"linked_flag\":1", "linked_flag has to be"),
+            ("\"linked_flag_key\":\"on\"", "I don't know linked_flag_key"),
+            ("\"responses_limit\":\"many\"", "responses_limit has to be a number"),
+            ("\"start_date\":\"today\"", "as a time")
+        ] { assert says_no("surveys", s.key, "{\"name\":\"S\",\"questions\":[{\"type\":\"open\",\"question\":\"Why?\"}],$body}", why) }
+        assert [x.0.json.clone() for x in s_flags()] == before && ["experiment", "cohort", "survey"].all({ k => Desk.read().of_kind(k).len() == 0 })
+        assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event FROM events\",\"limit\":5}}")).contains("Put LIMIT")
+
+        // What an API gave can have newer names, and some programs write true as text.
+        assert http.call(.Patch, "$api/feature_flags/1/", me, "{\"id\":1,\"newer\":5,\"rollout_percentage\":100,\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]},\"active\":\"false\"}").status == 200 && http.call(.Patch, "$api/feature_flags/1/", me, "{\"description\":\"The way in\",\"tags\":[\"home\"]}").status == 200 && !flags_of(s.token, "\"distinct_id\":\"ada\"", "").has("on")
+        assert made_by("cohorts", s.key, "{\"name\":\"Empty\",\"is_static\":\"true\"}").contains("\"is_static\":true") && made_by("cohorts", s.key, "{\"id\":9,\"name\":\"Copy\",\"is_static\":true,\"newer\":1,\"query\":{\"kind\":\"ActorsQuery\"}}").contains("\"count\":0,")
+        // Nobody gets this flag, and its experiment says so.
+        assert http.call(.Patch, "$api/feature_flags/2/", me, "{\"filters\":{\"groups\":[]}}").status == 200 && made_by("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"two\"}").contains("\"rollout_percentage\":0,")
+
+        // An agent can make a mistake too.
+        for (args, why) in [("\"percentage\":10", "I don't know percentage"), ("\"share\":\"10\"", "share has to be a number"), ("\"share\":10,\"filters\":{\"groups\":[{\"properties\":[]}]}", "not with both"), ("\"variants\":[{\"key\":\"a\",\"share\":90}]", "a list of names"), ("\"share\":110", "from 0 to 100"), ("\"on\":\"off\"", "on has to be true or false")] {
+            let said = body_of(http.call(.Post, "/mcp", me, "{\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"set_flag\",\"arguments\":{\"key\":\"agent\",$args}}}"))
+            if !said.contains(why) { let _ = dbg("$args: $said") }
+            assert said.contains(why) && said.contains("\"isError\":true")
+        }
+        assert s_flags().len() == 2
+    }
+}
+
+priv fn s_flags() -> Vec<(Thing, Fields)> needs { Desk } { Desk.read().of_kind("flag") }
+
+test "a form with something missing in it isn't saved, and keeps what somebody typed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d"), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
+        let s = Desk.read()
+        let me = signed_in(s.key)
+        assert made_by("feature_flags", s.key, "{\"key\":\"few\",\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":5}]}}").contains("\"id\":1,")
+        let flag = "do=save&id=1&plain=1&key=few&name=&cohort=&payload="
+        let person = "&t_key=plan&t_op=exact&t_val=pro"
+        let deed = "do=save&id=&plain=1&name=C&every=all"
+        let trial = "do=save&name=E&key=e&v_key=control&v_share=50&v_key=test&v_share=50"
+        let survey = "do=save&id=&name=S&url=&flag=&q_text=Why%3F&q_kind=open&q_more=&q_id="
+        for (path, body, why, stays) in [
+            ("/flag", "$flag&share=", "how many percent", ""), ("/flag", "$flag&share=ten", "how many percent", "value=\"ten\""), ("/flag", "$flag&share=150", "from 0 to 100", "value=\"150\""), ("/flag", "$flag&share=5&t_key=&t_op=exact&t_val=pro", "Say which property “pro” is about", "value=\"pro\""), ("/flag", "$flag&share=5&t_key=plan&t_op=icontains&t_val=+", "Say what plan should be", "value=\"plan\"")
+            ("/flag", "$flag&share=5&t_key=&t_op=is_set&t_val=", "Say which property that is about", "value=\"is_set\" selected"), ("/flag", "$flag&share=5&v_key=&v_share=40&v_payload=", "Give every variant a name", ""), ("/flag", "$flag&share=5&v_key=a&v_share=&v_payload=", "how many percent get a", "value=\"a\""), ("/flag", "$flag&share=5&t_key=age&t_op=gt&t_val=old", "gt needs a number", "value=\"old\"")
+            ("/cohort", "$deed$person&d_did=no&d_event=&d_times=1&d_days=30&d_was=", "Say which event", "value=\"no\" selected"), ("/cohort", "$deed$person&d_did=yes&d_event=&d_times=4&d_days=30&d_was=", "Say which event", "value=\"4\""), ("/cohort", "$deed&d_did=yes&d_event=paid&d_times=&d_days=30&d_was=", "how many times they did paid", "value=\"paid\""), ("/cohort", "$deed&d_did=yes&d_event=paid&d_times=1&d_days=9999&d_was=", "from 1 to 3650", "value=\"9999\"")
+            ("/cohort", "$deed&d_did=yes&d_event=paid&d_times=2&d_days=7&d_was=&t_key=&t_op=exact&t_val=pro", "Say which property “pro” is about", "value=\"pro\"")
+            ("/experiment", "$trial&v_key=&v_share=20&g_event=paid&g_how=did&g_of=", "Give the variant with 20% a name", "value=\"20\""), ("/experiment", "do=save&name=E&key=e&v_key=a&v_share=100&v_key=b&v_share=&g_event=paid&g_how=did&g_of=", "how many percent get b", "value=\"b\""), ("/experiment", "do=save&name=E&key=e&v_key=&v_share=&g_event=paid&g_how=did&g_of=", "Say which variants there are", "")
+            ("/experiment", "$trial&g_event=paid&g_how=did&g_of=amount", "Choose “the sum of”", "value=\"amount\""), ("/experiment", "$trial&g_event=paid&g_how=did&g_of=&g_event=&g_how=sum&g_of=amount", "Say which event", "value=\"amount\"")
+            ("/survey", "$survey&q_text=&q_kind=single_choice&q_more=A%2C+B&q_id=", "Question 2 is empty", "value=\"A, B\""), ("/survey", survey.replace("&flag=&", "&flag=none&"), "There is no flag none", ""), ("/survey", survey.replace("&q_more=&", "&q_more=Yes%2C+No&"), "Question 1 has choices", "value=\"Yes, No\"")
+        ] {
+            let r = http.call(.Post, path, me, body)
+            let html = body_of(r)
+            if r.status != 400 || !html.contains(why) || !html.contains(stays) { let _ = dbg("$body: ${r.status} ${if html.contains("class=\"wrong\"") { html.split("class=\"wrong\">")[1].split("</p>")[0].clone() } else { "" }}") }
+            assert r.status == 400 && html.contains(why) && html.contains(stays)
+        }
+        assert s_flags()[0].1.raw("filters").contains("\"rollout_percentage\":5") && Desk.read().of_kind("cohort").len() == 0 && Desk.read().of_kind("experiment").len() == 0
+        // Emptying the event of a row, or the words of a question, takes it out.
+        assert http.call(.Post, "/cohort", me, "$deed$person&d_did=no&d_event=paid&d_times=1&d_days=7&d_was=").status == 303
+        let id = Desk.read().of_kind("cohort")[0].0.id
+        assert http.call(.Post, "/cohort", me, "do=save&id=$id&plain=1&name=C&every=all$person&d_did=no&d_event=&d_times=1&d_days=7&d_was=paid").status == 303 && !Desk.read().of_kind("cohort")[0].1.raw("filters").contains("paid")
+        assert http.call(.Post, "/flag", me, "$flag&share=7$person&t_key=&t_op=exact&t_val=&v_key=&v_share=&v_payload=").status == 303 && s_flags()[0].1.raw("filters").contains("\"value\":[\"pro\"]}],\"rollout_percentage\":7")
     }
 }

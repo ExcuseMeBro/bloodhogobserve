@@ -18,6 +18,8 @@ pub fn check_experiment(f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if list_of(f.raw("saved_metrics_ids")).len() > 0 || list_of(f.raw("saved_metrics")).len() > 0 { return .Some("There are no shared metrics here. Put them in metrics.") }
     if f.text("type") == "web" { return .Some("I can't change a website by itself. Do it in your code, with the flag.") }
     if f.yes("only_count_matured_users") { return .Some("Everybody who saw a variant counts, also if their time isn't over yet. Leave out only_count_matured_users.") }
+    if says(sent, "filters") || says(sent, "secondary_metrics") { return .Some("This experiment has its goals in the oldest form. Put them in metrics.") }
+    if f.text("start_date").len() > 0 && f.text("end_date").len() > 0 && (parse_time(f.text("end_date")) ?? 0) < (parse_time(f.text("start_date")) ?? 0) { return .Some("An experiment ends after its start.") }
     if says(Fields.read(f.raw("parameters")) ?? Fields {}, "custom_exposure_filter") { return .Some("Say in exposure_criteria which event counts, and not in custom_exposure_filter.") }
     if says(f, "feature_flag_rule_id") { return .Some("A flag has conditions here, and no rules. Leave out feature_flag_rule_id.") }
     let stats = Fields.read(f.raw("stats_config")) ?? Fields {}
@@ -25,6 +27,14 @@ pub fn check_experiment(f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if method.len() > 0 && method != "bayesian" { return .Some("I compare the Bayesian way, and not the $method one.") }
     if (Fields.read(stats.raw("cuped")) ?? Fields {}).yes("enabled") { return .Some("I can't use what people did before an experiment. Leave out cuped.") }
     let sure = Fields.read(stats.raw("bayesian")) ?? Fields {}
+    if sent.num("id") is .None {
+        // With an id it comes from an API, and can have names that are newer than this program.
+        let odd = unknown_in(Fields.read(sent.raw("parameters")) ?? Fields {}, "${std.text.join([x.clone() for x in IN_PARAMETERS], " ")} minimum_detectable_effect variant_notes recommended_running_time recommended_sample_size custom_exposure_filter variant_screenshot_media_ids")
+        if odd.len() > 0 { return .Some("I don't know $odd in the parameters of an experiment.") }
+        let other = unknown_in(Fields.read(sent.raw("stats_config")) ?? Fields {}, "version method baseline_variant_key bayesian frequentist cuped timeseries")
+        if other.len() > 0 { return .Some("I don't know $other in stats_config.") }
+        if unknown_in(sure, "ci_level prior").len() > 0 { return .Some("I don't know ${unknown_in(sure, "ci_level prior")} in stats_config.") }
+    }
     if (sure.num("ci_level") ?? 0.95) != 0.95 || says(sure, "prior") { return .Some("I say between which numbers a change is with 95% certainty, and believe nothing before. Leave out ci_level and prior.") }
     match exposure_of(f, s, ["x"]) { .Err(why) => .Some(why.clone()), .Ok(_) => .None }
 }
@@ -99,7 +109,8 @@ pub fn told_in_parameters(flag: Fields) -> Fields {
     }
     let out = Fields {}
     out.set("feature_flag_variants", "[${std.text.join(variants, ",")}]")
-    out.set("rollout_percentage", show_num((Fields.read(list_of(filters.raw("groups")).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage") ?? 100.0))
+    let groups = list_of(filters.raw("groups"))
+    out.set("rollout_percentage", if groups.len() == 0 { "0" } else { show_num((Fields.read(groups[0]) ?? Fields {}).num("rollout_percentage") ?? 100.0) })
     out.set("aggregation_group_type_index", if filters.num("aggregation_group_type_index") is .Some(_) { filters.raw("aggregation_group_type_index") } else { "null" })
     out.set("feature_flag_payloads", if filters.raw("payloads").starts_with("{") { filters.raw("payloads") } else { "{}" })
     out.set("ensure_experience_continuity", if flag.yes("ensure_experience_continuity") { "true" } else { "false" })
@@ -112,16 +123,26 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
     let out = Fields {}
     let own = Fields.read(sent.raw("feature_flag")) ?? Fields {}
     // With an id it is what somebody got from here, and not what they want.
-    if own.num("id") is .None { for k in ["filters", "ensure_experience_continuity"] { if own.has(k) && own.raw(k) != "null" { out.set(k, own.raw(k)) } } }
-    if out.all.len() > 0 {
-        let odd = unknown_in(own, "id key name active filters ensure_experience_continuity")
+    if own.num("id") is .None {
+        let odd = unknown_in(own, "id key name filters ensure_experience_continuity")
         if odd.len() > 0 { return .Err("I don't know $odd in the feature_flag of an experiment.") }
+        if wrong_kind(own, [("filters", "object"), ("ensure_experience_continuity", "yes or no")]) is .Some(why) { return .Err(why.clone()) }
+        for k in ["filters", "ensure_experience_continuity"] { if own.has(k) && own.raw(k) != "null" { out.set(k, own.raw(k)) } }
+    }
+    if out.all.len() > 0 {
         let filters = Fields.read(out.raw("filters")) ?? Fields {}
         let more = unknown_in(filters, "groups multivariate payloads aggregation_group_type_index")
         if more.len() > 0 { return .Err("I don't know $more in the feature_flag of an experiment.") }
-        let groups = list_of(filters.raw("groups"))
-        if groups.len() > 1 || groups.any({ g => says(Fields.read(g) ?? Fields {}, "properties") }) { return .Err("An experiment starts with a part of everybody. If it is for some people only, make its flag first, with these conditions.") }
+        if wrong_kind(filters, [("groups", "list"), ("multivariate", "object"), ("payloads", "object"), ("aggregation_group_type_index", "number")]) is .Some(why) { return .Err(why.clone()) }
+        if filters.raw("groups").starts_with("[") {
+            let groups = list_of(filters.raw("groups"))
+            let g = if groups.len() == 1 { Fields.read(groups[0]) ?? Fields {} } else { Fields {} }
+            if groups.len() > 1 || says(g, "properties") { return .Err("An experiment starts with a part of everybody. If it is for some people only, make its flag first, with these conditions.") }
+            if unknown_in(g, "properties rollout_percentage").len() > 0 { return .Err("I don't know ${unknown_in(g, "properties rollout_percentage")} in one of the groups.") }
+            if g.num("rollout_percentage") is .None || !is_a(g, "rollout_percentage", "number") { return .Err("Say in groups how many percent of the people take part, such as [{\"properties\": [], \"rollout_percentage\": 100}].") }
+        }
         let many = Fields.read(filters.raw("multivariate")) ?? Fields {}
+        if !is_a(many, "variants", "list") || unknown_in(many, "variants").len() > 0 { return .Err("multivariate has variants in it: a list.") }
         if many.raw("variants").starts_with("[") {
             many.set("variants", tidy_variants(many.raw("variants")))
             filters.set("multivariate", many.json())
@@ -130,6 +151,7 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
         return .Ok(out)
     }
     let p = Fields.read(sent.raw("parameters")) ?? Fields {}
+    if wrong_kind(p, [("feature_flag_variants", "list"), ("rollout_percentage", "number"), ("aggregation_group_type_index", "number"), ("feature_flag_payloads", "object"), ("ensure_experience_continuity", "yes or no")]) is .Some(why) { return .Err(why.clone()) }
     let filters = Fields {}
     for k in IN_PARAMETERS {
         let v = p.raw(k)
@@ -146,20 +168,22 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
     .Ok(out)
 }
 
-priv fn for_anybody(group: str) -> bool { !says(Fields.read(group) ?? Fields {}, "properties") }
-
-/// Whether what somebody says about a flag is how it is.
-priv fn is_the_same(own: Fields, flag: Fields) -> bool {
-    let (a, b) = (Fields.read(own.raw("filters")) ?? Fields {}, Fields.read(flag.raw("filters")) ?? Fields {})
-    if own.has("ensure_experience_continuity") && own.yes("ensure_experience_continuity") != flag.yes("ensure_experience_continuity") { return false }
-    let said = told_in_parameters(own)
-    let have = told_in_parameters(flag)
-    for (key, part) in [("feature_flag_variants", "multivariate"), ("feature_flag_payloads", "payloads"), ("aggregation_group_type_index", "aggregation_group_type_index")] { if a.has(part) && !says_same(key, said.raw(key), have.raw(key)) { return false } }
-    // Conditions have to be the same word for word. A part of everybody is the same as a part of everybody.
-    let (x, y) = (list_of(a.raw("groups")), list_of(b.raw("groups")))
-    if x.len() == 0 { return true }
-    if x.len() == 1 && y.len() == 1 && for_anybody(x[0]) && for_anybody(y[0]) { return says_same("rollout_percentage", said.raw("rollout_percentage"), have.raw("rollout_percentage")) }
-    spread_json(a.raw("groups"), 0) == spread_json(b.raw("groups"), 0)
+/// Whether what somebody wants of a flag is how it is already.
+priv fn is_so_already(how: Fields, flag: Fields) -> bool {
+    let now = told_in_parameters(flag)
+    let groups = list_of((Fields.read(flag.raw("filters")) ?? Fields {}).raw("groups"))
+    if how.has("ensure_experience_continuity") && !says_same("", how.raw("ensure_experience_continuity"), now.raw("ensure_experience_continuity")) { return false }
+    for (k, v) in (Fields.read(how.raw("filters")) ?? Fields {}).all {
+        if v == "null" { continue }
+        let same = match k {
+            "groups" => groups.len() == 1 && !says(Fields.read(groups[0]) ?? Fields {}, "properties") && says_same("", (Fields.read(list_of(v).get(0) ?? "{}") ?? Fields {}).raw("rollout_percentage"), now.raw("rollout_percentage"))
+            "multivariate" => list_of((Fields.read(v) ?? Fields {}).raw("variants")).len() == 0 || says_same("feature_flag_variants", (Fields.read(v) ?? Fields {}).raw("variants"), now.raw("feature_flag_variants"))
+            "payloads" => says_same("", v, now.raw("feature_flag_payloads"))
+            _ => says_same("", v, now.raw(k))
+        }
+        if !same { return false }
+    }
+    true
 }
 
 /// The flag has these from now on, so that there is one place for them.
@@ -180,10 +204,13 @@ pub fn make_flag_for(mut s: Settings, mut f: Fields, sent: Fields, now: i64) -> 
         if for_groups(filters) { return .Some(ONLY_PEOPLE) }
         let own = Fields.read(sent.raw("feature_flag")) ?? Fields {}
         let rest = sent.clone()
-        // The same flag once more changes nothing.
-        if own.raw("filters").starts_with("{") && is_the_same(own, flag) { rest.all.retain({ x => x.0 != "feature_flag" }) }
+        // The same flag word for word changes nothing, also if it is for some people only.
+        if own.raw("filters").starts_with("{") && spread_json(own.raw("filters"), 0) == spread_json(flag.raw("filters"), 0) {
+            own.all.retain({ x => x.0 != "filters" })
+            rest.set("feature_flag", own.json())
+        }
         let how = match flag_config(rest, told_in_parameters(flag)) { .Ok(x) => x.clone(), .Err(why) => return .Some(why.clone()) }
-        if how.all.len() > 0 { return .Some("The flag $key is here already, with the variants ${std.text.join(["${v.0} (${show_num(v.1)}%)" for v in variants], ", ")}. The experiment takes it as it is, so say the same or nothing about it.") }
+        if !is_so_already(how, flag) { return .Some("The flag $key is here already, with the variants ${std.text.join(["${v.0} (${show_num(v.1)}%)" for v in variants], ", ")}. The experiment takes it as it is, so say the same or nothing about it.") }
         drop_flag_config(mut f)
         return wrong_baseline(f, s)
     }
@@ -192,10 +219,8 @@ pub fn make_flag_for(mut s: Settings, mut f: Fields, sent: Fields, now: i64) -> 
     let copy = Fields.read(sent.raw("feature_flag")) ?? Fields {}
     let filters = Fields {}
     if copy.num("id") is .Some(_) && copy.raw("filters").starts_with("{") { filters = Fields.read(copy.raw("filters")) ?? Fields {} } else {
-        let wanted = Fields.read(how.raw("filters")) ?? Fields {}
-        for (k, v) in wanted.all { if k != "groups" { filters.set(k, v) } }
-        let share = (Fields.read(list_of(wanted.raw("groups")).get(0) ?? "{}") ?? Fields {}).num("rollout_percentage") ?? 100.0
-        filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":${show_num(share)}}]")
+        filters = Fields.read(how.raw("filters")) ?? Fields {}
+        if !filters.raw("groups").starts_with("[") { filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]") }
     }
     if variants_of(filters).len() == 0 { filters.set("multivariate", "{\"variants\":$HALF_AND_HALF}") }
     if variants_of(filters).len() < 2 { return .Some("An experiment needs two variants or more.") }

@@ -603,7 +603,6 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     if !is_one_of(["", "distinct_id", "device_id"], f.text("bucketing_identifier")) { return .Some("bucketing_identifier is distinct_id or device_id.") }
     if f.yes("archived") && f.raw("active") != "false" { return .Some("An archived flag has to be off.") }
     if !whole { return .None }
-    for name in ["filter", "groups", "properties", "conditions", "variants", "multivariate", "payloads"] { if says(f, name) { return .Some("I don't know $name in a flag. Who gets it goes in filters.") } }
     let filters = Fields.read(f.raw("filters")) ?? Fields {}
     let odd = unknown_in(filters, IN_FILTERS)
     if odd.len() > 0 { return .Some("I don't know $odd in filters.") }

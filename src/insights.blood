@@ -133,7 +133,7 @@ priv fn range_of(q: Fields, now: i64, days: i64, every: str, wide: bool) -> Rang
     let t = r.text("date_from")
     if t == "all" { from = zone.local(std.num.max(Store.totals().first, 0)) } else if t.len() > 0 {
         let (x, unit) = time_named(t, here, zone) ?? fail wrong("I can't read '$t' as a time.")
-        from = if unit == "exact" || every == "minute" { x } else { at_of(start_of(x, if unit == "hour" { "hour" } else { "day" })) }
+        from = if unit == "exact" || every == "minute" || r.yes("explicitDate") { x } else { at_of(start_of(x, if unit == "hour" { "hour" } else { "day" })) }
         if wide && !r.yes("explicitDate") && (unit == "exact" || !(short || every == "day")) { from = at_of(start_of(from, if short { every } else { "day" })) }
     }
     let to = here
@@ -704,7 +704,12 @@ priv fn retention(q: Fields, now: i64) -> Insight needs { Store, People, Desk, s
     let (unit, f): (str, str) = match every { "Hour" => ("hour", "toStartOfHour"), "Day" => ("day", "toStartOfDay"), "Week" => ("week from sunday", "toStartOfWeek"), "Month" => ("month", "toStartOfMonth"), _ => fail wrong("I don't know the period $every.") }
     // How many periods to look ahead, and how many rows: as many, or all that the question names.
     let look = std.num.clamp(round_off(how.num("totalIntervals") ?? 7.0, FAR), 1, 100).to_u64()
-    let r = range_of(q, now, 0, every.ascii_lower_str(), false)?
+    // PostHog goes by whole periods here, also if a time is meant exactly.
+    let whole = q.clone()
+    let range = Fields.read(q.raw("dateRange")) ?? Fields {}
+    range.all.retain({ x => x.0 != "explicitDate" })
+    if range.all.len() > 0 { whole.set("dateRange", range.json()) }
+    let r = range_of(whole, now, 0, every.ascii_lower_str(), false)?
     let last = at_of(start_of(r.zone.local(r.to), unit))
     let starts: Vec<i64> = [last]
     if (Fields.read(q.raw("dateRange")) ?? Fields {}).text("date_from").len() > 0 {

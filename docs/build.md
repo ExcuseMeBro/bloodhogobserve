@@ -12,6 +12,7 @@ blood build -o bloodstat --opt z --lto full
 ```bash
 sh bench/try.sh ./bloodstat          # start, count, stop, start again
 python3 bench/odd.py ./bloodstat     # requests that no SDK would send
+python3 bench/copies.py ./bloodstat  # flags and surveys as PostHog's API gives them
 python3 bench/crash.py ./bloodstat 4 # kill it while events pour in, and count them
 node bench/parity.mjs ./bloodstat    # the table in the README, with PostHog's own SDKs. Needs Chrome
 node bench/flags.mjs ./bloodstat     # who gets a flag, against posthog-node
@@ -20,7 +21,7 @@ python3 bench/chances.py ./bloodstat  # experiments, against PostHog's own stati
 python3 bench/insights.py ./bloodstat # trends, funnels and retention, against plain Python
 ```
 
-The first three also run after every change, on Linux and on a Mac. The others run on Linux.
+The first four also run after every change, on Linux and on a Mac. The others run on Linux.
 
 ## Change the pages
 

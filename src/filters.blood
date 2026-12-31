@@ -29,6 +29,8 @@ pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> 
     if f.has("values") {
         let how = f.text("type").ascii_upper_str()
         if how != "OR" && how != "AND" && how.len() > 0 { return .Err("A group of conditions is of the type AND or OR, and not $how.") }
+        let odd = unknown_in(f, "type values id sort_key")
+        if odd.len() > 0 { return .Err("I don't know $odd in a group of conditions.") }
         return joined(list_of(f.raw("values")), if how == "OR" { "OR" } else { "AND" }, kind, s, inside, depth)
     }
     if text == "{}" { return .Ok("1 = 1") }

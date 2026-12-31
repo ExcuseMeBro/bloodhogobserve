@@ -124,7 +124,15 @@ priv fn use_tool(tool: str, args: str, now: i64) -> (str, bool) needs { Maps, St
 }
 
 /// Makes or changes a flag from what an agent says about it.
-priv fn set_flag(a: Fields, now: i64) -> (str, bool) needs { Desk } {
+priv fn set_flag(given: Fields, now: i64) -> (str, bool) needs { Desk } {
+    let a = given.clone()
+    a.all.retain({ x => x.1 != "null" })
+    // With a mistake in a name, a new flag would be on for everybody.
+    let odd = unknown_in(a, "key name on share variants filters")
+    if odd.len() > 0 { return ("I don't know $odd. Say it with key, name, on, share, variants or filters.", true) }
+    if wrong_kind(a, [("key", "text"), ("name", "text"), ("on", "yes or no"), ("share", "number"), ("variants", "list"), ("filters", "object")]) is .Some(why) { return (why.clone(), true) }
+    if a.has("filters") && (a.has("share") || a.has("variants")) { return ("Say who gets it with share and variants, or with filters, and not with both.", true) }
+    if list_of(a.raw("variants")).any({ v => !v.starts_with("\"") }) { return ("variants is a list of names. For shares of their own, use filters.", true) }
     let key = a.text("key")
     let old: Option<(Thing, Fields)> = .None
     for (t, f) in Desk.read().of_kind("flag") { if f.text("key") == key { old = .Some((t.clone(), f.clone())) } }

@@ -791,6 +791,9 @@ priv fn put_values(sql: str, values: Map<str, str>) -> str {
     out
 }
 
+/// A limit next to the SQL would be left out, and somebody who asks for the next page would get the first one again.
+pub const LIMIT_IN_SQL: str = "Put LIMIT and OFFSET in the SQL itself."
+
 /// The SQL in `{"query": {"kind": "HogQLQuery", "query": "…", "values": {…}}}` or `{"query": "…"}`. A value takes the place
 /// of its name between braces: `WHERE event = {name}`.
 priv fn query_in(body: [u8]) -> Result<str, str> {
@@ -800,6 +803,7 @@ priv fn query_in(body: [u8]) -> Result<str, str> {
         let kind = q.str_or("kind", "HogQLQuery")?
         if kind == "DataVisualizationNode" { q = q.field("source")? } else if kind != "HogQLQuery" { return .Err("I answer HogQLQuery, TrendsQuery, FunnelsQuery and RetentionQuery, and got $kind.") }
         let sql = q.str_or("query", "")?
+        for name in ["limit", "offset"] { if q.opt_field(name)? is .Some(x) && x.kind()? is .Number { return .Err(LIMIT_IN_SQL) } }
         if q.opt_field("values")? is .Some(given) && given.kind()? is .Object {
             let list = given
             let values: Map<str, str> = Map.new()
