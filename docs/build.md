@@ -19,6 +19,7 @@ node bench/flags.mjs ./bloodstat     # who gets a flag, against posthog-node
 node bench/costs.mjs ./bloodstat     # what AI calls cost, against PostHog's own code
 python3 bench/chances.py ./bloodstat  # experiments, against PostHog's own statistics
 python3 bench/insights.py ./bloodstat # trends, funnels and retention, against plain Python
+python3 bench/mistakes.py ./bloodstat # 10,000 mistakes in requests, and what comes of each
 ```
 
 The first four also run after every change, on Linux and on a Mac. The others run on Linux.

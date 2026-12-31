@@ -24,5 +24,7 @@ for name, path, body in (('cohort', 'cohorts/', cohort), ('fixed cohort', 'cohor
     ('survey of a tool', 'surveys/', {'name': 'T', 'description': 'x', 'type': 'popover', 'questions': [{'type': 'open', 'question': 'Why?', 'optional': False}], 'conditions': {'url': '/pricing', 'urlMatchType': 'icontains', 'events': {'values': [{'name': 'paid'}], 'repeatedActivation': True}}, 'appearance': {'position': 'right'}, 'targeting_flag_filters': {'groups': [{'properties': [{'key': 'plan', 'type': 'person', 'value': ['pro'], 'operator': 'exact'}], 'rollout_percentage': 100}]}, 'start_date': '2026-12-01T00:00:00Z', 'responses_limit': 100, 'schedule': 'once', 'enable_partial_responses': True, 'linked_flag_id': None})):
     s, r = api('POST', path, body); ok = s == 201; again = None
     if ok: s2, r2 = api('PATCH', f'{path}{r["id"]}/', r); again = s2; ok = s2 == 200
+    # A clone is what the API said with another name, and without its number.
+    if ok: s2, r2 = api('POST', path, {**{k: v for k, v in r.items() if k != 'id'}, 'name': body['name'] + ' again', **({'key': body['key'] + '-2'} if 'key' in body else {}), **({'feature_flag_key': body['feature_flag_key'] + '-2'} if 'feature_flag_key' in body else {})}); again = s2; ok = s2 == 201
     bad += not ok; print('ok  ' if ok else 'FAIL', name, '' if ok else (s, r if s != 201 else None, again, r2 if s == 201 else None))
 print('All fine.' if not bad else f'{bad} wrong'); p.terminate(); p.wait(); shutil.rmtree(D); sys.exit(bad > 0)

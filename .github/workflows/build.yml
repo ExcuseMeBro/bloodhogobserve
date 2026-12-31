@@ -56,7 +56,7 @@ jobs:
         run: npm ci --prefix tools && node bench/parity.mjs ./bloodstat
       - name: Compare flags, experiments, funnels, retention and the costs of AI with PostHog's own code and plain Python
         if: matrix.name == 'linux-x64'
-        run: pip install -q --break-system-packages numpy && node bench/flags.mjs ./bloodstat && node bench/costs.mjs ./bloodstat && python3 bench/chances.py ./bloodstat && python3 bench/insights.py ./bloodstat
+        run: pip install -q --break-system-packages numpy && node bench/flags.mjs ./bloodstat && node bench/costs.mjs ./bloodstat && python3 bench/chances.py ./bloodstat && python3 bench/insights.py ./bloodstat && python3 bench/mistakes.py ./bloodstat
       - uses: actions/upload-artifact@v7
         with: { name: "bloodstat-${{ matrix.name }}", path: dist/*.tar.gz }
 

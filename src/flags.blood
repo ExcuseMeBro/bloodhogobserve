@@ -589,7 +589,7 @@ priv fn wrong_kind(f: Fields, list: Vec<(str, str)>) -> Option<str> {
 
 /// What PostHog can have in the conditions of a flag, in one of their groups, and in a variant.
 const IN_FILTERS: str = "groups multivariate payloads aggregation_group_type_index feature_enrollment holdout holdout_groups super_groups early_exit"
-const IN_A_GROUP: str = "properties rollout_percentage variant aggregation_group_type_index description sort_key users_affected"
+const IN_A_GROUP: str = "properties rollout_percentage variant aggregation_group_type_index description sort_key users_affected exposure_frozen exposure_frozen_cohort"
 
 /// Says what is wrong with a flag. Its conditions are only looked at if somebody just sent them, so a flag can always be turned off.
 pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<str> {
@@ -599,6 +599,7 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     // `"false"` as text is false too.
     for name in ["active", "archived", "deleted", "ensure_experience_continuity"] { if f.has(name) && f.raw(name) != "[]" && is_yes_or_no(f.raw(name)) { f.set(name, if says_yes(f.raw(name)) { "true" } else { "false" }) } }
     if wrong_kind(f, [("active", "yes or no"), ("archived", "yes or no"), ("ensure_experience_continuity", "yes or no"), ("evaluation_contexts", "list"), ("evaluation_tags", "list"), ("filters", "object"), ("rollout_percentage", "number")]) is .Some(why) { return .Some(why.clone()) }
+    for name in ["evaluation_contexts", "evaluation_tags"] { if list_of(f.raw(name)).any({ x => !x.starts_with("\"") || plain(x).trim().len() == 0 }) { return .Some("$name is a list of names.") } }
     if !is_one_of(["", "all", "client", "server"], f.text("evaluation_runtime")) { return .Some("evaluation_runtime is all, client or server.") }
     if !is_one_of(["", "distinct_id", "device_id"], f.text("bucketing_identifier")) { return .Some("bucketing_identifier is distinct_id or device_id.") }
     if f.yes("archived") && f.raw("active") != "false" { return .Some("An archived flag has to be off.") }
@@ -607,25 +608,37 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
     let odd = unknown_in(filters, IN_FILTERS)
     if odd.len() > 0 { return .Some("I don't know $odd in filters.") }
     if wrong_kind(filters, [("groups", "list"), ("multivariate", "object"), ("payloads", "object"), ("aggregation_group_type_index", "number"), ("feature_enrollment", "yes or no"), ("early_exit", "yes or no"), ("holdout", "object")]) is .Some(why) { return .Some(why.clone()) }
-    if filters.raw("holdout").starts_with("{") && (Fields.read(filters.raw("holdout")) ?? Fields {}).num("exclusion_percentage") is .None { return .Some("A holdout needs an id and an exclusion_percentage.") }
+    if filters.raw("holdout").starts_with("{") {
+        let h = Fields.read(filters.raw("holdout")) ?? Fields {}
+        let n = h.num("exclusion_percentage") ?? -1.0
+        if h.num("id") is .None || !is_a(h, "id", "number") || !is_a(h, "exclusion_percentage", "number") || n < 0.0 || n > 100.0 || unknown_in(h, "id exclusion_percentage").len() > 0 { return .Some("A holdout needs an id and an exclusion_percentage.") }
+    }
     if !filters.raw("groups").starts_with("[") {
         if f.has("filters") { return .Some("Say in groups who gets it, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 100}]}.") }
         // Until somebody says for whom it is, a flag is for nobody.
         filters.set("groups", "[]")
     }
     if id == 0 && f.has("filters") && list_of(filters.raw("groups")).len() == 0 { return .Some("Say in groups who gets it, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 100}]}.") }
+    let variants = variants_of(filters)
     let groups: Vec<str> = []
     for g in list_of(filters.raw("groups")) {
         let c = Fields.read(g) ?? return .Some("A condition has to be a JSON object.")
         let odd = unknown_in(c, IN_A_GROUP)
         if odd.len() > 0 { return .Some("I don't know $odd in one of the groups.") }
+        if c.all.len() == 0 { return .Some("One of the groups is empty. Say in it who gets the flag, with properties or a rollout_percentage.") }
         if wrong_kind(c, [("properties", "list"), ("rollout_percentage", "number"), ("variant", "text"), ("aggregation_group_type_index", "number")]) is .Some(why) { return .Some(why.clone()) }
         let n = c.num("rollout_percentage") ?? 100.0
         if n < 0.0 || n > 100.0 { return .Some("A percentage is from 0 to 100.") }
+        if c.text("variant").len() > 0 && !variants.any({ v => v.0 == c.text("variant") }) { return .Some("One of the groups gives the variant ${c.text("variant")}, and there is no such variant.") }
+        let kind = (if c.has("aggregation_group_type_index") { c } else { filters }).num("aggregation_group_type_index")
         let rules: Vec<str> = []
         for raw in list_of(c.raw("properties")) {
-            if check_condition(raw, s, id) is .Some(why) { return .Some(why.clone()) }
-            let p = Fields.read(raw) ?? Fields {}
+            let p = Fields.read(raw) ?? return .Some("A condition has to be a JSON object.")
+            // The oldest names for two of them.
+            for (old, name) in [("min", "\"gte\""), ("max", "\"lte\"")] { if p.text("operator") == old { p.set("operator", name) } }
+            if check_condition(p, s, id, kind) is .Some(why) { return .Some(why.clone()) }
+            // PostHog reads a number as the name of a property too.
+            if is_a(p, "key", "number") { p.set("key", js(plain(p.raw("key")))) }
             if p.text("type") == "flag" && s.find_flag(plain(p.raw("key"))) is .Some(i) {
                 if circle(plain(p.raw("key")), s, id, []) is .Some(all) { return .Some("These flags would wait for each other: $key, ${std.text.join(all, ", ")}, $key.") }
                 // By its number, so that it can get another name.
@@ -645,7 +658,6 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
         if odd.len() > 0 { return .Some("I don't know $odd in a variant.") }
         if v.num("rollout_percentage") is .None || !is_a(v, "rollout_percentage", "number") || !is_a(v, "key", "text") { return .Some("A variant needs a key, and a rollout_percentage that is a number.") }
     }
-    let variants = variants_of(filters)
     if variants.len() > 0 {
         let sum: f64 = 0.0
         for i in 0..variants.len() {
@@ -655,39 +667,71 @@ pub fn check_flag(mut f: Fields, s: Settings, id: u64, whole: bool) -> Option<st
         }
         if (sum - 100.0).abs() > 0.05 { return .Some("The shares of the variants have to add up to 100, and are ${show_num(sum)}.") }
     }
+    for (k, _) in (Fields.read(filters.raw("payloads")) ?? Fields {}).all {
+        if variants.len() == 0 && k != "true" { return .Some("payloads has a value for $k. A flag without variants has one for true, and for nothing else.") }
+        if variants.len() > 0 && !variants.any({ v => v.0 == k }) { return .Some("payloads has a value for $k, and there is no such variant.") }
+    }
     f.set("filters", filters.json())
     .None
 }
 
-/// What is wrong with one condition of a flag. One that could never be true is refused, instead of doing something else.
-priv fn check_condition(raw: str, s: Settings, own: u64) -> Option<str> {
-    let q = Fields.read(raw) ?? return .Some("A condition has to be a JSON object.")
+/// Takes out the values for variants that aren't there any more.
+pub fn fit_payloads(mut filters: Fields) {
+    let p = Fields.read(filters.raw("payloads")) ?? return
+    let names = [v.0.clone() for v in variants_of(filters)]
+    if names.len() == 0 { names.push("true") }
+    p.all.retain({ x => names.contains(x.0) })
+    filters.set("payloads", p.json())
+}
+
+/// What is wrong with one condition of a flag, by the rules of PostHog's API. One that could never be true is refused, instead of
+/// doing something else. `kind` is the number of the type of group that the conditions around it are for, if they are.
+priv fn check_condition(q: Fields, s: Settings, own: u64, kind: Option<f64>) -> Option<str> {
     let odd = unknown_in(q, IN_A_CONDITION)
     if odd.len() > 0 { return .Some("I don't know $odd in a condition.") }
-    if !is_a(q, "operator", "text") || !is_a(q, "type", "text") { return .Some("The operator and the type of a condition are text.") }
+    if wrong_field(q) is .Some(why) { return .Some(why.clone()) }
+    if !is_a(q, "key", "text") && !is_a(q, "key", "number") { return .Some("The key of a condition is a text.") }
+    if wrong_kind(q, [("negation", "yes or no"), ("group_type_index", "number")]) is .Some(why) { return .Some(why.clone()) }
+    // PostHog doesn't look at it in a flag.
+    if q.yes("negation") { return .Some("Say it the other way around with the operator, such as is_not or not_in, and not with negation.") }
     let sign = q.text("operator")
     let key = q.text("key")
     if plain(q.raw("key")).len() == 0 { return .Some("A condition needs a key.") }
-    match q.text("type") {
+    let of = q.text("type")
+    if kind is .Some(n) && of != "group" && of.len() > 0 { return .Some("These conditions are for groups of the type ${show_num(n)}, so they can only ask about the group. Its type is group, and not $of.") }
+    match of {
         "cohort" => {
             let id = plain(q.raw("value"))
+            if !is_one_of(["", "in", "not_in"], sign) { return .Some("Somebody is in a cohort or not_in it. I don't know the operator $sign for that.") }
             return if s.of_kind("cohort").any({ x => "${x.0.id}" == id }) { .None } else { .Some("There is no cohort $id.") }
         }
         "flag" => {
             let other = plain(q.raw("key"))
             let i = s.find_flag(other) ?? return .Some("There is no flag $other.")
-            return if s.things[i].id == own { .Some("A flag can't need itself.") } else { .None }
+            if s.things[i].id == own { return .Some("A flag can't need itself.") }
+            if sign != "flag_evaluates_to" { return .Some("A condition about another flag has the operator flag_evaluates_to.") }
+            let want = q.raw("value")
+            return if want == "true" || want == "false" || (want.starts_with("\"") && plain(want).len() > 0) { .None } else { .Some("The condition about the flag $other needs a value: true, false, or the name of a variant.") }
         }
-        "" | "person" | "group" => {}
-        kind => return .Some("I can't ask about $kind. A condition is about a person, a group, a cohort or another flag.")
+        "group" => {
+            let n = kind ?? return .Some("These conditions are for people, so they can't ask about a group. For groups, set aggregation_group_type_index.")
+            if q.num("group_type_index") != .Some(n) { return .Some("The condition about $key needs the group_type_index ${show_num(n)}, like the conditions around it.") }
+        }
+        "" | "person" => {}
+        _ => return .Some("I can't ask about $of. A condition is about a person, a group, a cohort or another flag.")
     }
     if sign.len() > 0 && !is_one_of(SIGNS, sign) && !is_one_of(VERSION_SIGNS, sign) { return .Some("I don't know the operator $sign.") }
-    if (q.raw("value").len() == 0 || q.raw("value") == "null") && !is_one_of(["is_set", "is_not_set"], sign) { return .Some("The condition about $key needs a value.") }
+    let raw = q.raw("value")
+    if (raw.len() == 0 || raw == "null") && !is_one_of(["is_set", "is_not_set"], sign) { return .Some("The condition about $key needs a value.") }
+    if odd_value(raw) { return .Some("The value for $key has to be a text, a number, true or false, or a list of those.") }
+    let (is_text, is_list) = (raw.starts_with("\""), raw.starts_with("["))
+    if !is_text && (sign.starts_with("semver") || is_one_of(["regex", "not_regex", "icontains", "not_icontains", "starts_with", "not_starts_with", "ends_with", "not_ends_with"], sign)) { return .Some("$sign needs a text for $key.") }
+    if !is_list && sign.ends_with("icontains_multi") { return .Some("$sign needs a list for $key.") }
     let want = values_of(q)
     for w in want {
         let n: Option<f64> = try std.num.parse_f64(w)
         if sign.ends_with("regex") && Pattern.read(w) is .None { return .Some("I can't read the pattern $w. I know letters, [a-z], ( ), |, * + ? {2,5}, ^ $$, \\d \\w \\s \\b, (?i), and (?=…) and (?!…).") }
-        if is_one_of(["gt", "gte", "lt", "lte", "between", "not_between"], sign) && n is .None { return .Some("$sign needs a number for $key, and got '$w'.") }
+        if is_one_of(["gt", "gte", "lt", "lte", "between", "not_between"], sign) && (n is .None || (is_list && !sign.ends_with("between"))) { return .Some("$sign needs a number for $key, and got '$w'.") }
         if sign.starts_with("is_date") && read_date(std.bytes.of_str(w.trim())) is .None && moment(ago_text(w), 1_800_000_000_000) is .None { return .Some("I can't read '$w' as a time. Write it as 2026-12-31 or -7d.") }
         if sign.starts_with("semver") && sign != "semver_wildcard" && Release.read(w) is .None { return .Some("'$w' isn't a version such as 2.10.3.") }
     }

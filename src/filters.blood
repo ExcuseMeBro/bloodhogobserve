@@ -8,7 +8,7 @@ const SIGNS: [str; 23] = [
 
 /// What a condition can have in it, in PostHog's words. Another name is a typing mistake, and leaving it out would answer
 /// another question.
-pub const IN_A_CONDITION: str = "key value operator type negation label cohort_name group_type_index group_key_names dependency_chain bytecode bytecode_error conditionHash"
+pub const IN_A_CONDITION: str = "key value operator type negation label cohort_name cohort_deleted cohort_missing group_type_index group_key_names dependency_chain bytecode bytecode_error conditionHash"
 const IN_A_DEED: str = "key value type event_type time_value time_interval negation operator operator_value seq_time_interval seq_time_value seq_event seq_event_type total_periods min_periods event_filters explicit_datetime explicit_datetime_to label bytecode bytecode_error conditionHash"
 pub const IN_AN_EVENT: str = "kind event name custom_name math math_property math_property_type math_property_revenue_currency math_hogql math_group_type_index math_multiplier properties fixedProperties limit orderBy optionalInFunnel response version id type order uuid index"
 
@@ -19,6 +19,36 @@ pub fn unknown_in(f: Fields, names: str) -> str {
     ""
 }
 
+/// What kind of value a field has, wherever it is. PostHog calls the same things the same everywhere.
+const WHAT_IT_IS: [(str, str); 7] = [
+    ("word", "kind type operator event event_type seq_event seq_event_type time_interval seq_time_interval math math_property math_property_type metric_type goal conversion_window_unit funnel_order_type multiple_variant_handling method baseline_variant_key evaluation_runtime bucketing_identifier schedule interval date_from date_to display breakdown_type breakdownAttributionType funnelOrderType funnelVizType funnelWindowIntervalUnit period retentionType retentionReference"),
+    ("text", "name description custom_name label cohort_name formula explicit_datetime explicit_datetime_to variant"),
+    ("number", "conversion_window threshold lower_bound_percentile upper_bound_percentile breakdown_limit breakdown_histogram_bin_count breakdown_group_type_index breakdownAttributionValue smoothingIntervals funnelWindowInterval funnelFromStep funnelToStep totalIntervals minimumOccurrences samplingFactor math_multiplier ci_level aggregation_group_type_index"),
+    ("yes or no", "negation explicitDate excludeIncompletePeriods cumulative filterTestAccounts breakdown_hide_other_aggregation ignore_zeros enabled optionalInFunnel repeatedActivation"),
+    ("list", "series breakdowns formulaNodes formulas exclusions daysOfWeek"),
+    ("object", "dateRange breakdownFilter trendsFilter funnelsFilter retentionFilter compareFilter targetEntity returningEntity source metric exposure_config exposure_criteria stats_config"),
+    ("list or object", "properties fixedProperties event_filters"),
+]
+
+/// Which field has a wrong kind of value, in words. Reading it as if nobody said anything would answer another question.
+pub fn wrong_field(f: Fields) -> Option<str> {
+    for (k, v) in f.all {
+        if v == "null" { continue }
+        for (kind, names) in WHAT_IT_IS {
+            if !names.split(" ").any({ x => x == k }) { continue }
+            let ok = match kind {
+                "word" => f.text(k).trim().len() > 0
+                "number" => is_a(f, k, "number") || (v.starts_with("\"") && f.num(k) is .Some(_))
+                "yes or no" => !v.starts_with("[") && is_yes_or_no(v)
+                "list or object" => v.starts_with("[") || v.starts_with("{")
+                _ => is_a(f, k, kind)
+            }
+            if !ok { return .Some("$k has to be ${match kind { "word" | "text" => "a text", "number" => "a number", "yes or no" => "true or false", "object" => "a JSON object", _ => "a list" }}.") }
+        }
+    }
+    .None
+}
+
 /// One condition, a list of them, or a group such as `{"type": "OR", "values": […]}`. `kind` is what a condition is about if
 /// it doesn't say so: the event or the person. `inside` is the cohort that this belongs to, or 0.
 pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
@@ -26,9 +56,12 @@ pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> 
     let text = raw.trim()
     if text.starts_with("[") { return joined(list_of(text), "AND", kind, s, inside, depth) }
     let .Some(f) = Fields.read(text) else { return .Err("A condition has to be a JSON object, such as {\"key\": \"$$browser\", \"value\": \"Chrome\"}.") }
+    if wrong_field(f) is .Some(why) { return .Err(why.clone()) }
+    if f.has("type") && f.raw("type") == "null" { return .Err("type has to be a text.") }
     if f.has("values") {
         let how = f.text("type").ascii_upper_str()
-        if how != "OR" && how != "AND" && how.len() > 0 { return .Err("A group of conditions is of the type AND or OR, and not $how.") }
+        if how != "OR" && how != "AND" && f.has("type") { return .Err("A group of conditions is of the type AND or OR, and not ${plain(f.raw("type"))}.") }
+        if !f.raw("values").starts_with("[") { return .Err("values has to be a list of conditions.") }
         let odd = unknown_in(f, "type values id sort_key")
         if odd.len() > 0 { return .Err("I don't know $odd in a group of conditions.") }
         return joined(list_of(f.raw("values")), if how == "OR" { "OR" } else { "AND" }, kind, s, inside, depth)
@@ -42,6 +75,7 @@ pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> 
         "behavioral" => match behavior_sql(f, s, inside, depth) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
         "cohort" => {
             let id = plain(f.raw("value"))
+            if !is_one_of(["", "in", "not_in", "exact"], f.text("operator")) { return .Err("Somebody is in a cohort or not_in it. I don't know the operator ${f.text("operator")} for that.") }
             if id == "$inside" { return .Err("A cohort can't be inside itself.") }
             for (t, other) in s.of_kind("cohort") {
                 if "${t.id}" != id { continue }
@@ -60,6 +94,7 @@ pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> 
 priv fn joined(all: Vec<str>, how: str, kind: str, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
     let parts: Vec<str> = []
     for x in all {
+        if x.starts_with("[") { return .Err("A condition has to be a JSON object, and not a list.") }
         match filter_sql(x, kind, s, inside, depth + 1) {
             .Ok(sql) => parts.push(sql.clone())
             .Err(why) => return .Err(why.clone())
@@ -74,9 +109,13 @@ pub fn values_of(f: Fields) -> Vec<str> {
     if raw.len() == 0 || raw == "null" { [] } else if raw.starts_with("[") { [plain(x) for x in list_of(raw)] } else { [plain(raw)] }
 }
 
+/// Whether nothing can be like this value: an object, or a list with something else than texts, numbers, and true or false.
+pub fn odd_value(raw: str) -> bool { raw.starts_with("{") || (raw.starts_with("[") && list_of(raw).any({ x => x == "null" || x.starts_with("{") || x.starts_with("[") })) }
+
 priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
     let key = f.text("key")
     if key.len() == 0 { return .Err("A condition needs a key.") }
+    if odd_value(f.raw("value")) { return .Err("The value for $key has to be a text, a number, true or false, or a list of those.") }
     let col = if of == "person" { "person.properties[${quote(key)}]" } else { "properties[${quote(key)}]" }
     let sign = if f.text("operator").len() > 0 { f.text("operator") } else { "exact" }
     if !is_one_of(SIGNS, sign) { return .Err(if sign.starts_with("semver_") { "Only flags can compare versions, and this isn't one." } else { "I don't know the operator $sign." }) }
@@ -152,6 +191,7 @@ priv fn When.read(text: str) -> Option<When> {
 
 /// A whole number from 1, which such a condition can't do without.
 priv fn count_in_it(f: Fields, key: str) -> Result<i64, str> {
+    if !is_a(f, key, "number") && !is_a(f, key, "text") { return .Err("Say how many in $key: a whole number from 1.") }
     let n = f.num(key) ?? return .Err("Say how many in $key: a whole number from 1.")
     if n < 1.0 || n != n.round() || n > 100_000.0 { .Err("Say how many in $key: a whole number from 1.") } else { .Ok(n.to_i64()) }
 }
@@ -169,9 +209,9 @@ priv fn ago_in_it(f: Fields, value: str, unit: str) -> Result<When, str> {
 
 /// People by what they did, as in `{"type": "behavioral", "value": "performed_event", "key": "paid", "time_value": 30, "time_interval": "day"}`.
 priv fn behavior_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
-    let event = plain(f.raw("key"))
+    let event = f.text("key")
     let what = f.text("value")
-    if event.len() == 0 { return .Err("Say which event they did.") }
+    if event.len() == 0 { return .Err("Say in key which event they did, as text.") }
     if f.text("event_type") == "actions" || f.text("seq_event_type") == "actions" { return .Err("There are no actions here. Name the event.") }
     let of = "event = ${quote(event)}"
     let more = ""
@@ -210,7 +250,7 @@ priv fn behavior_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<
     if what == "stopped_performing_event" { return .Ok("(person_id IN ($who $with AND $days GROUP BY person_id) AND person_id NOT IN ($who $with AND timestamp >= ${lately.start} GROUP BY person_id))") }
     // Lately again, not for the first time, and not in the time before that.
     if what == "restarted_performing_event" { return .Ok("person_id IN ($who $of GROUP BY person_id HAVING max(timestamp) >= ${lately.start} AND min(timestamp) < ${lately.start} AND countIf(timestamp >= ${since.start} AND timestamp < ${lately.next}) = 0)") }
-    let then = plain(f.raw("seq_event"))
+    let then = f.text("seq_event")
     if then.len() == 0 { return .Err("Say in seq_event what they did after that.") }
     let seconds: i64 = match f.text("seq_time_interval") { "minute" => 60, "hour" => 3600, "day" => 86_400, "week" => 604_800, "month" => 2_592_000, _ => 31_536_000 }
     .Ok("person_id IN ($who ($of OR event = ${quote(then)}) AND timestamp >= ${since.funnel}$end GROUP BY person_id HAVING windowFunnel(${(f.num("seq_time_value") ?? 1.0).to_i64() * seconds})(timestamp, $of, event = ${quote(then)}) = 2)")

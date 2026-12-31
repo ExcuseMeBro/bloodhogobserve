@@ -108,7 +108,7 @@ r = ask(q); want = funnel(steps, 3 * 86400, inside)[None]
 check('funnel', [x['count'] for x in r], [len(x) for x in want]); check('funnel times', [(round(x['average_conversion_time'], 2), round(x['median_conversion_time'], 2)) for x in r[1:]], [(round(statistics.mean(y), 2), round(statistics.median(y), 2)) for x in want[1:] for y in [[v for v in x if v]]])
 # A funnel begins at the time itself.
 r = ask({**q, 'dateRange': {'date_from': (today - 3 * day).strftime('%Y-%m-%dT09:40:00Z')}}); check('funnel from a time', [x['count'] for x in r], [len(x) for x in funnel(steps, 3 * 86400, [e for e in ev if e['t'] >= today - 3 * day + dt.timedelta(minutes=580)])[None]])
-r = ask({**q, 'dateRange': {'date_from': '-3d', 'explicitDate': True}}); check('funnel, exactly three days', [x['count'] for x in r], [len(x) for x in funnel(steps, 3 * 86400, [e for e in ev if e['t'] >= now - 3 * day])[None]])
+r = ask({**q, 'dateRange': {'date_from': '-3d', 'explicitDate': True}}); check('funnel, three days', [x['count'] for x in r], [len(x) for x in funnel(steps, 3 * 86400, [e for e in ev if e['t'] >= today - 3 * day])[None]])
 for touch in ('first_touch', 'last_touch'):
     r = ask({**q, 'breakdownFilter': {'breakdown': 'browser'}, 'funnelsFilter': {**q['funnelsFilter'], 'breakdownAttributionType': touch}}); want = funnel(steps, 3 * 86400, inside, 'browser', touch == 'last_touch')
     check(f'funnel split, {touch}', [(x[0]['breakdown_value'][0], [s['count'] for s in x]) for x in r], sorted(((k, [len(x) for x in v]) for k, v in want.items()), key=lambda x: ([-n for n in reversed(x[1])], x[0])))

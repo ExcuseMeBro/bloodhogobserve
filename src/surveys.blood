@@ -7,12 +7,13 @@ const QUESTIONS: [str; 5] = ["open", "link", "rating", "single_choice", "multipl
 priv fn wrong_when(f: Fields) -> Option<str> {
     let odd = unknown_in(f, "url urlMatchType selector seenSurveyWaitPeriodInDays events cancelEvents actions deviceTypes deviceTypesMatchType linkedFlagVariant")
     if odd.len() > 0 { return .Some("I don't know $odd in the conditions of a survey.") }
-    if wrong_kind(f, [("url", "text"), ("urlMatchType", "text"), ("selector", "text"), ("seenSurveyWaitPeriodInDays", "number"), ("events", "object"), ("cancelEvents", "object"), ("deviceTypes", "list"), ("deviceTypesMatchType", "text"), ("linkedFlagVariant", "text")]) is .Some(why) { return .Some(why.clone()) }
+    if wrong_kind(f, [("url", "text"), ("urlMatchType", "text"), ("selector", "text"), ("seenSurveyWaitPeriodInDays", "number"), ("events", "object"), ("cancelEvents", "object"), ("actions", "object"), ("deviceTypes", "list"), ("deviceTypesMatchType", "text"), ("linkedFlagVariant", "text")]) is .Some(why) { return .Some(why.clone()) }
     for name in ["urlMatchType", "deviceTypesMatchType"] { if !is_one_of(["", "exact", "is_not", "icontains", "not_icontains", "regex", "not_regex"], f.text(name)) { return .Some("$name is exact, is_not, icontains, not_icontains, regex or not_regex.") } }
+    if list_of(f.raw("deviceTypes")).any({ x => !x.starts_with("\"") || plain(x).len() == 0 }) { return .Some("deviceTypes is a list of Desktop, Mobile and Tablet.") }
     for name in ["events", "cancelEvents"] {
         let e = Fields.read(f.raw(name)) ?? Fields {}
         let odd = unknown_in(e, "values repeatedActivation")
-        if odd.len() > 0 || !is_a(e, "values", "list") { return .Some("$name has values in it: a list such as [{\"name\": \"order paid\"}].") }
+        if odd.len() > 0 || !is_a(e, "values", "list") || !is_a(e, "repeatedActivation", "yes or no") { return .Some("$name has values in it: a list such as [{\"name\": \"order paid\"}].") }
         for raw in list_of(e.raw("values")) {
             let v = Fields.read(raw) ?? Fields {}
             if v.text("name").len() == 0 || unknown_in(v, "id name propertyFilters").len() > 0 { return .Some("$name has values in it: a list such as [{\"name\": \"order paid\"}].") }
@@ -30,9 +31,21 @@ pub fn check_survey(mut f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if (f.num("iteration_count") ?? 0.0) > 0.0 || f.yes("repeat_until_stopped") || (f.num("iteration_frequency_days") ?? 0.0) > 0.0 { return .Some("I can't ask a survey again after some days. Leave out iteration_count, iteration_frequency_days and repeat_until_stopped.") }
     if f.num("response_sampling_limit") is .Some(_) { return .Some("I can't spread the answers over days. Use responses_limit to stop after a number of them.") }
     if list_of((Fields.read((Fields.read(f.raw("conditions")) ?? Fields {}).raw("actions")) ?? Fields {}).raw("values")).len() > 0 { return .Some("There are no actions here. Name the events in conditions.") }
-    if id == 0 || sent.has("conditions") { if wrong_when(Fields.read(f.raw("conditions")) ?? Fields {}) is .Some(why) { return .Some(why.clone()) } }
+    let when = Fields.read(f.raw("conditions")) ?? Fields {}
+    if id == 0 || sent.has("conditions") { if wrong_when(when) is .Some(why) { return .Some(why.clone()) } }
     for name in ["linked_flag_id", "targeting_flag_id"] {
         if (id == 0 || sent.has(name)) && f.num(name) is .Some(_) && s.find_thing("flag", f.raw(name)) is .None { return .Some("There is no flag ${f.raw(name)}.") }
+    }
+    let variant = when.text("linkedFlagVariant")
+    if variant.len() > 0 && variant != "any" && (id == 0 || sent.has("conditions") || sent.has("linked_flag_id")) {
+        if s.find_thing("flag", f.raw("linked_flag_id")) is .Some(i) {
+            let flag = s.things[i].fields()
+            if !variants_of(Fields.read(flag.raw("filters")) ?? Fields {}).any({ v => v.0 == variant }) { return .Some("The flag ${flag.text("key")} has no variant $variant.") }
+        } else if id == 0 || sent.has("conditions") { return .Some("linkedFlagVariant needs a linked_flag_id: the flag that it is a variant of.") } else {
+            // Without the flag there are no variants either.
+            when.all.retain({ x => x.0 != "linkedFlagVariant" })
+            f.set("conditions", when.json())
+        }
     }
     if id > 0 && !sent.has("questions") { return .None }
     let questions = list_of(f.raw("questions"))
@@ -115,9 +128,9 @@ pub fn adopt_survey(mut f: Fields, s: Settings, sent: Fields) -> Option<str> {
     if theirs.raw("filters").starts_with("{") {
         if !f.raw("targeting_flag_filters").starts_with("{") { f.set("targeting_flag_filters", theirs.raw("filters")) }
         f.set("targeting_flag_id", "null")
-    }
+    } else if says(sent, "targeting_flag") && !says(sent, "targeting_flag_filters") && !says(sent, "targeting_flag_id") { return .Some("Say for whom it is in targeting_flag_filters.") }
     let key = (Fields.read(sent.raw("linked_flag")) ?? Fields {}).text("key")
-    if key.len() == 0 { return .None }
+    if key.len() == 0 { return if says(sent, "linked_flag") && !says(sent, "linked_flag_id") { .Some("Say in linked_flag_id which flag it is.") } else { .None } }
     for (t, flag) in s.of_kind("flag") {
         if flag.text("key") != key { continue }
         f.set("linked_flag_id", "${t.id}")

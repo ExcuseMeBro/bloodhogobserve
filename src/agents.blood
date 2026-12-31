@@ -151,6 +151,7 @@ priv fn set_flag(given: Fields, now: i64) -> (str, bool) needs { Desk } {
             // What is left after dividing goes to the last one.
             let part = 100 / names.len()
             filters.set("multivariate", "{\"variants\":[${std.text.join(["{\"key\":${js(names[i])},\"name\":\"\",\"rollout_percentage\":${if i + 1 == names.len() { 100 - part * i } else { part }}}" for i in 0..names.len()], ",")}]}")
+            fit_payloads(mut filters)
         }
         if !filters.has("groups") { filters.set("groups", "[{\"properties\":[],\"rollout_percentage\":100}]") }
         change.set("filters", filters.json())

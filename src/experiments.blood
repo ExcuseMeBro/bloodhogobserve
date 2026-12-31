@@ -23,12 +23,12 @@ pub fn check_experiment(f: Fields, s: Settings, id: u64, sent: Fields) -> Option
     if says(Fields.read(f.raw("parameters")) ?? Fields {}, "custom_exposure_filter") { return .Some("Say in exposure_criteria which event counts, and not in custom_exposure_filter.") }
     if says(f, "feature_flag_rule_id") { return .Some("A flag has conditions here, and no rules. Leave out feature_flag_rule_id.") }
     let stats = Fields.read(f.raw("stats_config")) ?? Fields {}
+    for part in [stats.clone(), Fields.read(stats.raw("bayesian")) ?? Fields {}, Fields.read(stats.raw("cuped")) ?? Fields {}] { if wrong_field(part) is .Some(why) { return .Some(why.clone()) } }
     let method = stats.text("method")
     if method.len() > 0 && method != "bayesian" { return .Some("I compare the Bayesian way, and not the $method one.") }
-    if (Fields.read(stats.raw("cuped")) ?? Fields {}).yes("enabled") { return .Some("I can't use what people did before an experiment. Leave out cuped.") }
+    if says(Fields.read(stats.raw("cuped")) ?? Fields {}, "enabled") { return .Some("I can't use what people did before an experiment. Leave out cuped.") }
     let sure = Fields.read(stats.raw("bayesian")) ?? Fields {}
-    if sent.num("id") is .None {
-        // With an id it comes from an API, and can have names that are newer than this program.
+    if !is_copy(sent) {
         let odd = unknown_in(Fields.read(sent.raw("parameters")) ?? Fields {}, "${std.text.join([x.clone() for x in IN_PARAMETERS], " ")} minimum_detectable_effect variant_notes recommended_running_time recommended_sample_size custom_exposure_filter variant_screenshot_media_ids")
         if odd.len() > 0 { return .Some("I don't know $odd in the parameters of an experiment.") }
         let other = unknown_in(Fields.read(sent.raw("stats_config")) ?? Fields {}, "version method baseline_variant_key bayesian frequentist cuped timeseries")
@@ -48,6 +48,9 @@ priv fn exposure_of(f: Fields, s: Settings, variants: Vec<str>) -> Result<(str, 
     }
     if !is_one_of(["", "exclude", "first_seen"], e.text("multiple_variant_handling")) { return .Err("Who saw several variants can be left out with exclude, or count for the first one with first_seen.") }
     let how = Fields.read(e.raw("exposure_config")) ?? Fields {}
+    if wrong_field(e) is .Some(why) { return .Err(why.clone()) }
+    if wrong_field(how) is .Some(why) { return .Err(why.clone()) }
+    if how.all.len() > 0 && how.text("event").len() == 0 && how.text("kind") != "ActionsNode" && how.text("kind") != "ExperimentWarehouseNativeExposureConfig" { return .Err("Say in exposure_config which event counts.") }
     let odd = unknown_in(how, "kind event properties response version id name")
     if odd.len() > 0 { return .Err("I don't know $odd in exposure_config.") }
     if is_one_of(["ActionsNode", "ExperimentWarehouseNativeExposureConfig"], how.text("kind")) { return .Err("Somebody can only count from an event. Name it in exposure_config.") }
@@ -127,6 +130,7 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
         let odd = unknown_in(own, "id key name filters ensure_experience_continuity")
         if odd.len() > 0 { return .Err("I don't know $odd in the feature_flag of an experiment.") }
         if wrong_kind(own, [("filters", "object"), ("ensure_experience_continuity", "yes or no")]) is .Some(why) { return .Err(why.clone()) }
+        if own.raw("filters") == "null" { return .Err("filters has to be a JSON object.") }
         for k in ["filters", "ensure_experience_continuity"] { if own.has(k) && own.raw(k) != "null" { out.set(k, own.raw(k)) } }
     }
     if out.all.len() > 0 {
@@ -134,6 +138,7 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
         let more = unknown_in(filters, "groups multivariate payloads aggregation_group_type_index")
         if more.len() > 0 { return .Err("I don't know $more in the feature_flag of an experiment.") }
         if wrong_kind(filters, [("groups", "list"), ("multivariate", "object"), ("payloads", "object"), ("aggregation_group_type_index", "number")]) is .Some(why) { return .Err(why.clone()) }
+        if filters.raw("groups") == "null" { return .Err("groups has to be a list.") }
         if filters.raw("groups").starts_with("[") {
             let groups = list_of(filters.raw("groups"))
             let g = if groups.len() == 1 { Fields.read(groups[0]) ?? Fields {} } else { Fields {} }
@@ -147,6 +152,19 @@ pub fn flag_config(sent: Fields, now: Fields) -> Result<Fields, str> {
             many.set("variants", tidy_variants(many.raw("variants")))
             filters.set("multivariate", many.json())
             out.set("filters", filters.json())
+        }
+        // Somebody can say the same twice. PostHog leaves out the parameters then, without a word.
+        let whole = filters.clone()
+        if !whole.raw("groups").starts_with("[") { whole.set("groups", "[{\"rollout_percentage\":${if now.has("rollout_percentage") { now.raw("rollout_percentage") } else { "100" }}}]") }
+        if variants_of(whole).len() == 0 { whole.set("multivariate", "{\"variants\":${if now.has("feature_flag_variants") { tidy_variants(now.raw("feature_flag_variants")) } else { HALF_AND_HALF }}}") }
+        let flag = out.clone()
+        flag.set("filters", whole.json())
+        let then = told_in_parameters(flag)
+        let p = Fields.read(sent.raw("parameters")) ?? Fields {}
+        for k in IN_PARAMETERS {
+            let v = p.raw(k)
+            if v.len() == 0 || v == "null" || says_same(k, v, then.raw(k)) || (now.has(k) && says_same(k, v, now.raw(k))) { continue }
+            return .Err("parameters has another $k than feature_flag. Say it in feature_flag, and leave it out of parameters.")
         }
         return .Ok(out)
     }
@@ -262,6 +280,7 @@ pub fn shape_flag(mut s: Settings, key: str, how: Fields, now: i64) -> Option<st
         }
         if variants_of(filters).len() < 2 { return .Some("An experiment needs two variants or more.") }
         if for_groups(filters) { return .Some(ONLY_PEOPLE) }
+        if !(Fields.read(how.raw("filters")) ?? Fields {}).has("payloads") { fit_payloads(mut filters) }
         if how.has("filters") && change_flag(mut s, key, "filters", filters.json(), now) is .Some(why) { return .Some(why.clone()) }
         return if how.has("ensure_experience_continuity") { change_flag(mut s, key, "ensure_experience_continuity", how.raw("ensure_experience_continuity"), now) } else { .None }
     }
@@ -318,9 +337,10 @@ pub fn goal_of(raw: str, s: Settings) -> Result<Goal, str> {
     let m = Fields.read(raw) ?? return .Err("A metric has to be a JSON object.")
     let odd = unknown_in(m, "kind metric_type name series source goal uuid version response fingerprint conversion_window conversion_window_unit funnel_order_type breakdownFilter breakdownAttributionType breakdownAttributionValue ignore_zeros lower_bound_percentile upper_bound_percentile threshold value_format isSharedMetric sharedMetricId count_query funnels_query")
     if odd.len() > 0 { return .Err("I don't know $odd in a metric.") }
+    if wrong_field(m) is .Some(why) { return .Err(why.clone()) }
     let g = Goal { name: m.text("name") }
     if m.num("lower_bound_percentile") is .Some(_) || m.num("upper_bound_percentile") is .Some(_) { return .Err("I can't leave out the largest and smallest sums. Leave out lower_bound_percentile and upper_bound_percentile.") }
-    if m.yes("ignore_zeros") { return .Err("Everybody who saw a variant counts, also with nothing. Leave out ignore_zeros.") }
+    if says(m, "ignore_zeros") { return .Err("Everybody who saw a variant counts, also with nothing. Leave out ignore_zeros.") }
     if m.text("funnel_order_type").len() > 0 && m.text("funnel_order_type") != "ordered" { return .Err("I count steps in their order, with anything in between, and not ${m.text("funnel_order_type")}.") }
     if is_split(m) { return .Err("I can't split a metric by a property.") }
     let nodes = list_of(m.raw("series"))
@@ -360,6 +380,8 @@ pub fn event_sql(raw: str, s: Settings) -> Result<str, str> {
     let n = Fields.read(raw) ?? return .Err("An event has to be a JSON object.")
     let odd = unknown_in(n, IN_AN_EVENT)
     if odd.len() > 0 { return .Err("I don't know $odd in an event.") }
+    if wrong_field(n) is .Some(why) { return .Err(why.clone()) }
+    if n.all.len() == 0 { return .Err("Say which event it is, such as {\"kind\": \"EventsNode\", \"event\": \"order paid\"}.") }
     if n.text("kind").len() > 0 && n.text("kind") != "EventsNode" { return .Err("I can only count events, and not ${n.text("kind")}.") }
     let name = if n.has("event") { n.raw("event") } else { n.raw("id") }
     let parts: Vec<str> = []
@@ -480,6 +502,8 @@ pub fn arms_of(f: Fields, s: Settings) -> Vec<str> {
 
 /// `{"kind": "ExperimentQuery", "experiment_id": 5, "metric": {…}}`.
 pub fn experiment_answer(q: Fields, now: i64) -> Result<str, str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let odd = unknown_in(q, "kind experiment_id metric name response version tags modifiers precomputation_mode bloodstat_page")
+    if odd.len() > 0 { return .Err("I don't know $odd in an ExperimentQuery.") }
     let s = Desk.read()
     let at = s.find_thing("experiment", q.raw("experiment_id")) ?? return .Err("There is no experiment ${q.raw("experiment_id")}.")
     let f = s.things[at].fields()

@@ -337,10 +337,9 @@ pub fn change_flag_page(req: http.Request, ask: Ask) -> http.Response needs { St
             for i in 0..keys.len() {
                 let part = if i < shares.len() { shares[i].trim().clone() } else { "" }
                 if keys[i].len() == 0 {
-                    if part.len() > 0 || (i < values.len() && values[i].trim().len() > 0) { why = "Give every variant a name, or empty its row." }
-                    continue
-                }
-                if typed_number(part) is .None { why = "Say how many percent get ${keys[i]}." }
+                    if part.len() == 0 && (i >= values.len() || values[i].trim().len() == 0) { continue }
+                    why = "Give every variant a name, or empty its row."
+                } else if typed_number(part) is .None { why = "Say how many percent get ${keys[i]}." }
                 let v = Fields.read(if i < had.len() { had[i] } else { "{\"key\":\"\",\"name\":\"\"}" }) ?? Fields {}
                 for x in had { if (Fields.read(x) ?? Fields {}).text("key") == keys[i] { v = Fields.read(x) ?? Fields {} } }
                 v.set("key", js(keys[i]))
@@ -827,6 +826,10 @@ pub fn change_survey_page(req: http.Request, ask: Ask) -> http.Response needs { 
             for x in had { if ids[i].len() > 0 && x.text("id") == ids[i] { q = x.clone() } }
             let (same_kind, same_more) = (q.all.len() > 0 && kind_shown(q) == kinds[i], more_shown(q) == mores[i])
             if ids[i].len() > 0 { q.set("id", js(ids[i])) }
+            if !same_kind {
+                // What only fits the old kind of answer goes, such as its choices, and what came after which of them.
+                q.all.retain({ x => !is_one_of(["choices", "hasOpenChoice", "shuffleOptions", "branching", "link", "scale", "display", "lowerBoundLabel", "upperBoundLabel"], x.0) })
+            }
             q.set("type", js(if kinds[i].starts_with("rating") { "rating" } else { kinds[i] }))
             q.set("question", js(texts[i]))
             if same_kind && same_more {

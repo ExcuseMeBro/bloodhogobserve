@@ -46,7 +46,11 @@ pub fn Fields.num(f: Fields, key: str) -> Option<f64> {
     if v is .Some(x) { x.num() } else { .None }
 }
 
-pub fn Fields.yes(f: Fields, key: str) -> bool { f.raw(key) == "true" }
+/// Whether a field says yes. Some programs write `"true"`.
+pub fn Fields.yes(f: Fields, key: str) -> bool {
+    let raw = f.raw(key)
+    raw == "true" || (raw.len() == 6 && raw.ascii_lower_str() == "\"true\"")
+}
 
 pub fn Fields.set(mut f: Fields, key: str, raw: str) {
     match f.all.find_index({ x => x.0 == key }) {
@@ -190,18 +194,20 @@ priv fn blank(kind: str) -> str {
 const MORE_NAMES: [(str, str); 4] = [
     ("flag", "id created_by created_at updated_at rollout_percentage is_simple_flag evaluation_tags evaluation_environments rollback_conditions performed_rollback auto_rollback search_match_type _create_in_folder _should_create_usage_dashboard"),
     ("cohort", "id created_by created_at updated_at realtime_enabled _create_in_folder _create_static_person_ids"),
-    ("experiment", "id created_by created_at updated_at version holdout_id secondary_metrics saved_metrics saved_metrics_ids filters stats_config scheduling_config only_count_matured_users primary_metrics_ordered_uuids secondary_metrics_ordered_uuids allow_unknown_events exposure_criteria update_feature_flag_params can_freeze_exposure resolved_exposure_event health original_experiment feature_flag_rule_id repository search_match_type _create_in_folder"),
+    ("experiment", "id created_by created_at updated_at version holdout_id secondary_metrics saved_metrics saved_metrics_ids filters stats_config scheduling_config only_count_matured_users primary_metrics_ordered_uuids secondary_metrics_ordered_uuids allow_unknown_events exposure_criteria update_feature_flag_params can_freeze_exposure resolved_exposure_event health original_experiment feature_flag_rule_id flag_cleanup_task_id repository search_match_type _create_in_folder"),
     ("survey", "id created_by created_at updated_at targeting_flag_id targeting_flag_filters remove_targeting_flag repeat_until_stopped _create_in_folder"),
 ]
 
 const SAY_SHARE: str = "Say the share in filters, such as {\"groups\": [{\"properties\": [], \"rollout_percentage\": 10}]}."
 
+/// Whether this comes from an API, and not from somebody who wrote it. Then it can have names that are newer than this program.
+pub fn is_copy(f: Fields) -> bool { (f.has("id") && f.raw("id") != "null") || f.text("created_at").len() > 0 }
+
 /// Reads what a program sends about one of these things, or says what is wrong with it. A name that nobody knows is a typing
-/// mistake: without a word about it, a flag could be on for everybody. What comes from an API has an id, and can have names
-/// that are newer than this program.
+/// mistake: without a word about it, a flag could be on for everybody.
 pub fn read_sent(kind: str, body: str, is_new: bool) -> Result<Fields, str> {
     let f = Fields.read(body) ?? return .Err("Send the fields as a JSON object.")
-    let copy = f.has("id") && f.raw("id") != "null"
+    let copy = is_copy(f)
     let names = std.text.join([x.0.clone() for x in (Fields.read(blank(kind)) ?? Fields {}).all], " ")
     for (k, more) in MORE_NAMES { if k == kind { names = "$names $more description team_id project_id" } }
     let odd = unknown_in(f, names)
@@ -214,13 +220,18 @@ pub fn read_sent(kind: str, body: str, is_new: bool) -> Result<Fields, str> {
             _ => "I don't know $odd in a survey. Where and when it opens goes in conditions."
         })
     }
-    // Some programs write `"true"`.
     for name in ["active", "archived", "deleted", "ensure_experience_continuity", "is_static", "only_count_matured_users", "update_feature_flag_params", "remove_targeting_flag", "repeat_until_stopped", "enable_partial_responses"] {
-        if !f.has(name) || f.raw(name) == "null" { continue }
+        if !f.has(name) { continue }
+        if f.raw(name) == "null" {
+            // Nothing is neither yes nor no. A flag would be on with it.
+            if name == "active" || (!copy && is_one_of(["archived", "deleted", "is_static", "only_count_matured_users", "update_feature_flag_params"], name)) { return .Err("$name has to be true or false.") }
+            f.all.retain({ x => x.0 != name })
+            continue
+        }
         if f.raw(name).starts_with("[") || !is_yes_or_no(f.raw(name)) { return .Err("$name has to be true or false.") }
         f.set(name, if says_yes(f.raw(name)) { "true" } else { "false" })
     }
-    if !copy && says(f, "status") { return .Err("status says how it is now. ${if kind == "flag" { "Change active" } else { "Start it with launch/, and stop it with end/" }} instead.") }
+    if !copy && says(f, "status") && !(if kind == "flag" { f.has("active") } else { f.has("start_date") || f.has("end_date") }) { return .Err("status says how it is now. ${if kind == "flag" { "Change active" } else { "Start it with launch/, and stop it with end/" }} instead.") }
     let kinds: Vec<(str, str)> = match kind {
         "flag" => [("filters", "object"), ("rollout_percentage", "number")]
         "cohort" => [("name", "text"), ("filters", "object"), ("query", "object"), ("groups", "list"), ("_create_static_person_ids", "list")]
@@ -228,13 +239,15 @@ pub fn read_sent(kind: str, body: str, is_new: bool) -> Result<Fields, str> {
         _ => [("name", "text"), ("start_date", "text"), ("end_date", "text"), ("questions", "list"), ("conditions", "object"), ("appearance", "object"), ("linked_flag", "object"), ("linked_flag_id", "number"), ("targeting_flag", "object"), ("targeting_flag_id", "number"), ("targeting_flag_filters", "object"), ("responses_limit", "number")]
     }
     if wrong_kind(f, kinds) is .Some(why) { return .Err(why.clone()) }
-    for name in ["start_date", "end_date"] { if f.text(name).len() > 0 && parse_time(f.text(name)) is .None { return .Err("I can't read '${f.text(name)}' in $name as a time. Write it as 2026-12-31T10:00:00Z.") } }
+    if wrong_field(f) is .Some(why) { return .Err(why.clone()) }
+    for name in ["start_date", "end_date"] { if f.raw(name).starts_with("\"") && parse_time(f.text(name)) is .None { return .Err("I can't read '${f.text(name)}' in $name as a time. Write it as 2026-12-31T10:00:00Z.") } }
     let filters = Fields.read(f.raw("filters")) ?? Fields {}
     match kind {
         "flag" => if f.has("filters") && f.raw("filters") == "null" { return .Err("filters has to be a JSON object.") } else if f.num("rollout_percentage") is .Some(n) {
             // The oldest programs say it twice.
             let groups = list_of(filters.raw("groups"))
             if groups.len() != 1 || ((Fields.read(groups[0]) ?? Fields {}).num("rollout_percentage") ?? 100.0) != n { return .Err(SAY_SHARE) }
+            f.all.retain({ x => x.0 != "rollout_percentage" })
         }
         "cohort" => {
             let odd = unknown_in(filters, "properties filterTestAccounts")
@@ -247,6 +260,11 @@ pub fn read_sent(kind: str, body: str, is_new: bool) -> Result<Fields, str> {
         }
         "survey" => if !is_new && !copy && (says(f, "linked_flag") || says(f, "targeting_flag")) { return .Err("Say it with linked_flag_id, or with targeting_flag_filters.") }
         _ => {}
+    }
+    // An old flag from somewhere else can have values for variants that it had once.
+    if kind == "flag" && copy && is_new && filters.has("payloads") {
+        fit_payloads(mut filters)
+        f.set("filters", filters.json())
     }
     .Ok(f)
 }

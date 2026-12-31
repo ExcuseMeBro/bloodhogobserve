@@ -50,6 +50,7 @@ Each answer leads to the person who gave it and, if there is one, to the recordi
 
 - [`flags.mjs`](../bench/flags.mjs) lets PostHog's own server SDK decide 200,000 times by itself, for 100 flags with every kind of condition that it knows. Bloodstat gave the same answer each time.
 - [`chances.py`](../bench/chances.py) makes 60 experiments. Bloodstat and PostHog's own statistics came to the same numbers for all of them.
+- [`mistakes.py`](../bench/mistakes.py) misspells, empties and changes every field in good requests, 10,000 times. Bloodstat refuses a mistake and says why, so a flag never goes to more people because of one.
 - [`parity.mjs`](../bench/parity.mjs) makes a flag, an experiment and a survey, uses them in a real browser, and checks what came of it.
 
 ## Things to know

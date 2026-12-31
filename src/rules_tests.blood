@@ -438,7 +438,7 @@ test "what isn't sent stays, and nothing is for everybody by accident" {
         let same = (Fields.read(get_json("$api/feature_flags/2/", s.key)) ?? Fields {}).raw("filters")
         for (filters, why) in [("{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}", "is here already"), ("{$two,\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}", "is here already"), (same.replace("\"pro\"", "\"free\""), "a part of everybody"), ("{\"multivariate\":{\"variants\":[{\"key\":\"control\",\"rollout_percentage\":50},{\"key\":\"test\",\"rollout_percentage\":50}]}}", "is here already")] { assert says_no("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"pro\",\"feature_flag\":{\"filters\":$filters}}", why) }
         assert made_by("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"pro\",\"feature_flag\":{\"filters\":$same,\"ensure_experience_continuity\":false},\"stats_config\":{\"method\":\"bayesian\",\"baseline_variant_key\":\"control\"}}").contains("\"id\":3,")
-        let others = "{\"filters\":{\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":50},{\"key\":\"b\",\"rollout_percentage\":50}]}}}"
+        let others = "{\"filters\":{\"payloads\":{},\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":50},{\"key\":\"b\",\"rollout_percentage\":50}]}}}"
         assert http.call(.Post, "$api/experiments/3/launch/", me, "").status == 200
         let r = http.call(.Patch, "$api/feature_flags/2/", me, others)
         assert r.status == 400 && body_of(r).contains("The experiment E is running with the variant control") && http.call(.Patch, "$api/feature_flags/2/", me, "{\"filters\":{\"multivariate\":null}}").status == 400
@@ -458,7 +458,7 @@ test "what isn't sent stays, and nothing is for everybody by accident" {
         assert html.contains("<textarea name=\"filters\"") && !html.contains("multivariate") && given(flags_of(s.token, "\"distinct_id\":\"ada\",\"person_properties\":{\"plan\":\"pro\"}", ""), "pro") == "on"
 
         // A condition of a cohort with a gap in it would be about everybody.
-        for (rule, why) in [("{}", "has a type"), ("{\"type\":\"OR\",\"values\":[]}", "has to have one in it"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\"}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_not\",\"value\":[]}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"value\":null}", "plan needs a value"), ("5", "a JSON object")] { assert says_no("cohorts", s.key, "{\"name\":\"gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},$rule]}}}", why) }
+        for (rule, why) in [("{}", "has a type"), ("{\"type\":\"OR\",\"values\":[]}", "has to have one in it"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\"}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_not\",\"value\":[]}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\",\"value\":null}", "plan needs a value"), ("{\"type\":\"person\",\"key\":\"plan\",\"value\":\"pro\"}", "plan needs an operator"), ("5", "a JSON object")] { assert says_no("cohorts", s.key, "{\"name\":\"gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},$rule]}}}", why) }
         assert made_by("cohorts", s.key, "{\"name\":\"no gap\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"OR\",\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"},{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"exact\",\"value\":\"\"}]}]}}}").contains("\"name\":\"no gap\"")
     }
 }
@@ -485,7 +485,31 @@ test "a mistake in a name is refused, and not left out" {
             ("\"deleted\":\"yes\"", "deleted has to be true or false"),
             ("\"active\":[]", "active has to be true or false"),
             ("\"filters\":null", "filters has to be"),
-            ("\"id\":7,\"groups\":[{\"rollout_percentage\":10}]", "I don't know groups")
+            ("\"id\":7,\"groups\":[{\"rollout_percentage\":10}]", "I don't know groups"),
+            ("\"active\":null", "active has to be true or false"),
+            ("\"deleted\":null", "deleted has to be true or false"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\",\"negation\":true}],\"rollout_percentage\":100}]}", "not with negation"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\",\"negation\":\"true\"}],\"rollout_percentage\":100}]}", "negation has to be true or false"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"id\",\"type\":\"cohort\",\"value\":1,\"operator\":\"is_not\"}],\"rollout_percentage\":100}]}", "in a cohort or not_in it"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"id\",\"type\":\"cohort\",\"value\":1,\"operator\":\"exact\"}],\"rollout_percentage\":100}]}", "in a cohort or not_in it"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"two\",\"type\":\"flag\",\"operator\":\"exact\",\"value\":true}],\"rollout_percentage\":100}]}", "the operator flag_evaluates_to"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"two\",\"type\":\"flag\",\"operator\":\"flag_evaluates_to\"}],\"rollout_percentage\":100}]}", "the flag two needs a value"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"two\",\"type\":\"flag\",\"operator\":\"flag_evaluates_to\",\"value\":[\"test\"]}],\"rollout_percentage\":100}]}", "the flag two needs a value"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"size\",\"type\":\"group\",\"operator\":\"gt\",\"value\":5}],\"rollout_percentage\":100}]}", "for people"),
+            ("\"filters\":{\"aggregation_group_type_index\":0,\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\"}],\"rollout_percentage\":100}]}", "only ask about the group"),
+            ("\"filters\":{\"aggregation_group_type_index\":0,\"groups\":[{\"properties\":[{\"key\":\"size\",\"type\":\"group\",\"group_type_index\":1,\"operator\":\"gt\",\"value\":5}],\"rollout_percentage\":100}]}", "needs the group_type_index 0"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"icontains\",\"value\":[\"pro\"]}],\"rollout_percentage\":100}]}", "icontains needs a text"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"icontains_multi\",\"value\":\"pro\"}],\"rollout_percentage\":100}]}", "needs a list"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"gt\",\"value\":[5]}],\"rollout_percentage\":100}]}", "gt needs a number"),
+            ("\"filters\":{\"groups\":[{\"properties\":[],\"variant\":\"gone\"}]}", "there is no such variant"),
+            ("\"filters\":{\"groups\":[{\"properties\":[]}],\"payloads\":{\"tru\":\"1\"}}", "payloads has a value for tru"),
+            ("\"evaluation_runtime\":[\"server\"]", "evaluation_runtime has to be a text"),
+            ("\"evaluation_contexts\":[5]", "a list of names"),
+            ("\"filters\":{\"groups\":[{}]}", "One of the groups is empty"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":[\"plan\"],\"type\":\"person\",\"operator\":\"is_not\",\"value\":\"x\"}]}]}", "The key of a condition is a text"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"is_not\",\"value\":[[\"x\"]]}]}]}", "has to be a text, a number"),
+            ("\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"\",\"value\":\"x\"}]}]}", "operator has to be a text"),
+            ("\"filters\":{\"holdout\":{\"id\":1,\"exclusion_percentage\":120},\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]}", "A holdout needs")
         ] {
             assert says_no("feature_flags", s.key, "{\"key\":\"x\",$body}", why)
             let r = http.call(.Patch, "$api/feature_flags/1/", me, "{$body}")
@@ -515,7 +539,13 @@ test "a mistake in a name is refused, and not left out" {
             ("\"filters\":{\"events\":[{\"id\":\"paid\"}]}", "the oldest form"),
             ("\"start_date\":\"soon\"", "as a time"),
             ("\"start_date\":\"2026-12-31T10:00:00Z\",\"end_date\":\"2026-12-30T10:00:00Z\"", "ends after its start"),
-            ("\"status\":\"running\"", "Start it with launch/")
+            ("\"status\":\"running\"", "Start it with launch/"),
+            ("\"stats_config\":{\"baseline_variant_key\":[\"test\"]}", "baseline_variant_key has to be a text"),
+            ("\"exposure_criteria\":{\"exposure_config\":{\"kind\":\"ExperimentEventExposureConfig\",\"properties\":[]}}", "which event counts"),
+            ("\"metrics\":[{\"metric_type\":\"mean\",\"source\":{}}]", "Say which event it is"),
+            ("\"metrics\":[{\"metric_type\":\"funnel\",\"series\":[{\"event\":\"paid\"}],\"conversion_window\":\"soon\",\"conversion_window_unit\":\"day\"}]", "conversion_window has to be a number"),
+            ("\"feature_flag\":{\"filters\":{\"multivariate\":{\"variants\":[{\"key\":\"a\",\"rollout_percentage\":50},{\"key\":\"b\",\"rollout_percentage\":50}]}}},\"parameters\":{\"rollout_percentage\":10}", "parameters has another rollout_percentage"),
+            ("\"feature_flag\":{\"ensure_experience_continuity\":true},\"parameters\":{\"feature_flag_variants\":[{\"key\":\"a\",\"rollout_percentage\":50},{\"key\":\"b\",\"rollout_percentage\":50}]}", "parameters has another feature_flag_variants")
         ] { for key in ["new", "two"] { assert says_no("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"$key\",$body}", why) } }
         for (body, why) in [
             ("\"is_static\":true,\"_create_static_person_ids\":\"u1\"", "has to be a list"),
@@ -533,7 +563,13 @@ test "a mistake in a name is refused, and not left out" {
             ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":[{\"type\":\"event\",\"key\":\"big\",\"value\":[]}]}]}}", "big needs a value"),
             ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":[{\"type\":\"person\",\"key\":\"big\",\"value\":\"x\"}]}]}}", "the type event"),
             ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"event_filters\":{\"type\":\"AND\",\"values\":[]}}]}}", "has to have one in it"),
-            ("\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT person_id FROM events\",\"limit\":5}", "LIMIT")
+            ("\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT person_id FROM events\",\"limit\":5}", "LIMIT"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":[\"paid\"],\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"negation\":true}]}}", "as text"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"explicit_datetime_to\":7}]}}", "explicit_datetime_to has to be a text"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"type\":\"behavioral\",\"key\":\"paid\",\"event_type\":\"events\",\"value\":\"performed_event\",\"time_value\":30,\"time_interval\":\"day\",\"negation\":null}]}}", "negation has to be true or false"),
+            ("\"filters\":{\"properties\":{\"values\":[{\"type\":\"person\",\"key\":\"plan\",\"operator\":\"is_set\"}]}}", "has a type: AND or OR"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\",\"negation\":\"maybe\"}]}}", "negation has to be true or false"),
+            ("\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"key\":\"id\",\"type\":\"cohort\",\"value\":1,\"operator\":\"is_not\"}]}}", "in a cohort or not_in it")
         ] { assert says_no("cohorts", s.key, "{\"name\":\"C\",$body}", why) }
         for (body, why) in [
             ("\"conditions\":{\"urls\":\"/pricing\"}", "I don't know urls"),
@@ -545,16 +581,64 @@ test "a mistake in a name is refused, and not left out" {
             ("\"linked_flag\":1", "linked_flag has to be"),
             ("\"linked_flag_key\":\"on\"", "I don't know linked_flag_key"),
             ("\"responses_limit\":\"many\"", "responses_limit has to be a number"),
-            ("\"start_date\":\"today\"", "as a time")
+            ("\"start_date\":\"today\"", "as a time"),
+            ("\"conditions\":{\"linkedFlagVariant\":\"test\"}", "needs a linked_flag_id"),
+            ("\"conditions\":{\"linkedFlagVariant\":\"gone\"},\"linked_flag_id\":2", "The flag two has no variant gone"),
+            ("\"conditions\":{\"actions\":[{\"id\":3}]}", "actions has to be"),
+            ("\"linked_flag\":{\"id\":1}", "Say in linked_flag_id"),
+            ("\"targeting_flag\":{\"key\":\"beta\"}", "targeting_flag_filters")
         ] { assert says_no("surveys", s.key, "{\"name\":\"S\",\"questions\":[{\"type\":\"open\",\"question\":\"Why?\"}],$body}", why) }
         assert [x.0.json.clone() for x in s_flags()] == before && ["experiment", "cohort", "survey"].all({ k => Desk.read().of_kind(k).len() == 0 })
         assert body_of(http.call(.Post, "$api/query/", me, "{\"query\":{\"kind\":\"HogQLQuery\",\"query\":\"SELECT event FROM events\",\"limit\":5}}")).contains("Put LIMIT")
 
+        // A question with a wrong kind of value isn't another question.
+        for (query, why) in [
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"dateRange\":[]}", "dateRange has to be a JSON object"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"dateRange\":{\"date_from\":\"\"}}", "date_from has to be a text"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{}]}", "Say which event it is"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":[\"a\"]}]}", "event has to be a text"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\",\"properties\":7}]}", "properties has to be a list"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"properties\":[{\"key\":\"b\",\"type\":null,\"value\":\"c\"}]}", "type has to be a text"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"properties\":{\"type\":\"AND\",\"values\":\"b\"}}", "a list of conditions"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"breakdownFilter\":{\"breakdown\":7}}", "the name of a property"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"breakdownFilter\":{\"breakdowns\":[{\"name\":\"b\"}]}}", "I don't know name in breakdowns"),
+            ("{\"kind\":\"TrendsQuery\",\"series\":[{\"event\":\"a\"}],\"trendsFilter\":{\"formulaNodes\":[{\"formla\":\"A\"}]}}", "formulaNodes is a list"),
+            ("{\"kind\":\"FunnelsQuery\",\"series\":[{\"event\":\"a\"},{\"event\":\"b\"}],\"funnelsFilter\":{\"funnelWindowInterval\":\"long\"}}", "funnelWindowInterval has to be a number"),
+            ("{\"kind\":\"RetentionQuery\"}", "Say in retentionFilter"),
+            ("{\"kind\":\"RetentionQuery\",\"retentionFilter\":{\"cumulative\":\"maybe\"}}", "cumulative has to be true or false")
+        ] {
+            let r = http.call(.Post, "$api/query/", me, "{\"query\":$query}")
+            if r.status != 400 || !body_of(r).contains(why) { let _ = dbg("$query: ${body_of(r)}") }
+            assert r.status == 400 && body_of(r).contains(why)
+        }
+
         // What an API gave can have newer names, and some programs write true as text.
         assert http.call(.Patch, "$api/feature_flags/1/", me, "{\"id\":1,\"newer\":5,\"rollout_percentage\":100,\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}]},\"active\":\"false\"}").status == 200 && http.call(.Patch, "$api/feature_flags/1/", me, "{\"description\":\"The way in\",\"tags\":[\"home\"]}").status == 200 && !flags_of(s.token, "\"distinct_id\":\"ada\"", "").has("on")
         assert made_by("cohorts", s.key, "{\"name\":\"Empty\",\"is_static\":\"true\"}").contains("\"is_static\":true") && made_by("cohorts", s.key, "{\"id\":9,\"name\":\"Copy\",\"is_static\":true,\"newer\":1,\"query\":{\"kind\":\"ActorsQuery\"}}").contains("\"count\":0,")
+        // A copy can lose its id, and have what a flag had once. Then its share changes, and it goes back whole.
+        let clone = Fields.read(get_json("$api/feature_flags/2/", s.key)) ?? Fields {}
+        clone.all.retain({ x => x.0 != "id" })
+        clone.set("key", "\"clone\"")
+        assert made_by("feature_flags", s.key, clone.json()).contains("\"key\":\"clone\"")
+        let old = Fields.read(made_by("feature_flags", s.key, "{\"id\":77,\"key\":\"old\",\"rollout_percentage\":40,\"filters\":{\"groups\":[{\"properties\":[{\"key\":\"n\",\"type\":\"person\",\"operator\":\"min\",\"value\":5}],\"rollout_percentage\":40}],\"payloads\":{\"gone\":\"1\",\"true\":\"2\"}}}")) ?? Fields {}
+        let number = old.raw("id")
+        assert old.raw("filters").contains("\"payloads\":{\"true\":\"2\"}") && old.raw("filters").contains("\"operator\":\"gte\"") && http.call(.Patch, "$api/feature_flags/$number/", me, "{\"filters\":{\"groups\":[{\"properties\":[],\"rollout_percentage\":10}]}}").status == 200
+        let now = Fields.read(get_json("$api/feature_flags/$number/", s.key)) ?? Fields {}
+        now.set("active", "false")
+        assert !now.has("rollout_percentage") && body_of(http.call(.Patch, "$api/feature_flags/$number/", me, now.json())).contains("\"active\":false")
+        for key in ["clone", "old"] { assert http.call(.Delete, "$api/feature_flags/${s_flags()[s_flags().find_index({ x => x.1.text("key") == key }) ?? 0].0.id}/", me).status == 204 }
+        // The opposite as text, and a survey that loses its flag.
+        for (who, plan) in [("ada", "pro"), ("ben", "free"), ("cleo", "free")] { assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"$$identify\",\"distinct_id\":\"$who\",\"$$set\":{\"plan\":\"$plan\"}}").status == 200 }
+        assert made_by("cohorts", s.key, "{\"name\":\"Not pro\",\"filters\":{\"properties\":{\"type\":\"AND\",\"values\":[{\"key\":\"plan\",\"type\":\"person\",\"operator\":\"exact\",\"value\":\"pro\",\"negation\":\"true\"}]}}}").contains("\"count\":2,")
+        let asked = Fields.read(made_by("surveys", s.key, "{\"name\":\"S\",\"questions\":[{\"type\":\"open\",\"question\":\"Why?\"}],\"conditions\":{\"url\":\"/a\",\"linkedFlagVariant\":\"test\"},\"linked_flag_id\":2}")) ?? Fields {}
+        assert asked.raw("conditions").contains("linkedFlagVariant")
+        let free = body_of(http.call(.Patch, "$api/surveys/${asked.text("id")}/", me, "{\"linked_flag_id\":null}"))
+        assert !free.contains("linkedFlagVariant") && free.contains("\"url\":\"/a\"")
         // Nobody gets this flag, and its experiment says so.
         assert http.call(.Patch, "$api/feature_flags/2/", me, "{\"filters\":{\"groups\":[]}}").status == 200 && made_by("experiments", s.key, "{\"name\":\"E\",\"feature_flag_key\":\"two\"}").contains("\"rollout_percentage\":0,")
+        // The same said twice is fine.
+        assert made_by("experiments", s.key, "{\"name\":\"Twice\",\"feature_flag_key\":\"twice\",\"feature_flag\":{\"filters\":{\"groups\":[{\"rollout_percentage\":10}]}},\"parameters\":{\"rollout_percentage\":10,\"feature_flag_variants\":[{\"key\":\"control\",\"split_percent\":50},{\"key\":\"test\",\"split_percent\":50}]}}").contains("\"rollout_percentage\":10,")
+        assert http.call(.Delete, "$api/experiments/${Desk.read().of_kind("experiment")[1].0.id}/", me).status == 204 && http.call(.Delete, "$api/feature_flags/${s_flags()[2].0.id}/", me).status == 204
 
         // An agent can make a mistake too.
         for (args, why) in [("\"percentage\":10", "I don't know percentage"), ("\"share\":\"10\"", "share has to be a number"), ("\"share\":10,\"filters\":{\"groups\":[{\"properties\":[]}]}", "not with both"), ("\"variants\":[{\"key\":\"a\",\"share\":90}]", "a list of names"), ("\"share\":110", "from 0 to 100"), ("\"on\":\"off\"", "on has to be true or false")] {
@@ -581,7 +665,7 @@ test "a form with something missing in it isn't saved, and keeps what somebody t
         let survey = "do=save&id=&name=S&url=&flag=&q_text=Why%3F&q_kind=open&q_more=&q_id="
         for (path, body, why, stays) in [
             ("/flag", "$flag&share=", "how many percent", ""), ("/flag", "$flag&share=ten", "how many percent", "value=\"ten\""), ("/flag", "$flag&share=150", "from 0 to 100", "value=\"150\""), ("/flag", "$flag&share=5&t_key=&t_op=exact&t_val=pro", "Say which property “pro” is about", "value=\"pro\""), ("/flag", "$flag&share=5&t_key=plan&t_op=icontains&t_val=+", "Say what plan should be", "value=\"plan\"")
-            ("/flag", "$flag&share=5&t_key=&t_op=is_set&t_val=", "Say which property that is about", "value=\"is_set\" selected"), ("/flag", "$flag&share=5&v_key=&v_share=40&v_payload=", "Give every variant a name", ""), ("/flag", "$flag&share=5&v_key=a&v_share=&v_payload=", "how many percent get a", "value=\"a\""), ("/flag", "$flag&share=5&t_key=age&t_op=gt&t_val=old", "gt needs a number", "value=\"old\"")
+            ("/flag", "$flag&share=5&t_key=&t_op=is_set&t_val=", "Say which property that is about", "value=\"is_set\" selected"), ("/flag", "$flag&share=5&v_key=&v_share=40&v_payload=", "Give every variant a name", "value=\"40\""), ("/flag", "$flag&share=5&v_key=a&v_share=&v_payload=", "how many percent get a", "value=\"a\""), ("/flag", "$flag&share=5&t_key=age&t_op=gt&t_val=old", "gt needs a number", "value=\"old\"")
             ("/cohort", "$deed$person&d_did=no&d_event=&d_times=1&d_days=30&d_was=", "Say which event", "value=\"no\" selected"), ("/cohort", "$deed$person&d_did=yes&d_event=&d_times=4&d_days=30&d_was=", "Say which event", "value=\"4\""), ("/cohort", "$deed&d_did=yes&d_event=paid&d_times=&d_days=30&d_was=", "how many times they did paid", "value=\"paid\""), ("/cohort", "$deed&d_did=yes&d_event=paid&d_times=1&d_days=9999&d_was=", "from 1 to 3650", "value=\"9999\"")
             ("/cohort", "$deed&d_did=yes&d_event=paid&d_times=2&d_days=7&d_was=&t_key=&t_op=exact&t_val=pro", "Say which property “pro” is about", "value=\"pro\"")
             ("/experiment", "$trial&v_key=&v_share=20&g_event=paid&g_how=did&g_of=", "Give the variant with 20% a name", "value=\"20\""), ("/experiment", "do=save&name=E&key=e&v_key=a&v_share=100&v_key=b&v_share=&g_event=paid&g_how=did&g_of=", "how many percent get b", "value=\"b\""), ("/experiment", "do=save&name=E&key=e&v_key=&v_share=&g_event=paid&g_how=did&g_of=", "Say which variants there are", "")
@@ -598,6 +682,14 @@ test "a form with something missing in it isn't saved, and keeps what somebody t
         assert http.call(.Post, "/cohort", me, "$deed$person&d_did=no&d_event=paid&d_times=1&d_days=7&d_was=").status == 303
         let id = Desk.read().of_kind("cohort")[0].0.id
         assert http.call(.Post, "/cohort", me, "do=save&id=$id&plain=1&name=C&every=all$person&d_did=no&d_event=&d_times=1&d_days=7&d_was=paid").status == 303 && !Desk.read().of_kind("cohort")[0].1.raw("filters").contains("paid")
+        // A question becomes another kind, and what only fitted the old one goes.
+        assert http.call(.Post, "/survey", me, "do=save&id=&name=S&url=&flag=&q_text=Which%3F&q_kind=single_choice&q_more=Yes%2C+No&q_id=").status == 303
+        let (survey_id, question) = (Desk.read().of_kind("survey")[0].0.id, (Fields.read(list_of(Desk.read().of_kind("survey")[0].1.raw("questions"))[0]) ?? Fields {}).text("id"))
+        for (kind, has) in [("open", "\"type\":\"open\""), ("rating10", "\"scale\":10")] {
+            assert http.call(.Post, "/survey", me, "do=save&id=$survey_id&name=S&url=&flag=&q_text=Which%3F&q_kind=$kind&q_more=&q_id=$question").status == 303
+            let now = Desk.read().of_kind("survey")[0].1.raw("questions")
+            assert now.contains(has) && !now.contains("choices") && body_of(http.call(.Get, "/survey?id=$survey_id", me)).contains("name=\"q_more\" value=\"\"")
+        }
         assert http.call(.Post, "/flag", me, "$flag&share=7$person&t_key=&t_op=exact&t_val=&v_key=&v_share=&v_payload=").status == 303 && s_flags()[0].1.raw("filters").contains("\"value\":[\"pro\"]}],\"rollout_percentage\":7")
     }
 }

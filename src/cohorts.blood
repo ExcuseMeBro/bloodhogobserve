@@ -33,13 +33,15 @@ pub fn cohort_sql(f: Fields, s: Settings, id: u64, inside: u64, depth: u64) -> R
 priv fn gap_in(raw: str, kinds: Vec<str>, depth: u64) -> Option<str> {
     if depth > 8 { return .Some("These conditions go too deep.") }
     let f = Fields.read(raw) ?? return .Some("A condition has to be a JSON object.")
-    if f.has("values") { return gap_in_list(f.raw("values"), kinds, depth) }
+    if f.has("values") { return if is_one_of(["AND", "OR"], f.text("type").ascii_upper_str()) { gap_in_list(f.raw("values"), kinds, depth) } else { .Some("A group of conditions has a type: AND or OR.") } }
+    if f.raw("negation") == "null" { return .Some("negation has to be true or false.") }
     let kind = f.text("type")
     if !kinds.contains(kind) { return .Some(if kinds.len() == 1 { "A condition on the event has the type event." } else { "A condition of a cohort has a type: person, behavioral or cohort." }) }
     if kind == "behavioral" {
         let more = f.raw("event_filters")
         return if more.len() == 0 || more == "null" || more == "[]" { .None } else if more.starts_with("[") { gap_in_list(more, ["event"], depth) } else { gap_in(more, ["event"], depth + 1) }
     }
+    if kind == "person" && f.text("operator").len() == 0 { return .Some("The condition about ${f.text("key")} needs an operator, such as exact.") }
     if kind == "cohort" || is_one_of(["is_set", "is_not_set"], f.text("operator")) || values_of(f).len() > 0 { .None } else { .Some("The condition about ${f.text("key")} needs a value.") }
 }
 
