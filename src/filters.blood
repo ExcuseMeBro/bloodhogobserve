@@ -1,0 +1,131 @@
+/// Conditions the way PostHog writes them, as JSON, turned into SQL.
+namespace bloodstat
+
+const SIGNS: [str; 14] = ["exact", "is_not", "icontains", "not_icontains", "regex", "not_regex", "gt", "gte", "lt", "lte", "is_set", "is_not_set", "is_date_before", "is_date_after"]
+
+/// One condition, a list of them, or a group such as `{"type": "OR", "values": […]}`. `kind` is what a condition is about if
+/// it doesn't say so: the event or the person. `inside` is the cohort that this belongs to, or 0.
+pub fn filter_sql(raw: str, kind: str, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
+    if depth > 8 { return .Err("These conditions go too deep.") }
+    let text = raw.trim()
+    if text.starts_with("[") { return joined(list_of(text), "AND", kind, s, inside, depth) }
+    let .Some(f) = Fields.read(text) else { return .Err("A condition has to be a JSON object, such as {\"key\": \"$$browser\", \"value\": \"Chrome\"}.") }
+    if f.has("values") {
+        let how = f.text("type").ascii_upper_str()
+        if how != "OR" && how != "AND" && how.len() > 0 { return .Err("A group of conditions is of the type AND or OR, and not $how.") }
+        return joined(list_of(f.raw("values")), if how == "OR" { "OR" } else { "AND" }, kind, s, inside, depth)
+    }
+    if text == "{}" { return .Ok("1 = 1") }
+    let of = if f.text("type").len() > 0 { f.text("type") } else { kind.clone() }
+    let sql = match of {
+        "event" | "person" => match property_sql(f, of) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+        "behavioral" => match behavior_sql(f, s, inside, depth) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+        "cohort" => {
+            let id = plain(f.raw("value"))
+            if id == "$inside" { return .Err("A cohort can't be inside itself.") }
+            for (t, other) in s.of_kind("cohort") {
+                if "${t.id}" != id { continue }
+                return match cohort_sql(other, s, if inside == 0 { t.id } else { inside }, depth + 1) {
+                    .Ok(sql) => .Ok(if f.text("operator") == "not_in" || f.yes("negation") { "NOT ($sql)" } else { sql.clone() })
+                    .Err(why) => .Err(why.clone())
+                }
+            }
+            return .Err("There is no cohort $id.")
+        }
+        _ => return .Err("I can't filter on the type $of.")
+    }
+    .Ok(if f.yes("negation") { "NOT ($sql)" } else { sql })
+}
+
+priv fn joined(all: Vec<str>, how: str, kind: str, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
+    let parts: Vec<str> = []
+    for x in all {
+        match filter_sql(x, kind, s, inside, depth + 1) {
+            .Ok(sql) => parts.push(sql.clone())
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    .Ok(if parts.len() == 0 { "1 = 1" } else if parts.len() == 1 { parts[0].clone() } else { "(${std.text.join(parts, " $how ")})" })
+}
+
+/// The values of a condition, which can be one or a list.
+pub fn values_of(f: Fields) -> Vec<str> {
+    let raw = f.raw("value")
+    if raw.len() == 0 || raw == "null" { [] } else if raw.starts_with("[") { [plain(x) for x in list_of(raw)] } else { [plain(raw)] }
+}
+
+priv fn property_sql(f: Fields, of: str) -> Result<str, str> {
+    let key = f.text("key")
+    if key.len() == 0 { return .Err("A condition needs a key.") }
+    let col = if of == "person" { "person.properties[${quote(key)}]" } else { "properties[${quote(key)}]" }
+    let sign = if f.text("operator").len() > 0 { f.text("operator") } else { "exact" }
+    if !is_one_of(SIGNS, sign) { return .Err("I don't know the operator $sign.") }
+    if sign == "is_set" || sign == "is_not_set" { return .Ok("$col IS ${if sign == "is_set" { "NOT " } else { "" }}NULL") }
+    let values = values_of(f)
+    let list_sql = std.text.join([quote(v) for v in values], ", ")
+    // Of several values one has to fit, or none if the sign says not. Without a value there is nothing to ask.
+    let parts: Vec<str> = []
+    for v in values {
+        let part = quote("%${v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")
+        parts.push(match sign {
+            "exact" => "$col IN ($list_sql)"
+            "is_not" => "$col NOT IN ($list_sql)"
+            "icontains" => "$col ILIKE $part"
+            "not_icontains" => "$col NOT ILIKE $part"
+            "regex" => "match($col, ${quote(v)})"
+            // An event without the property doesn't fit the pattern either.
+            "not_regex" => "($col IS NULL OR NOT match($col, ${quote(v)}))"
+            "gt" | "gte" | "lt" | "lte" => {
+                let n = std.num.parse_f64(v) ?? return .Err("$sign needs a number, and got '$v'.")
+                "toFloat($col) ${match sign { "gt" => ">", "gte" => ">=", "lt" => "<", _ => "<=" }} ${show_num(n)}"
+            }
+            _ => {
+                let when = ago_sql(v) ?? return .Err("I can't read '$v' as a time. Write it as 2026-12-31 or -7d.")
+                "toDateTime($col) ${if sign == "is_date_before" { "<" } else { ">" }} $when"
+            }
+        })
+        if sign == "exact" || sign == "is_not" { break }
+    }
+    .Ok(if parts.len() == 0 { "1 = 1" } else { "(${std.text.join(parts, if sign.contains("not") { " AND " } else { " OR " })})" })
+}
+
+/// A date, or how long ago: `-7d`, `7d`.
+pub fn ago_sql(text: str) -> Option<str> {
+    let t = text.trim()
+    if read_date(std.bytes.of_str(t)) is .Some(_) { return .Some("toDateTime(${quote(t)})") }
+    let bare = if t.starts_with("-") { t[1..].clone() } else { t.clone() }
+    if bare.len() < 2 { return .None }
+    let unit = match bare.byte(bare.len() - 1) { 'h' => "HOUR", 'd' => "DAY", 'w' => "WEEK", 'm' => "MONTH", 'q' => "QUARTER", 'y' => "YEAR", _ => return .None }
+    let n: Option<u64> = try std.num.parse_u64(bare[0..bare.len() - 1])
+    if n is .Some(x) && x < 100_000 { .Some("(now() - INTERVAL ${if unit == "QUARTER" { x * 3 } else { x }} ${if unit == "QUARTER" { "MONTH" } else { unit }})") } else { .None }
+}
+
+/// People who did something, as in `{"type": "behavioral", "value": "performed_event", "key": "paid", "time_value": 30, "time_interval": "day"}`.
+priv fn behavior_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
+    let event = plain(f.raw("key"))
+    if event.len() == 0 { return .Err("Say which event they did.") }
+    if f.text("event_type") == "actions" { return .Err("There are no actions here. Name the event.") }
+    let when = f.text("explicit_datetime")
+    if when.len() == 0 {
+        let n = (f.num("time_value") ?? std.num.parse_f64(f.text("time_value")) ?? 30.0).to_u64()
+        let unit = if f.text("time_interval").len() > 0 { f.text("time_interval") } else { "day" }
+        when = match unit { "minute" => "-${n / 60 + 1}h", "hour" => "-${n}h", "day" => "-${n}d", "week" => "-${n}w", "month" => "-${n}m", "year" => "-${n}y", _ => return .Err("I don't know the time $unit.") }
+    }
+    let since = ago_sql(when) ?? return .Err("I can't read '$when' as a time.")
+    let more = "1 = 1"
+    if f.raw("event_filters").starts_with("[") {
+        match joined(list_of(f.raw("event_filters")), "AND", "event", s, inside, depth) { .Ok(x) => more = x, .Err(why) => return .Err(why.clone()) }
+    }
+    let of = "SELECT person_id FROM events WHERE event = ${quote(event)}${if more == "1 = 1" { "" } else { " AND $more" }}"
+    .Ok(match f.text("value") {
+        "performed_event" => "person_id IN ($of AND timestamp > $since GROUP BY person_id)"
+        "performed_event_multiple" => {
+            let n = (f.num("operator_value") ?? 1.0).to_u64()
+            let sign = match f.text("operator") { "" | "gte" => ">=", "gt" => ">", "lt" => "<", "lte" => "<=", "exact" | "eq" => "=", x => return .Err("I don't know the operator $x.") }
+            "person_id IN ($of AND timestamp > $since GROUP BY person_id HAVING count() $sign $n)"
+        }
+        "performed_event_first_time" => "person_id IN ($of GROUP BY person_id HAVING min(timestamp) > $since)"
+        "stopped_performing_event" => "person_id IN ($of GROUP BY person_id HAVING max(timestamp) <= $since)"
+        x => return .Err("I don't know the behavior $x.")
+    })
+}

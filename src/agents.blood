@@ -109,7 +109,7 @@ priv fn text_field(json: str, key: str) -> str {
     s ?? ""
 }
 
-priv fn say_table(sql: str, now: i64) -> (str, bool) needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn say_table(sql: str, now: i64) -> (str, bool) needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let r = try bloodstat.ask(sql, now)
     match r {
         .Ok(a) => (plain_table(a), false)

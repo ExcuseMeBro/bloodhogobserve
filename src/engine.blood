@@ -51,12 +51,12 @@ pub struct Plan {
     below: Option<(i64, [u8; 16])> = .None
 }
 
-pub fn ask(sql: str, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+pub fn ask(sql: str, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let q = parse_sql(sql) catch { e => fail AskError.Sql(e) }
     answer(q, now)?
 }
 
-pub fn answer(q: Query, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+pub fn answer(q: Query, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     match q.from {
         .Events => answer_events(q, now)?
         .Sub(inner) => {
@@ -131,8 +131,26 @@ priv fn names_in(e: Expr, mut out: Vec<str>) {
     }
 }
 
+/// The answers that a question looks in.
+priv fn look_inside(q: Query, now: i64) -> Vec<Among> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let out: Vec<Among> = []
+    for x in q.inside {
+        let set = Among {}
+        match x {
+            .Cohort(name) => for n in cohort_people(name, now)? { set.put(.Num(n.to_f64())) }
+            .Ask(inner) => {
+                let a = answer_all(inner.view(), now)?
+                if a.names.len() != 1 { fail wrong("The question after IN has to have one column, and has ${a.names.len()}.") }
+                for row in a.rows { set.put(row[0]) }
+            }
+        }
+        out.push(move set)
+    }
+    out
+}
+
 /// The answer to a question inside another one, without the usual limit.
-priv fn answer_all(q: Query, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+priv fn answer_all(q: Query, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let all = q.clone()
     if all.limit is .None { all.limit = .Some(5_000_000) }
     answer(all, now)?
@@ -347,7 +365,7 @@ priv fn Plan.key(mut p: Plan, k: str) -> u64 {
     p.keys.len() - 1
 }
 
-priv fn answer_events(q: Query, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+priv fn answer_events(q: Query, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let t = Store.totals()
     let items: Vec<Item> = []
     for it in q.items {
@@ -360,7 +378,7 @@ priv fn answer_events(q: Query, now: i64) -> Answer needs { Store, People, std.s
             items.push(Item { expr: spell_out(it.expr, q.items, 0), name: it.name.clone() })
         }
     }
-    let p = Plan { world: World { now, zone: Zone.of(std.num.min(t.first, now) - 400 * DAY_MS, now + 400 * DAY_MS) }, seed: Store.seed() }
+    let p = Plan { world: World { now, zone: Zone.of(std.num.min(t.first, now) - 400 * DAY_MS, now + 400 * DAY_MS), sets: look_inside(q, now)? }, seed: Store.seed() }
     p.want = std.num.min(q.limit ?? ROWS_DEFAULT, 5_000_000)
     p.offset = q.offset
     p.from = Store.oldest()
@@ -392,9 +410,9 @@ priv fn answer_events(q: Query, now: i64) -> Answer needs { Store, People, std.s
 }
 
 /// A plan with only conditions, for kernels that do their own counting. `keys` are the first columns.
-pub fn plan_for(filter: str, keys: [str], now: i64) -> Plan needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+pub fn plan_for(filter: str, keys: [str], now: i64) -> Plan needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let q = parse_sql("SELECT count() FROM events $filter") catch { e => fail AskError.Sql(e) }
-    let p = Plan { world: World { now, zone: Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS) }, seed: Store.seed() }
+    let p = Plan { world: World { now, zone: Zone.of(std.num.min(Store.totals().first, now) - 400 * DAY_MS, now + 400 * DAY_MS), sets: look_inside(q, now)? }, seed: Store.seed() }
     p.from = Store.oldest()
     for k in keys { let _ = p.key(k) }
     if q.filter is .Some(f) {
@@ -786,7 +804,7 @@ priv fn IdSet.len(s: IdSet) -> u64 {
 
 /// How a total is added up.
 @derive(Copy, Eq)
-priv enum Way { Counts, Ids, Hashes, Sums, Best, Times, Spreads, Lists }
+priv enum Way { Counts, Ids, Hashes, Sums, Best, Times, Spreads, Lists, Steps }
 
 /// What one total has added up so far, for every group. Only the lists of its way are used.
 priv struct Tally {
@@ -802,6 +820,8 @@ priv struct Tally {
     time: Vec<i64> = []
     spreads: Vec<Spread> = []
     lists: Vec<Vec<Value>> = []
+    /// For a funnel: when something happened that is one of its steps, and which ones, as bits.
+    steps: Vec<Vec<(i64, u32)>> = []
 }
 
 /// How often every number came by, for `quantile`. With very many different numbers it keeps the first
@@ -869,6 +889,7 @@ priv fn Plan.new_tally(p: Plan, e: Expr) -> Tally {
         .ArgMin | .ArgMax | .Any => .Best
         .Quantile => .Spreads
         .List | .UniqList => .Lists
+        .Steps | .StepTimes => .Steps
     } }
 }
 
@@ -1132,6 +1153,17 @@ priv fn Plan.add_up(p: Plan, part: Part, sel: [u16], groups: [u32], f: Agg, args
                 if c > 0 && ok[slot] { t.spreads[g].add(std.f64.to_bits(nums[slot]), c.to_u64()) }
             } }
         }
+        .Steps => {
+            grow_to(mut t.steps, n, [])
+            let fits: Vec<u32> = Vec.filled(sel.len(), 0)
+            for i in 1..args.len() {
+                let lane = p.lane(part, args[i], sel)
+                let table = lane.truths(part)
+                let bit = 1u32 << (i - 1).to_u32()
+                for k in 0..sel.len() { if table[if lane.slots.len() == 0 { 0 } else { lane.slots[sel[k].to_u64()].to_u64() }] != 0 { fits[k] = fits[k] | bit } }
+            }
+            for k in 0..sel.len() { if fits[k] != 0 { t.steps[groups[k].to_u64()].push((part.time(sel[k].to_u64()), fits[k])) } }
+        }
         .Lists => {
             grow_to(mut t.lists, n, [])
             grow_to(mut t.hashes, n, Set.new())
@@ -1299,6 +1331,10 @@ priv fn merge_tally(mut a: Tally, b: Tally, to: [u32], n: u64, low: bool, limit:
             grow_to(mut a.spreads, n, Spread {})
             for g in 0..b.spreads.len() { a.spreads[to[g].to_u64()].absorb(b.spreads[g]) }
         }
+        .Steps => {
+            grow_to(mut a.steps, n, [])
+            for g in 0..b.steps.len() { for x in b.steps[g] { a.steps[to[g].to_u64()].push(x) } }
+        }
         .Lists => {
             grow_to(mut a.lists, n, [])
             grow_to(mut a.hashes, n, Set.new())
@@ -1371,7 +1407,36 @@ priv fn Plan.total(p: Plan, t: Tally, e: Expr, g: u64) -> Value {
         .Best => if g < t.value.len() { t.value[g].clone() } else { .Null }
         .Spreads => if g < t.spreads.len() { t.spreads[g].at(param) } else { .Null }
         .Lists => if g < t.lists.len() { list_value(t.lists[g]) } else { .Null }
+        .Steps => {
+            let far = if g < t.steps.len() { furthest(t.steps[g], args.len() - 1, (param * 1000.0).to_i64()) } else { [] }
+            if f == .Steps { .Num(far.len().to_f64()) } else { list_value([.Num(x.to_f64()) for x in far]) }
+        }
     }
+}
+
+/// How far somebody got in a funnel, as the times of the steps. All have to be within `window` milliseconds of the first.
+priv fn furthest(all: Vec<(i64, u32)>, steps: u64, window: i64) -> Vec<i64> {
+    let done = all.clone()
+    done.sort_by { a, b => a.0.cmp(b.0) }
+    // For every step, the times of the latest way that led there.
+    let ways: Vec<Vec<i64>> = Vec.filled(steps, [])
+    for (at, fits) in done {
+        // From the last step to the first, so that one event isn't two steps.
+        for k in 0..steps {
+            let i = steps - 1 - k
+            if fits >> i.to_u32() & 1 == 0 { continue }
+            if i == 0 {
+                ways[0] = [at]
+            } else if ways[i - 1].len() > 0 && at - ways[i - 1][0] <= window {
+                let way = ways[i - 1].clone()
+                way.push(at)
+                ways[i] = way
+            }
+        }
+        if ways[steps - 1].len() > 0 { break }
+    }
+    for k in 0..steps { if ways[steps - 1 - k].len() > 0 { return ways[steps - 1 - k].clone() } }
+    []
 }
 
 priv fn list_value(xs: [Value]) -> Value {
@@ -1441,7 +1506,7 @@ priv fn sort_and_cut(mut answer: Answer, move rows: Vec<(Vec<Value>, Vec<Value>)
 // Single events
 
 /// `SELECT` without totals: one row for every event.
-priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+priv fn answer_single(move p: Plan, items: [Item], order: [(Expr, bool)]) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
     let whole = items.any({ it => it.expr is .Prop(k) && k == "*" })
     for it in items {
         let e: Expr = if it.expr is .Prop(k) && k == "*" { .Prop("*") } else { p.bind(it.expr)? }
@@ -1550,8 +1615,8 @@ pub fn push_entry_json(mut out: str, e: [u8]) {
 // ---------------------------------------------------------------------------------------------------------
 // Questions about the answer to another question
 
-priv fn answer_rows(q: Query, table: Answer, now: i64) -> Answer needs { std.sys.Clock } fails { AskError } {
-    let w = World { now, zone: Zone.of(now - 800 * DAY_MS, now + 400 * DAY_MS) }
+priv fn answer_rows(q: Query, table: Answer, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let w = World { now, zone: Zone.of(now - 800 * DAY_MS, now + 400 * DAY_MS), sets: look_inside(q, now)? }
     let items: Vec<Item> = []
     for it in q.items {
         if it.expr is .Star {
@@ -1576,7 +1641,10 @@ priv fn answer_rows(q: Query, table: Answer, now: i64) -> Answer needs { std.sys
         for (e, down) in q.order { order.push((spell_out(by_number(e, items)?, items, 0), down)) }
     }
     for e in groups { check_names(e, table.names)? }
-    for e in totals { check_names(e, table.names)? }
+    for e in totals {
+        if e is .Agg { f, .. } && (f == .Steps || f == .StepTimes) { fail wrong("windowFunnel works on events, and not on the answer to another question.") }
+        check_names(e, table.names)?
+    }
     if !counts { for it in items { check_names(it.expr, table.names)? } }
     let chosen: Vec<u64> = []
     let filter: Option<Expr> = if q.filter is .Some(f) { .Some(spell_out(f, items, 0)) } else { .None }
@@ -1717,6 +1785,7 @@ priv fn total_of(e: Expr, t: Answer, rows: [u64], w: World) -> Value {
             }
             .List => if !v.is_null() { list.push(v) }
             .UniqList => if !v.is_null() && seen.insert(v.show()) { list.push(v) }
+            .Steps | .StepTimes => {}
         }
     }
     match f {

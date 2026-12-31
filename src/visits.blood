@@ -58,7 +58,7 @@ priv fn visits_in(part: Part, sel: [u16]) -> Vec<u32> {
 
 /// Looks at all visits that have an event for which the filter holds, such as `WHERE timestamp >= …`. With a filter
 /// on a page or a source these are whole visits, also what happened on other pages.
-pub fn visit_stats(filter: str, now: i64) -> VisitStats needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn visit_stats(filter: str, now: i64) -> VisitStats needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let made: Option<Plan> = try plan_for(filter, [".event", "$$session_id"], now)
     let .Some(p) = move made else { return VisitStats {} }
     let look = Store.look(p.keys, p.from, p.to, Extras {})

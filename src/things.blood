@@ -1,0 +1,261 @@
+/// What people make in the dashboard or over the API: flags, cohorts, experiments and surveys. Each is kept in the
+/// settings the way PostHog writes it, as JSON, so what a program sends is what it gets back.
+namespace bloodstat
+
+@derive(std.Json, Eq)
+pub struct Thing {
+    pub id: u64
+    /// `flag`, `cohort`, `experiment` or `survey`.
+    pub kind: str
+    /// Its fields, as JSON.
+    pub json: str
+    pub made: i64 = 0
+    pub changed: i64 = 0
+}
+
+/// The fields of a JSON object in their order, each with its value as JSON.
+pub struct Fields { pub all: Vec<(str, str)> = [] }
+
+pub fn Fields.read(json: str) -> Option<Fields> {
+    let f = Fields {}
+    let done: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        while c.next_field()? is .Some(x) { f.set(std.json.key_str(x.key_raw)?, std.text.from_utf8_lossy(x.value.raw()?)) }
+    }
+    if done is .Some(_) { .Some(f) } else { .None }
+}
+
+/// The value of a field as JSON, or nothing.
+pub fn Fields.raw(f: Fields, key: str) -> str {
+    for (k, v) in f.all { if k == key { return v.clone() } }
+    ""
+}
+
+pub fn Fields.has(f: Fields, key: str) -> bool { f.all.any({ x => x.0 == key }) }
+
+/// The value of a field that is text, or nothing.
+pub fn Fields.text(f: Fields, key: str) -> str {
+    let s: Option<str> = try std.json.Cursor.new(f.raw(key)).as_str()
+    s ?? ""
+}
+
+pub fn Fields.num(f: Fields, key: str) -> Option<f64> {
+    let raw = f.raw(key)
+    if raw.len() == 0 || raw == "null" { return .None }
+    let v: Option<Value> = try json_value(std.json.Cursor.new(raw))
+    if v is .Some(x) { x.num() } else { .None }
+}
+
+pub fn Fields.yes(f: Fields, key: str) -> bool { f.raw(key) == "true" }
+
+pub fn Fields.set(mut f: Fields, key: str, raw: str) {
+    match f.all.find_index({ x => x.0 == key }) {
+        .Some(i) => f.all[i].1 = raw.clone()
+        .None => f.all.push((key.clone(), raw.clone()))
+    }
+}
+
+pub fn Fields.json(f: Fields) -> str {
+    let out = "{"
+    for (k, v) in f.all { out.push("${if out.len() > 1 { "," } else { "" }}${std.json.encode(k)}:$v") }
+    out.push("}")
+    out
+}
+
+/// The parts of a list in JSON, each as JSON.
+pub fn list_of(json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let done: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        while c.next_elem()? is .Some(e) { out.push(std.text.from_utf8_lossy(e.raw()?)) }
+    }
+    let _ = done
+    out
+}
+
+/// Text or a number from JSON as text.
+pub fn plain(json: str) -> str {
+    let v: Option<Value> = try json_value(std.json.Cursor.new(json))
+    if v is .Some(x) { x.show() } else { "" }
+}
+
+pub fn Thing.fields(t: Thing) -> Fields { Fields.read(t.json) ?? Fields {} }
+
+/// What the owner made of one kind, without what was deleted.
+pub fn Settings.of_kind(s: Settings, kind: str) -> Vec<(Thing, Fields)> {
+    let out: Vec<(Thing, Fields)> = []
+    for t in s.things {
+        if t.kind != kind { continue }
+        let f = t.fields()
+        if !f.yes("deleted") { out.push((t.clone(), move f)) }
+    }
+    out
+}
+
+/// Adds something and gives it a number that nothing else has or had.
+pub fn Settings.add_thing(mut s: Settings, kind: str, fields: Fields, now: i64) -> u64 {
+    s.last_thing += 1
+    s.things.push(Thing { id: s.last_thing, kind: kind.clone(), json: fields.json(), made: now, changed: now })
+    s.last_thing
+}
+
+/// Finds something by its number, or by the name that programs know it by.
+pub fn Settings.find_thing(s: Settings, kind: str, id: str) -> Option<u64> {
+    let n: u64 = std.num.parse_u64(id) ?? 0
+    for i in 0..s.things.len() {
+        if s.things[i].kind != kind { continue }
+        if s.things[i].id == n || (kind == "survey" && survey_uuid(s.things[i].id) == id) { return .Some(i) }
+    }
+    .None
+}
+
+pub fn survey_uuid(id: u64) -> str { uuid_of("survey $id") }
+
+// ---------------------------------------------------------------------------------------------------------
+// The API
+
+/// What PostHog calls each kind in an address.
+pub fn kind_of(name: str) -> str {
+    match name { "feature_flags" => "flag", "cohorts" => "cohort", "experiments" => "experiment", "surveys" => "survey", _ => "" }
+}
+
+/// Fields that an answer always has, and what is in them if nobody said anything.
+priv fn blank(kind: str) -> str {
+    match kind {
+        "flag" => r#"{"name":"","key":"","filters":{"groups":[{"properties":[],"rollout_percentage":100}]},"deleted":false,"active":true,"archived":false,"version":1,"last_modified_by":null,"ensure_experience_continuity":false,"experiment_set":[],"experiment_set_metadata":[],"surveys":[],"features":[],"can_edit":true,"tags":[],"evaluation_contexts":[],"usage_dashboard":null,"analytics_dashboards":[],"has_enriched_analytics":false,"user_access_level":null,"creation_context":"feature_flags","is_remote_configuration":false,"has_encrypted_payloads":false,"status":"ACTIVE","evaluation_runtime":"all","bucketing_identifier":"distinct_id","last_called_at":null,"is_used_in_replay_settings":false,"is_eligible_for_experiment":true,"replication":[],"replica_of":null}"#
+        "cohort" => r#"{"name":"","description":"","groups":[],"deleted":false,"filters":{"properties":{"type":"OR","values":[]}},"query":null,"version":1,"pending_version":null,"is_calculating":false,"last_calculation":null,"last_backfill_person_properties_at":null,"errors_calculating":0,"last_error_message":null,"count":null,"last_import_total_count":null,"last_import_unmatched_count":null,"is_static":false,"cohort_type":null,"condition_type":null,"realtime":null,"experiment_set":[],"search_match_type":null}"#
+        "experiment" => r#"{"name":"","description":"","start_date":null,"end_date":null,"feature_flag_key":"","feature_flag":null,"holdout":null,"exposure_cohort":null,"parameters":{},"running_time_calculation":null,"excluded_variants":[],"archived":false,"deleted":false,"type":"product","conclusion":null,"conclusion_comment":null,"status":"draft","is_legacy":false,"rule_shipped_variant_key":null,"rule_at_launch":null,"user_access_level":null,"tags":[],"metrics":[],"metrics_secondary":[]}"#
+        _ => r#"{"name":"","description":"","type":"popover","schedule":"once","linked_flag":null,"linked_flag_id":null,"linked_insight_id":null,"targeting_flag":null,"internal_targeting_flag":null,"questions":[],"conditions":null,"appearance":{},"start_date":null,"end_date":null,"archived":false,"responses_limit":null,"feature_flag_keys":[],"iteration_count":null,"iteration_frequency_days":null,"iteration_start_dates":[],"current_iteration":null,"current_iteration_start_date":null,"response_sampling_start_date":null,"response_sampling_interval_type":null,"response_sampling_interval":null,"response_sampling_limit":null,"response_sampling_daily_limits":null,"enable_partial_responses":false,"enable_iframe_embedding":false,"base_language":"en","translations":null,"user_access_level":null,"form_content":null,"search_match_type":null}"#
+    }
+}
+
+/// One of them the way PostHog answers.
+pub fn thing_json(t: Thing, s: Settings) -> str {
+    let f = Fields {}
+    f.set("id", if t.kind == "survey" { std.json.encode(survey_uuid(t.id)) } else { "${t.id}" })
+    for (k, v) in (Fields.read(blank(t.kind)) ?? Fields {}).all { f.set(k, v) }
+    for (k, v) in t.fields().all { f.set(k, v) }
+    f.set("created_by", "null")
+    f.set("created_at", js_moment(t.made))
+    f.set("updated_at", js_moment(t.changed))
+    match t.kind {
+        "flag" => {
+            let uses: Vec<str> = []
+            for (x, other) in s.of_kind("experiment") { if other.text("feature_flag_key") == f.text("key") { uses.push("${x.id}") } }
+            f.set("experiment_set", "[${std.text.join(uses, ",")}]")
+            f.set("status", if f.yes("active") { "\"ACTIVE\"" } else { "\"INACTIVE\"" })
+        }
+        "experiment" => {
+            f.set("status", if f.raw("start_date") == "null" { "\"draft\"" } else if f.raw("end_date") == "null" { "\"running\"" } else { "\"stopped\"" })
+            for (flag, fields) in s.of_kind("flag") { if fields.text("key") == f.text("feature_flag_key") { f.set("feature_flag", thing_json(flag, Settings {})) } }
+        }
+        "survey" => {
+            let linked = f.raw("linked_flag_id")
+            for (flag, _) in s.of_kind("flag") { if "${flag.id}" == linked { f.set("linked_flag", thing_json(flag, Settings {})) } }
+        }
+        _ => {}
+    }
+    f.json()
+}
+
+/// What is wrong with something that somebody wants to keep, if anything. It also fills in what they left out.
+pub fn check_thing(kind: str, mut f: Fields, s: Settings, id: u64) -> Option<str> {
+    if f.yes("deleted") { return .None }
+    match kind {
+        "flag" => check_flag(mut f, s, id)
+        "cohort" => {
+            if f.text("name").len() == 0 { return .Some("A cohort needs a name.") }
+            for (t, other) in s.of_kind("cohort") { if t.id != id && other.text("name") == f.text("name") { return .Some("There is already a cohort with this name.") } }
+            // Trying it says whether all conditions make sense. Its own number stands for a cohort inside itself.
+            let made = cohort_sql(f, s, id, 0)
+            if made is .Err(why) { .Some(why.clone()) } else { .None }
+        }
+        "experiment" => check_experiment(mut f, s, id)
+        _ => check_survey(mut f)
+    }
+}
+
+/// The same, and for a cohort how many people are in it.
+priv fn show_thing(t: Thing, s: Settings) -> str needs { Crowd } {
+    let json = thing_json(t, s)
+    if t.kind != "cohort" { return json }
+    let f = Fields.read(json) ?? return json
+    f.set("count", "${Crowd.size(t.id)}")
+    f.json()
+}
+
+/// Lists, makes, changes and deletes things of one kind.
+pub fn things_answer(req: http.Request, ask: Ask, kind: str, id: str) -> http.Response needs { Desk, Crowd } {
+    let method = req.method()
+    let body = std.text.from_utf8_lossy(req.body_bytes())
+    if id.len() == 0 {
+        if method == .Get {
+            let s = Desk.read()
+            let find = ask.get("search").ascii_lower_str()
+            let all: Vec<str> = []
+            for (t, f) in s.of_kind(kind) {
+                if find.len() > 0 && !f.text("name").ascii_lower_str().contains(find) && !f.text("key").ascii_lower_str().contains(find) { continue }
+                if ask.get("key").len() > 0 && f.text("key") != ask.get("key") { continue }
+                if ask.get("active").len() > 0 && f.raw("active") == (if ask.get("active") == "true" { "false" } else { "true" }) { continue }
+                all.push(show_thing(t, s))
+            }
+            return listed_part(ask, all)
+        }
+        if method != .Post { return wrong_method() }
+        let sent = Fields.read(body) ?? return wrong_input("Send the fields as a JSON object.")
+        let done: Option<Result<u64, str>> = try change_desk({ mut s => make_thing(mut s, kind, sent, ask.now) })
+        return match done ?? return cant_write() {
+            .Ok(n) => {
+                let s = Desk.read()
+                let i = s.find_thing(kind, "$n") ?? return not_here()
+                as_json(201, show_thing(s.things[i], s))
+            }
+            .Err(why) => wrong_input(why)
+        }
+    }
+    let s = Desk.read()
+    let at = s.find_thing(kind, id) ?? return not_here()
+    if s.things[at].fields().yes("deleted") && method != .Patch { return not_here() }
+    match method {
+        .Get => as_json(200, show_thing(s.things[at], s))
+        .Patch | .Put => {
+            let sent = Fields.read(body) ?? return wrong_input("Send the fields as a JSON object.")
+            let done: Option<Option<str>> = try change_desk({ mut s => change_thing(mut s, kind, id, sent, ask.now) })
+            if (done ?? return cant_write()) is .Some(why) { return wrong_input(why) }
+            let now = Desk.read()
+            let i = now.find_thing(kind, id) ?? return not_here()
+            as_json(200, show_thing(now.things[i], now))
+        }
+        .Delete => {
+            let done: Option<()> = try change_desk({ mut s => if s.find_thing(kind, id) is .Some(i) { let _ = s.things.try_remove(i) } })
+            if done is .None { cant_write() } else { http.Response.no_content() }
+        }
+        _ => wrong_method()
+    }
+}
+
+pub fn cant_write() -> http.Response { problem(503, "server_error", "error", "The disk didn't take it. Try again.") }
+
+/// Adds something, or says what is wrong with it.
+pub fn make_thing(mut s: Settings, kind: str, sent: Fields, now: i64) -> Result<u64, str> {
+    let f = sent.clone()
+    if check_thing(kind, mut f, s, 0) is .Some(why) { return .Err(why.clone()) }
+    if kind == "experiment" { if make_flag_for(mut s, mut f, now) is .Some(why) { return .Err(why.clone()) } }
+    .Ok(s.add_thing(kind, f, now))
+}
+
+/// Changes the fields that were sent and leaves the others as they are, or says what is wrong.
+pub fn change_thing(mut s: Settings, kind: str, id: str, sent: Fields, now: i64) -> Option<str> {
+    let i = s.find_thing(kind, id) ?? return .Some("It isn't here any more.")
+    let f = s.things[i].fields()
+    let version = (f.num("version") ?? 1.0).to_u64()
+    for (k, v) in sent.all { if !is_one_of(SET_BY_US, k) { f.set(k, v) } }
+    if kind == "flag" || kind == "cohort" { f.set("version", "${version + 1}") }
+    if check_thing(kind, mut f, s, s.things[i].id) is .Some(why) { return .Some(why.clone()) }
+    s.things[i].json = f.json()
+    s.things[i].changed = now
+    .None
+}
+
+/// Fields that nobody else can change.
+const SET_BY_US: [str; 9] = ["id", "created_by", "created_at", "updated_at", "version", "feature_flag", "experiment_set", "status", "linked_flag"]

@@ -149,7 +149,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     let is_demo = o.verb == "demo"
     let guard = lock_folder(o.data)?
     defer std.sys.Fs.close(move guard) ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()) } {
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone()), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Crowd.Here } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
         }
@@ -194,7 +194,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     }
 }
 
-priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Store, People, Desk, Replays, Crowd, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     provide { Front } {
         let _: Option<()> = try http.serve_on(listener, how, { _ => if stop.load(.Relaxed) { .Stop } else { .Continue } })
     }
@@ -234,7 +234,7 @@ priv fn ask_here(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std
 
 /// Answers, unless the folder changed while it was read. Without `before` it always answers.
 priv fn ask_once(o: Options, before: str) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, BadPart, AskError } {
-    provide { People.Look(o.data.clone()), Store.Look(o.data.clone()) } {
+    provide { People.Look(o.data.clone()), Store.Look(o.data.clone()), Desk.Look(o.data.clone()) } {
         if before.len() > 0 && folder_state(o.data)? != before { return false }
         let t0 = std.perf.now_ns()
         let a = ask(o.rest[0], now_ms())?

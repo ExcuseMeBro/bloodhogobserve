@@ -12,8 +12,10 @@ pub shareable service People {
     fn counts() -> (u64, u64)
     /// Every id that belongs to another one, with the person it belongs to.
     fn merged() -> Vec<(u32, u32)>
-    /// The number of a person who is known already.
+    /// The number of an id that is known already.
     fn find(hash: u64) -> Option<u32>
+    /// The person that an id belongs to.
+    fn owner(hash: u64) -> Option<u32>
     /// Writes what is new to disk, so that part files can count on it.
     fn save() fails { std.sys.IoError }
 }
@@ -55,6 +57,7 @@ pub layer People.Memory: People {
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.people.hashes.len(), b.sessions.hashes.len()) }) }
     fn merged() -> Vec<(u32, u32)> { std.sync.Shared.with_mutex(book, { mut b => b.merged() }) }
     fn find(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => b.people.find(hash) }) }
+    fn owner(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => if b.people.find(hash) is .Some(n) { .Some(b.merges.person(n)) } else { .None } }) }
     fn save() fails { std.sys.IoError } {}
 }
 
@@ -68,6 +71,7 @@ pub layer People.Disk(move dir: str): People needs { std.sys.Fs } fails { std.sy
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.people.hashes.len(), b.sessions.hashes.len()) }) }
     fn merged() -> Vec<(u32, u32)> { std.sync.Shared.with_mutex(book, { mut b => b.merged() }) }
     fn find(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => b.people.find(hash) }) }
+    fn owner(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => if b.people.find(hash) is .Some(n) { .Some(b.merges.person(n)) } else { .None } }) }
 
     fn save() fails { std.sys.IoError } {
         let done = std.sync.Shared.with_mutex(book, { mut b => try b.save(dir) })
@@ -85,6 +89,7 @@ pub layer People.Look(move dir: str): People needs { std.sys.Fs } fails { std.sy
     fn counts() -> (u64, u64) { std.sync.Shared.with_mutex(book, { b => (b.people.hashes.len(), b.sessions.hashes.len()) }) }
     fn merged() -> Vec<(u32, u32)> { std.sync.Shared.with_mutex(book, { mut b => b.merged() }) }
     fn find(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => b.people.find(hash) }) }
+    fn owner(hash: u64) -> Option<u32> { std.sync.Shared.with_mutex(book, { b => if b.people.find(hash) is .Some(n) { .Some(b.merges.person(n)) } else { .None } }) }
     fn save() fails { std.sys.IoError } {}
 }
 

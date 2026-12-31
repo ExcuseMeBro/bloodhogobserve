@@ -1,0 +1,104 @@
+/// What has to be known about people in a hurry, because a website waits for it: one property or one cohort for everybody.
+/// It is worked out once a minute at most, and only while somebody asks.
+namespace bloodstat
+
+pub shareable service Crowd {
+    /// The latest value of a property of a person.
+    fn trait_of(key: str, person: u32) -> Value
+    fn is_in(cohort: u64, person: u32) -> bool
+    /// How many people are in a cohort.
+    fn size(cohort: u64) -> u64
+    /// What is known about a group, as JSON.
+    fn group(kind: str, key: str) -> str
+}
+
+priv struct Known {
+    at: i64 = 0
+    /// Somebody is working it out again.
+    busy: bool = false
+    traits: Map<u32, Value> = Map.new()
+    people: Set<u32> = Set.new()
+    groups: Map<str, str> = Map.new()
+}
+
+const FRESH_MS: i64 = 60_000
+
+pub layer Crowd.Here: Crowd needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let known: Shared<Mutex<Map<str, Known>>> = std.sync.Shared.new_mutex<Map<str, Known>>(Map.new())
+
+    fn trait_of(key: str, person: u32) -> Value {
+        let name = "p $key"
+        if is_old(known, name) { keep_known(known, name, read_trait(key)) }
+        std.sync.Shared.with_mutex(known, { m => if m.get_view(name) is .Some(k) { k.traits.get_cloned(person) ?? .Null } else { .Null } })
+    }
+    fn is_in(cohort: u64, person: u32) -> bool {
+        let name = cohort_name(cohort)
+        if is_old(known, name) { keep_known(known, name, read_cohort(cohort)) }
+        std.sync.Shared.with_mutex(known, { m => m.get_view(name) is .Some(k) && k.people.contains(person) })
+    }
+    fn size(cohort: u64) -> u64 {
+        let name = cohort_name(cohort)
+        if is_old(known, name) { keep_known(known, name, read_cohort(cohort)) }
+        std.sync.Shared.with_mutex(known, { m => if m.get_view(name) is .Some(k) { k.people.len() } else { 0 } })
+    }
+    fn group(kind: str, key: str) -> str {
+        let name = "g $kind"
+        if is_old(known, name) { keep_known(known, name, read_groups_of(kind)) }
+        std.sync.Shared.with_mutex(known, { m => if m.get_view(name) is .Some(k) { k.groups.get_cloned(key) ?? "{}" } else { "{}" } })
+    }
+}
+
+/// A cohort that was changed is another one.
+priv fn cohort_name(id: u64) -> str needs { Desk } {
+    let s = Desk.read()
+    if s.find_thing("cohort", "$id") is .Some(i) { "c $id ${s.things[i].changed}" } else { "c $id" }
+}
+
+/// Whether this has to be worked out, by whoever asks. Others get what was known until it is done.
+priv fn is_old(known: Shared<Mutex<Map<str, Known>>>, name: str) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    std.sync.Shared.with_mutex(known, { mut m =>
+        match m.get_cloned(name) {
+            .None => true
+            .Some(k) => {
+                let old = !k.busy && k.at + FRESH_MS <= now
+                if old {
+                    k.busy = true
+                    m.insert(name.clone(), k)
+                }
+                old
+            }
+        }
+    })
+}
+
+priv fn keep_known(known: Shared<Mutex<Map<str, Known>>>, name: str, move k: Known) {
+    std.sync.Shared.with_mutex(known, { mut m =>
+        // Names that nobody asks for any more, such as those of changed cohorts, shouldn't pile up.
+        if m.len() > 200 { m = Map.new() }
+        m.insert(name.clone(), k.clone())
+    })
+}
+
+priv fn read_trait(key: str) -> Known needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let (people, _) = People.counts()
+    let canon: Vec<u32> = [i.to_u32() for i in 0..people]
+    for (id, person) in People.merged() { if id.to_u64() < people { canon[id.to_u64()] = person } }
+    let found: Option<Map<u32, Value>> = try person_values(key, canon)
+    Known { at: now_ms(), traits: found ?? Map.new() }
+}
+
+priv fn read_cohort(id: u64) -> Known needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let now = now_ms()
+    let k = Known { at: now }
+    let found: Option<Vec<u32>> = try cohort_people("$id", now)
+    for n in found ?? [] { let _ = k.people.insert(n) }
+    k
+}
+
+priv fn read_groups_of(kind: str) -> Known needs { Store, std.sys.Fs, std.sys.Clock } {
+    let k = Known { at: now_ms() }
+    let found: Option<Vec<Group>> = try told_groups(kind)
+    for g in found ?? [] { k.groups.insert(g.key.clone(), g.json()) }
+    k
+}

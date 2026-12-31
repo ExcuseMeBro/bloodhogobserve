@@ -1,0 +1,43 @@
+/// Surveys: questions that posthog-js puts on a website by itself.
+namespace bloodstat
+
+const QUESTIONS: [str; 5] = ["open", "link", "rating", "single_choice", "multiple_choice"]
+
+pub fn check_survey(mut f: Fields) -> Option<str> {
+    if f.text("name").len() == 0 { return .Some("A survey needs a name.") }
+    if f.text("type").len() == 0 { f.set("type", "\"popover\"") }
+    if !is_one_of(["popover", "widget", "api", "external_survey"], f.text("type")) { return .Some("A survey is a popover, a widget, or for the API.") }
+    let questions = list_of(f.raw("questions"))
+    if questions.len() == 0 { return .Some("A survey needs a question.") }
+    let out: Vec<str> = []
+    for i in 0..questions.len() {
+        let q = Fields.read(questions[i]) ?? return .Some("A question has to be a JSON object.")
+        if !is_one_of(QUESTIONS, q.text("type")) { return .Some("A question is open, link, rating, single_choice or multiple_choice.") }
+        if q.text("question").len() == 0 { return .Some("Question ${i + 1} is empty.") }
+        if q.text("type").ends_with("choice") && list_of(q.raw("choices")).len() < 2 { return .Some("Question ${i + 1} needs two choices or more.") }
+        // Answers come back under the id of their question.
+        if q.text("id").len() == 0 { q.set("id", js(uuid_of("question $i ${f.text("name")} ${q.text("question")}"))) }
+        if q.text("type") == "rating" {
+            if q.num("scale") is .None { q.set("scale", "5") }
+            if q.text("display").len() == 0 { q.set("display", if q.num("scale") == .Some(5.0) || q.num("scale") == .Some(3.0) { "\"emoji\"" } else { "\"number\"" }) }
+        }
+        out.push(q.json())
+    }
+    f.set("questions", "[${std.text.join(out, ",")}]")
+    .None
+}
+
+/// The surveys that are running, for posthog-js.
+pub fn running_surveys(s: Settings) -> Vec<str> {
+    let out: Vec<str> = []
+    for (t, f) in s.of_kind("survey") {
+        if !is_running(f) || f.yes("archived") { continue }
+        let one = Fields {}
+        one.set("id", js(survey_uuid(t.id)))
+        for key in ["name", "description", "type", "schedule", "questions", "conditions", "appearance", "start_date", "end_date", "current_iteration", "current_iteration_start_date", "enable_partial_responses", "translations"] { one.set(key, if f.has(key) { f.raw(key) } else { "null" }) }
+        // A survey can be only for people with a flag.
+        for (flag, fields) in s.of_kind("flag") { if "${flag.id}" == f.raw("linked_flag_id") { one.set("linked_flag_key", fields.raw("key")) } }
+        out.push(one.json())
+    }
+    out
+}

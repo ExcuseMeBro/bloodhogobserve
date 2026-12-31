@@ -5,6 +5,33 @@ namespace bloodstat
 pub struct World {
     pub now: i64 = 0
     pub zone: Zone = Zone {}
+    /// What `IN (SELECT …)` and `IN COHORT` look in.
+    pub sets: Vec<Among> = []
+}
+
+/// The values of an answer, to look things up in.
+pub struct Among { numbers: Set<u64> = Set.new(), texts: Set<str> = Set.new() }
+
+pub fn Among.put(mut a: Among, v: Value) {
+    match v {
+        .Null => {}
+        .Num(x) => { let _ = a.numbers.insert(std.f64.to_bits(if x == 0.0 { 0.0 } else { x })) }
+        _ => { let _ = a.texts.insert(v.show()) }
+    }
+}
+
+pub fn Among.has(a: Among, v: Value) -> bool {
+    match v {
+        .Null => false
+        .Num(x) => a.numbers.contains(std.f64.to_bits(if x == 0.0 { 0.0 } else { x })) || (a.texts.len() > 0 && a.texts.contains(show_num(x)))
+        _ => {
+            let s = v.show()
+            if a.texts.contains(s) { return true }
+            if a.numbers.len() == 0 { return false }
+            let n: Option<f64> = try std.num.parse_f64(s)
+            if n is .Some(x) { a.numbers.contains(std.f64.to_bits(x)) } else { false }
+        }
+    }
 }
 
 pub fn call(f: Func, a: [Value], w: World) -> Value {
@@ -25,6 +52,10 @@ pub fn call(f: Func, a: [Value], w: World) -> Value {
         .Le => compare(a[0], a[1], w, { o => o != .Greater })
         .Gt => compare(a[0], a[1], w, { o => o == .Greater })
         .Ge => compare(a[0], a[1], w, { o => o != .Less })
+        .Among | .NotAmong => {
+            let i = (a[1].num() ?? 0.0).to_u64()
+            .Bool((i < w.sets.len() && w.sets[i].has(a[0])) == (f == .Among))
+        }
         .In | .NotIn => {
             if a[0].is_null() { return .Bool(f == .NotIn) }
             for i in 1..a.len() {

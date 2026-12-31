@@ -68,7 +68,7 @@ priv fn with_status(move r: http.Response, status: u16) -> http.Response {
 pub fn quote(s: str) -> str { "'${s.replace("\\", "\\\\").replace("'", "''")}'" }
 
 /// An answer, or an empty one when something is wrong with the question. These are our own questions.
-priv fn table(sql: str, now: i64) -> Answer needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn table(sql: str, now: i64) -> Answer needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let r = try bloodstat.ask(sql, now)
     match r {
         .Ok(a) => a
@@ -344,7 +344,7 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
     page("Overview", "/", out)
 }
 
-priv fn right_now(ask: Ask) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn right_now(ask: Ask) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let n = count_in(table("SELECT uniq(person_id) FROM events WHERE timestamp > now() - INTERVAL 5 MINUTE", ask.now), 0, 0)
     "<a class=\"now\" href=\"/events\"><i></i>${pretty(n)} here now</a>"
 }
@@ -377,7 +377,7 @@ priv fn change(now: f64, before: f64, more_is_good: bool) -> str {
 }
 
 /// One number for every step of the span. `back` moves an earlier period on top of this one.
-priv fn buckets(s: Span, how: str, filter: str, back: i64, now: i64) -> Vec<f64> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn buckets(s: Span, how: str, filter: str, back: i64, now: i64) -> Vec<f64> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let out: Vec<f64> = Vec.filled(s.points, 0.0)
     let hour: i64 = 3_600_000
     // Three hours have no function of their own.
@@ -408,7 +408,7 @@ priv fn name_points(mut line: Series, s: Span) {
     }
 }
 
-priv fn list(key: str, title: str, filter: str, rest: str, now: i64) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn list(key: str, title: str, filter: str, rest: str, now: i64) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let sql = "SELECT ${column_sql(key)} AS name, uniq(person_id) AS visitors FROM events WHERE $filter GROUP BY name ORDER BY visitors DESC LIMIT 8"
     let a = table(sql, now)
     let out = "<section><header><h2>$title</h2><a href=\"/sql?q=${encode(sql)}\">SQL</a></header><ol class=\"rows\">"
@@ -435,7 +435,7 @@ priv fn event_filter(ask: Ask) -> str {
     out
 }
 
-priv fn event_rows(ask: Ask) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn event_rows(ask: Ask) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let a = table("SELECT uuid, timestamp, event, distinct_id, properties.$$pathname, properties.$$el_text, properties.$$issue_message, properties.$$browser, person.properties.name, toUnixTimestamp(timestamp), properties.$$event_type, properties.$$elements_chain FROM events WHERE ${event_filter(ask)} ORDER BY timestamp DESC LIMIT 60", ask.now)
     let today = local_now(ask.now)
     let out = ""
@@ -452,7 +452,7 @@ priv fn event_rows(ask: Ask) -> str needs { Store, People, std.sys.Fs, std.sys.C
 /// The end of a long id is enough to tell visitors apart.
 priv fn short_id(id: str) -> str { if id.len() == 36 && id.is_char_boundary(28) { "Visitor ${id[28..]}" } else { id.clone() } }
 
-priv fn events_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn events_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let names = table("SELECT event, count() AS n FROM events WHERE timestamp > now() - INTERVAL 30 DAY GROUP BY event ORDER BY n DESC LIMIT 60", ask.now)
     let chosen = ask.get("event")
     let max = std.f64.max(count_in(names, 0, 1), 1.0)
@@ -466,7 +466,7 @@ priv fn events_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs
     page("Events", "/events", "<div class=\"top\"><h1>$title</h1><span class=\"now\"><i></i>Live</span></div><div class=\"split\"><div>$side</div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>When</th><th>What</th><th>Who</th><th>Page</th><th class=\"wide\">Browser</th></tr></thead><tbody data-live=\"/events/new?event=${encode(chosen)}\">${event_rows(ask)}</tbody></table></div></div>")
 }
 
-priv fn event_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn event_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let at = round_off(std.num.parse_f64(ask.get("at")) ?? 0.0, FAR)
     let a = table("SELECT event, timestamp, distinct_id, properties, properties.$$event_type FROM events WHERE timestamp >= toDateTime(${at - 1}) AND timestamp < toDateTime(${at + 2}) AND uuid = ${quote(ask.get("id"))} LIMIT 1", ask.now)
     if a.rows.len() == 0 { return with_status(page("Event", "/events", "<h1>This event isn't here</h1>"), 404) }
@@ -498,7 +498,7 @@ pub fn clip(s: str, max: u64) -> str { if s.len() <= max { s.clone() } else { "$
 // ---------------------------------------------------------------------------------------------------------
 // People
 
-priv fn people_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn people_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let find = ask.get("find").trim()
     let filter = "timestamp > now() - INTERVAL 90 DAY"
     if find.len() > 0 {
@@ -518,7 +518,7 @@ priv fn people_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs
     page("People", "/people", "<div class=\"top\"><h1>People</h1><form class=\"line\"><input name=\"find\" type=\"search\" value=\"${esc(find)}\" placeholder=\"Name, email or id\" aria-label=\"Find a person\"><button class=\"quiet\">Find</button></form></div><div class=\"scroll\"><table class=\"table\"><thead><tr><th>Person</th><th>Last seen</th><th>First seen</th><th class=\"n\">Visits</th><th class=\"n\">Events</th><th>Time zone</th></tr></thead><tbody>$rows</tbody></table></div>")
 }
 
-priv fn person_page(ask: Ask) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn person_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let id = ask.get("id")
     let .Some(person) = person_with(id) else { return with_status(page("Person", "/people", "<h1>Nobody has this id</h1>"), 404) }
     let who = "person_id = $person"
@@ -569,7 +569,7 @@ priv fn replays_page(ask: Ask) -> http.Response needs { Store, People, Replays, 
     page("Replays", "/replays", "<div class=\"top\"><h1>Replays</h1></div>$body")
 }
 
-priv fn replay_page(ask: Ask) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn replay_page(ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let id = ask.get("id")
     let .Some(r) = Replays.find(id) else { return with_status(page("Replay", "/replays", "<h1>This visit wasn't recorded</h1>"), 404) }
     let a = table("SELECT toUnixTimestamp64Milli(timestamp), event, properties.$$pathname, properties.$$el_text, properties.$$issue_message, properties.$$event_type, properties.$$elements_chain FROM events WHERE $$session_id = ${quote(id)} AND event NOT IN ('$$pageleave', '$$web_vitals', '$$set') AND timestamp >= ${time_of(r.start - 60_000)} AND timestamp <= ${time_of(r.end + 60_000)} ORDER BY timestamp LIMIT 300", ask.now)
@@ -706,7 +706,7 @@ const EXAMPLES: [(str, str, str); 6] = [
     ("Newest events", "table", "SELECT timestamp, event, distinct_id, properties.$$current_url\nFROM events\nORDER BY timestamp DESC\nLIMIT 20"),
 ]
 
-priv fn sql_page(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn sql_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let q = ask.get("q")
     let kind = ask.get("as")
     if !is_one_of(KINDS, kind) { kind = "" }

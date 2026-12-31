@@ -1,0 +1,203 @@
+/// Experiments: a flag with variants, and what the people who got each of them did next.
+namespace bloodstat
+
+/// The variants that an experiment starts with.
+const HALF_AND_HALF: str = r#"[{"key":"control","name":"","rollout_percentage":50},{"key":"test","name":"","rollout_percentage":50}]"#
+
+pub fn check_experiment(mut f: Fields, s: Settings, id: u64) -> Option<str> {
+    if f.text("name").len() == 0 { return .Some("An experiment needs a name.") }
+    if f.text("feature_flag_key").len() == 0 { return .Some("An experiment needs a feature_flag_key.") }
+    for (t, other) in s.of_kind("experiment") { if t.id != id && other.text("feature_flag_key") == f.text("feature_flag_key") { return .Some("The experiment ${other.text("name")} uses this flag already.") } }
+    for m in list_of(f.raw("metrics")) { if goal_of(m, s) is .Err(why) { return .Some(why.clone()) } }
+    .None
+}
+
+/// Makes the flag of a new experiment, unless there is one with that key.
+pub fn make_flag_for(mut s: Settings, mut f: Fields, now: i64) -> Option<str> {
+    let key = f.text("feature_flag_key")
+    for (_, flag) in s.of_kind("flag") {
+        if flag.text("key") != key { continue }
+        return if variants_of(Fields.read(flag.raw("filters")) ?? Fields {}).len() < 2 { .Some("The flag $key needs two variants or more for an experiment.") } else { .None }
+    }
+    let p = Fields.read(f.raw("parameters")) ?? Fields {}
+    if !p.raw("feature_flag_variants").starts_with("[") { p.set("feature_flag_variants", HALF_AND_HALF) }
+    f.set("parameters", p.json())
+    let flag = Fields {}
+    flag.set("key", js(key))
+    flag.set("name", js("Feature Flag for Experiment ${f.text("name")}"))
+    flag.set("filters", "{\"groups\":[{\"properties\":[],\"rollout_percentage\":100}],\"multivariate\":{\"variants\":${p.raw("feature_flag_variants")}}}")
+    flag.set("active", if is_running(f) { "true" } else { "false" })
+    flag.set("creation_context", "\"experiments\"")
+    if check_flag(mut flag, s, 0) is .Some(why) { return .Some(why.clone()) }
+    let _ = s.add_thing("flag", flag, now)
+    .None
+}
+
+pub fn is_running(f: Fields) -> bool { f.text("start_date").len() > 0 && f.text("end_date").len() == 0 }
+
+/// What an experiment wants people to do.
+pub struct Goal {
+    pub name: str = ""
+    /// The steps after somebody saw a variant, as conditions in SQL. All of them in this order count as success.
+    pub steps: Vec<str> = []
+    /// What is added up for everybody, if it isn't about whether they did something: `count()` or a property.
+    pub sum: str = ""
+}
+
+pub fn goal_of(raw: str, s: Settings) -> Result<Goal, str> {
+    let m = Fields.read(raw) ?? return .Err("A metric has to be a JSON object.")
+    let g = Goal { name: m.text("name") }
+    let nodes = list_of(m.raw("series"))
+    if nodes.len() == 0 && m.raw("source").starts_with("{") { nodes = [m.raw("source")] }
+    // An older form has a whole query in it.
+    let query = Fields.read(m.raw(if m.has("funnels_query") { "funnels_query" } else { "count_query" })) ?? Fields {}
+    if nodes.len() == 0 { nodes = list_of(query.raw("series")) }
+    if nodes.len() == 0 { return .Err("A metric needs an event.") }
+    for n in nodes {
+        match event_sql(n, s) { .Ok(sql) => g.steps.push(sql.clone()), .Err(why) => return .Err(why.clone()) }
+        if g.name.len() == 0 { g.name = event_label(n) }
+    }
+    if m.text("metric_type") == "mean" || m.has("count_query") {
+        let n = Fields.read(nodes[0]) ?? Fields {}
+        g.sum = if n.text("math") == "sum" && n.text("math_property").len() > 0 { "properties[${quote(n.text("math_property"))}]" } else { "1" }
+    }
+    .Ok(g)
+}
+
+/// An event with its conditions, the way PostHog's queries write it: `{"kind": "EventsNode", "event": "paid", "properties": […]}`.
+pub fn event_sql(raw: str, s: Settings) -> Result<str, str> {
+    let n = Fields.read(raw) ?? return .Err("An event has to be a JSON object.")
+    if n.text("kind").len() > 0 && n.text("kind") != "EventsNode" { return .Err("I can only count events, and not ${n.text("kind")}.") }
+    let name = if n.has("event") { n.raw("event") } else { n.raw("id") }
+    let parts: Vec<str> = []
+    if name.len() > 0 && name != "null" { parts.push("event = ${quote(plain(name))}") }
+    for key in ["properties", "fixedProperties"] {
+        if n.raw(key).len() < 3 || n.raw(key) == "null" { continue }
+        match filter_sql(n.raw(key), "event", s, 0, 0) {
+            .Ok(sql) => if sql != "1 = 1" { parts.push(sql.clone()) }
+            .Err(why) => return .Err(why.clone())
+        }
+    }
+    .Ok(if parts.len() == 0 { "1 = 1" } else { "(${std.text.join(parts, " AND ")})" })
+}
+
+pub fn event_label(raw: str) -> str {
+    let n = Fields.read(raw) ?? Fields {}
+    if n.text("custom_name").len() > 0 { n.text("custom_name") } else if n.text("name").len() > 0 { n.text("name") } else if n.text("event").len() > 0 { n.text("event") } else { "All events" }
+}
+
+/// How one variant did.
+pub struct Arm {
+    pub key: str
+    pub people: u64 = 0
+    /// How many did it, or what they did added up, and the sum of the squares of that.
+    pub sum: f64 = 0.0
+    pub squares: f64 = 0.0
+    /// Compared with the first one: the change, between which two numbers it is with 95% certainty, and how likely it is better.
+    pub change: f64 = 0.0
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    pub better: f64 = 0.5
+}
+
+pub fn Arm.mean(a: Arm) -> f64 { if a.people == 0 { 0.0 } else { a.sum / a.people.to_f64() } }
+
+/// Enough people to say something about.
+pub fn Arm.is_enough(a: Arm) -> bool { a.people >= 50 && a.sum >= 5.0 }
+
+pub struct Results {
+    pub arms: Vec<Arm> = []
+    /// People who saw more than one variant. They say nothing about either.
+    pub mixed: u64 = 0
+}
+
+/// Counts what people did after they saw their variant.
+pub fn experiment_outcome(f: Fields, goal: Goal, variants: Vec<str>, now: i64) -> Results needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let from = parse_time(f.text("start_date")) ?? now
+    let to = parse_time(f.text("end_date")) ?? now
+    let seen = "(event = '$$feature_flag_called' AND properties.$$feature_flag = ${quote(f.text("feature_flag_key"))} AND properties.$$feature_flag_response IS NOT NULL)"
+    let time = "timestamp >= ${time_of(from)} AND timestamp <= ${time_of(to + 1000)}"
+    let window = (to - from) / 1000 + 1
+    let any = std.text.join(goal.steps, " OR ")
+    let a = ask("SELECT person_id, groupUniqArray(if($seen, properties.$$feature_flag_response, NULL)), windowFunnel($window)(timestamp, $seen, ${std.text.join(goal.steps, ", ")}), minIf(toUnixTimestamp64Milli(timestamp), $seen) FROM events WHERE $time AND ($seen OR $any) GROUP BY person_id LIMIT 5000000", now)?
+    let out = Results { arms: [Arm { key: v.clone() } for v in variants] }
+    // Who saw which variant, and when for the first time.
+    let who: Map<u64, (u64, f64)> = Map.new()
+    for row in a.rows {
+        let got = list_of(row[1].show())
+        if got.len() == 0 { continue }
+        if got.len() > 1 {
+            out.mixed += 1
+            continue
+        }
+        let .Some(i) = out.arms.find_index({ x => x.key == plain(got[0]) }) else { continue }
+        out.arms[i].people += 1
+        if goal.sum.len() == 0 {
+            if (row[2].num() ?? 0.0) >= (goal.steps.len() + 1).to_f64() {
+                out.arms[i].sum += 1.0
+                out.arms[i].squares += 1.0
+            }
+        } else { who.insert((row[0].num() ?? 0.0).to_u64(), (i, row[3].num() ?? 0.0)) }
+    }
+    if goal.sum.len() > 0 {
+        let b = ask("SELECT person_id, toUnixTimestamp64Milli(timestamp), toFloat(${goal.sum}) FROM events WHERE $time AND ${goal.steps[0]} AND person_id IN (SELECT person_id FROM events WHERE $time AND $seen GROUP BY person_id) LIMIT 5000000", now)?
+        let sums: Map<u64, f64> = Map.new()
+        for row in b.rows {
+            let n = (row[0].num() ?? 0.0).to_u64()
+            if who.get_cloned(n) is .Some((_, first)) && (row[1].num() ?? 0.0) >= first { sums.insert(n, (sums.get_cloned(n) ?? 0.0) + (row[2].num() ?? 0.0)) }
+        }
+        for (n, x) in sums.entries() {
+            let (i, _) = who.get_cloned(n) ?? (0, 0.0)
+            out.arms[i].sum += x
+            out.arms[i].squares += x * x
+        }
+    }
+    compare_arms(mut out.arms)
+    out
+}
+
+/// Compares every variant with the first, the way PostHog's Bayesian method does: the relative change is a normal
+/// distribution around what was measured, and nothing was believed before.
+pub fn compare_arms(mut arms: Vec<Arm>) {
+    if arms.len() == 0 { return }
+    let base = arms[0].clone()
+    let m0 = base.mean()
+    let v0 = spread_of_mean(base)
+    for i in 1..arms.len() {
+        let m1 = arms[i].mean()
+        if m0 <= 0.0 || base.people < 2 || arms[i].people < 2 { continue }
+        let change = m1 / m0 - 1.0
+        let sd = (spread_of_mean(arms[i]) / (m0 * m0) + v0 * m1 * m1 / (m0 * m0 * m0 * m0)).sqrt()
+        arms[i].change = change
+        arms[i].low = change - 1.959964 * sd
+        arms[i].high = change + 1.959964 * sd
+        arms[i].better = if sd > 0.0 { bell(change / sd) } else if change > 0.0 { 1.0 } else if change < 0.0 { 0.0 } else { 0.5 }
+    }
+}
+
+/// How far the measured mean can be off: its variance.
+priv fn spread_of_mean(a: Arm) -> f64 {
+    let n = a.people.to_f64()
+    if n < 2.0 { return 0.0 }
+    let m = a.sum / n
+    (a.squares / n - m * m) * n / (n - 1.0) / n
+}
+
+/// The part of a normal distribution below x.
+priv fn bell(x: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.2316419 * x.abs())
+    let d = 0.3989422804014327 * (0.0 - x * x / 2.0).exp()
+    let p = d * t * (0.319381530 + t * (0.0 - 0.356563782 + t * (1.781477937 + t * (0.0 - 1.821255978 + t * 1.330274429))))
+    if x >= 0.0 { 1.0 - p } else { p }
+}
+
+test "the bell curve, and which variant is better" {
+    for (x, want) in [(0.0f64, 0.5f64), (1.0, 0.841345), (1.959964, 0.975), (0.0 - 1.0, 0.158655), (5.0, 0.9999997)] { assert (bell(x) - want).abs() < 0.000001 }
+    // 200 of 1,000 against 250 of 1,000.
+    let arms: Vec<Arm> = [Arm { key: "control", people: 1000, sum: 200.0, squares: 200.0 }, Arm { key: "test", people: 1000, sum: 250.0, squares: 250.0 }]
+    compare_arms(mut arms)
+    assert (arms[1].change - 0.25).abs() < 0.0001 && arms[1].better > 0.99 && arms[1].low > 0.0 && arms[1].high < 0.6
+    let same: Vec<Arm> = [Arm { key: "a", people: 100, sum: 20.0, squares: 20.0 }, Arm { key: "b", people: 100, sum: 20.0, squares: 20.0 }]
+    compare_arms(mut same)
+    assert (same[1].better - 0.5).abs() < 0.000001 && same[1].low < 0.0 && same[1].high > 0.0
+}

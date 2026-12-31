@@ -19,12 +19,15 @@ priv fn js_moment(ms: i64) -> str { if ms == 0 { "null" } else { "\"${iso(ms)}\"
 priv fn js_time(v: Value) -> str { if v.num() is .Some(ms) { "\"${iso(ms.to_i64())}\"" } else { "null" } }
 
 /// Everything under /api/. `req` has shown the key already.
-pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, Replays, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let at: Vec<str> = []
     for s in ask.path.split("/") { if s.len() > 0 { at.push(s.clone()) } }
     let get = req.method() == .Get
-    // Server SDKs with a key ask for all flags. There are none.
-    if ask.path.contains("local_evaluation") || ask.path.starts_with("/flags/definitions") { return as_json(200, "{\"flags\":[],\"group_type_mapping\":{},\"cohorts\":{}}") }
+    // Server SDKs with a key ask for everything about the flags, and then decide by themselves.
+    if ask.path.contains("local_evaluation") || ask.path.starts_with("/flags/definitions") {
+        let _ = group_types(ask.now)
+        return as_json(200, definitions_json(Desk.read()))
+    }
     if at.len() == 3 && at[1] == "users" && at[2] == "@me" { return if get { as_json(200, "{\"uuid\":\"${uuid_of("owner")}\",\"distinct_id\":\"owner\",\"first_name\":\"Owner\",\"email\":null,\"is_staff\":false,\"team\":${project_json(ask)},\"organization\":{\"id\":\"${uuid_of("organization")}\",\"name\":\"Bloodstat\",\"teams\":[${project_json(ask)}]}}") } else { wrong_method() } }
     if at.len() < 2 || !(at[1] == "projects" || at[1] == "environments") { return not_here() }
     if at.len() == 2 { return if get { as_json(200, "{\"count\":1,\"next\":null,\"previous\":null,\"results\":[${project_json(ask)}]}") } else { wrong_method() } }
@@ -43,6 +46,9 @@ pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, P
         "dashboards" => if !get { wrong_method() } else { dashboards_answer(ask, id) }
         "groups_types" => if get { as_json(200, "[${std.text.join([group_type_json(t, i) for (t, i) in numbered(group_types(ask.now))], ",")}]") } else { wrong_method() }
         "groups" => if get { groups_answer(ask, id) } else { wrong_method() }
+        "cohorts" if at.len() > 5 && at[5] == "persons" => if get { persons_answer(Ask { post: false, path: ask.path.clone(), query: "${ask.query}&cohort=$id", now: ask.now, home: ask.home.clone() }, "") } else { wrong_method() }
+        "feature_flags" if at.len() > 5 && at[5] == "remote_config" => if get { remote_config(id) } else { wrong_method() }
+        "feature_flags" | "cohorts" | "experiments" | "surveys" => things_answer(req, ask, kind_of(at[3]), id)
         _ => not_here()
     }
 }
@@ -105,7 +111,7 @@ priv fn listed_part(ask: Ask, all: Vec<str>) -> http.Response {
 // Conditions
 
 /// The conditions in the address of a list as SQL, or what is wrong with them.
-priv fn conditions_of(ask: Ask, kind: str) -> Result<Vec<str>, str> {
+priv fn conditions_of(ask: Ask, kind: str) -> Result<Vec<str>, str> needs { Desk } {
     let out: Vec<str> = []
     for (name, sign) in [("after", ">"), ("before", "<")] {
         let t = ask.get(name)
@@ -116,11 +122,9 @@ priv fn conditions_of(ask: Ask, kind: str) -> Result<Vec<str>, str> {
     }
     let text = ask.get("properties")
     if text.len() > 0 {
-        let done: Option<Result<(), str>> = try add_filters(std.json.Cursor.new(text), kind, mut out)
-        match done {
-            .None => return .Err("properties has to be a list of filters in JSON.")
-            .Some(.Err(why)) => return .Err(why.clone())
-            _ => {}
+        match filter_sql(text, kind, Desk.read(), 0, 0) {
+            .Ok(sql) => if sql != "1 = 1" { out.push(sql.clone()) }
+            .Err(why) => return .Err(why.clone())
         }
     }
     let more = ask.get("where")
@@ -132,63 +136,6 @@ priv fn conditions_of(ask: Ask, kind: str) -> Result<Vec<str>, str> {
         if done is .None { return .Err("where has to be a list of conditions in JSON, such as [\"event = 'paid'\"].") }
     }
     .Ok(out)
-}
-
-const SIGNS: [str; 12] = ["exact", "is_not", "icontains", "not_icontains", "regex", "not_regex", "gt", "gte", "lt", "lte", "is_set", "is_not_set"]
-
-/// Filters such as `[{"key": "$browser", "value": ["Chrome"], "operator": "exact"}]`, also in an AND group.
-priv fn add_filters(c: std.json.Cursor, kind: str, mut out: Vec<str>) -> Result<(), str> fails { std.json.Bad } {
-    let list = c
-    if list.kind()? is .Object {
-        if list.str_or("type", "AND")? != "AND" { return .Err("Only filters that all have to hold are supported.") }
-        list = list.field("values")?
-    }
-    while list.next_elem()? is .Some(f) {
-        if f.opt_field("values")? is .Some(_) {
-            if add_filters(f, kind, mut out)? is .Err(why) { return .Err(why.clone()) }
-            continue
-        }
-        let key = f.field("key")?.as_str()?
-        let of = f.str_or("type", kind)?
-        if of != "event" && of != "person" { return .Err("I can't filter on the type $of.") }
-        let col = if of == "person" { "person.properties[${quote(key)}]" } else { "properties[${quote(key)}]" }
-        let values: Vec<str> = []
-        if f.opt_field("value")? is .Some(v) {
-            if v.kind()? is .Array {
-                let many = v
-                while many.next_elem()? is .Some(x) { values.push(json_value(x)?.show()) }
-            } else if !(v.kind()? is .Null) { values.push(json_value(v)?.show()) }
-        }
-        let list_sql = std.text.join([quote(v) for v in values], ", ")
-        let sign = f.str_or("operator", "exact")?
-        if !is_one_of(SIGNS, sign) { return .Err("I don't know the operator $sign.") }
-        if sign == "is_set" || sign == "is_not_set" {
-            out.push("$col IS ${if sign == "is_set" { "NOT " } else { "" }}NULL")
-            continue
-        }
-        // Of several values one has to fit, or none if the sign says not. Without a value there is nothing to ask.
-        let parts: Vec<str> = []
-        for v in values {
-            let part = quote("%${v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")
-            parts.push(match sign {
-                "exact" => "$col IN ($list_sql)"
-                "is_not" => "$col NOT IN ($list_sql)"
-                "icontains" => "$col ILIKE $part"
-                "not_icontains" => "$col NOT ILIKE $part"
-                "regex" => "match($col, ${quote(v)})"
-                // An event without the property doesn't fit the pattern either.
-                "not_regex" => "($col IS NULL OR NOT match($col, ${quote(v)}))"
-                "gt" | "gte" | "lt" | "lte" => {
-                    let n = std.num.parse_f64(v) ?? return .Err("$sign needs a number, and got '$v'.")
-                    "toFloat($col) ${match sign { "gt" => ">", "gte" => ">=", "lt" => "<", _ => "<=" }} ${show_num(n)}"
-                }
-                _ => "1 = 2"
-            })
-            if sign == "exact" || sign == "is_not" { break }
-        }
-        if parts.len() > 0 { out.push("(${std.text.join(parts, if sign.contains("not") { " AND " } else { " OR " })})") }
-    }
-    .Ok(())
 }
 
 priv fn where_all(conditions: Vec<str>) -> str { if conditions.len() == 0 { "" } else { "WHERE ${std.text.join(conditions, " AND ")}" } }
@@ -217,7 +164,7 @@ priv fn people_in(a: Answer, column: u64) -> Option<Map<u64, str>> needs { Store
     try told(numbers)
 }
 
-priv fn events_list(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn events_list(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let p = pages_of(ask)
     let c = match conditions_of(ask, "event") { .Ok(c) => c, .Err(why) => return wrong_input(why) }
     if ask.get("event").len() > 0 { c.push("event = ${quote(ask.get("event"))}") }
@@ -242,7 +189,7 @@ priv fn events_list(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs
 }
 
 /// Ids of events mostly begin with their time, which is a good place to look first.
-priv fn one_event(ask: Ask, id: str) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn one_event(ask: Ask, id: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let near = ""
     if pack_uuid(id.ascii_lower_str()) is .Some(b) {
         let ms: i64 = 0
@@ -286,7 +233,7 @@ pub fn person_with(id: str) -> Option<u64> needs { Store, People } {
     .Some(number.to_u64())
 }
 
-priv fn persons_answer(ask: Ask, id: str) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn persons_answer(ask: Ask, id: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let p = pages_of(ask)
     let c = match conditions_of(ask, "person") { .Ok(c) => c, .Err(why) => return wrong_input(why) }
     if id.len() > 0 {
@@ -295,6 +242,7 @@ priv fn persons_answer(ask: Ask, id: str) -> http.Response needs { Store, People
     }
     if ask.get("distinct_id").len() > 0 { c.push(if person_with(ask.get("distinct_id")) is .Some(n) { "person_id = $n" } else { "1 = 2" }) }
     if ask.get("email").len() > 0 { c.push("person.properties.email = ${quote(ask.get("email"))}") }
+    if ask.get("cohort").len() > 0 { c.push("person_id IN COHORT ${quote(ask.get("cohort"))}") }
     if ask.get("search").len() > 0 {
         let like_this = quote("%${ask.get("search").replace("%", "\\%").replace("_", "\\_")}%")
         c.push("(distinct_id ILIKE $like_this OR person.properties.name ILIKE $like_this OR person.properties.email ILIKE $like_this)")
@@ -324,7 +272,7 @@ priv fn Owners.of(o: Owners, id: str) -> Option<u64> needs { People } {
 }
 
 /// Everything about some people, by their number.
-priv fn people_json(numbers: Vec<u64>, now: i64) -> Option<Map<u64, str>> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn people_json(numbers: Vec<u64>, now: i64) -> Option<Map<u64, str>> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let out: Map<u64, str> = Map.new()
     if numbers.len() == 0 { return .Some(out) }
     let ids = std.text.join(["$n" for n in numbers], ", ")
@@ -382,7 +330,7 @@ priv fn moment(text: str, now: i64) -> Option<i64> {
 priv fn nobody_json(id: str) -> str { "{\"id\":null,\"uuid\":null,\"name\":${js(id)},\"distinct_ids\":[${js(id)}],\"properties\":{},\"created_at\":null}" }
 
 /// The recordings with the people in them.
-priv fn recordings_json(all: Vec<Replay>, now: i64) -> Option<Vec<str>> needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn recordings_json(all: Vec<Replay>, now: i64) -> Option<Vec<str>> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let owners = Owners.read()
     let nobody = std.u64.MAX
     let who: Vec<u64> = []
@@ -393,7 +341,7 @@ priv fn recordings_json(all: Vec<Replay>, now: i64) -> Option<Vec<str>> needs { 
     .Some([recording_json(all[i], people.get_cloned(who[i]) ?? nobody_json(all[i].distinct_id), now) for i in 0..all.len()])
 }
 
-priv fn recordings_answer(ask: Ask, id: str, parts: bool) -> http.Response needs { Store, People, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn recordings_answer(ask: Ask, id: str, parts: bool) -> http.Response needs { Store, People, Desk, Replays, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if id.len() > 0 {
         let .Some(r) = Replays.find(id) else { return not_here() }
         return if parts { snapshots_answer(ask, r) } else { as_json(200, (recordings_json([r], ask.now) ?? return unreadable())[0].clone()) }
@@ -495,7 +443,7 @@ priv fn issues_answer(req: http.Request, ask: Ask, id: str) -> http.Response nee
 // ---------------------------------------------------------------------------------------------------------
 // What there is
 
-priv fn event_names(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn event_names(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let find = ask.get("search").ascii_lower_str()
     let a = table("SELECT event, min(toUnixTimestamp64Milli(timestamp)), max(toUnixTimestamp64Milli(timestamp)) FROM events GROUP BY event ORDER BY event LIMIT 100000", ask.now)
     let all: Vec<str> = []
@@ -507,7 +455,7 @@ priv fn event_names(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs
     listed_part(ask, all)
 }
 
-priv fn property_names(ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn property_names(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let find = ask.get("search").ascii_lower_str()
     let names: Vec<str> = []
     for (name, _) in Store.properties() { if name.ascii_lower_str().contains(find) { names.push(name.clone()) } }
@@ -531,7 +479,7 @@ priv fn property_names(ask: Ask) -> http.Response needs { Store, People, std.sys
 
 const DISPLAYS: [(str, str); 4] = [("line", "ActionsLineGraph"), ("bars", "ActionsBar"), ("number", "BoldNumber"), ("table", "ActionsTable")]
 
-priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let display = "ActionsTable"
     for (kind, name) in DISPLAYS { if kind == c.kind { display = name.clone() } }
     let result = "\"result\":null,\"columns\":null,\"hasMore\":null"
@@ -617,6 +565,16 @@ priv fn dashboards_answer(ask: Ask, id: str) -> http.Response needs { Store, Peo
     as_json(200, "{$head,\"filters\":{},\"variables\":null,\"persisted_filters\":null,\"persisted_variables\":null,\"customization\":{},\"skipped_insights\":[],\"tiles\":[${std.text.join(["{\"id\":${c.id},\"layouts\":{},\"color\":null,\"insight\":${insight_json(c, ask.now, true)}}" for c in Desk.read().charts], ",")}]}")
 }
 
+/// What goes with a flag, for programs that use it as a setting.
+priv fn remote_config(id: str) -> http.Response needs { Desk } {
+    for (t, f) in Desk.read().of_kind("flag") {
+        if "${t.id}" != id && f.text("key") != id { continue }
+        let payload = payload_of(Fields.read(f.raw("filters")) ?? Fields {}, "")
+        return as_json(200, if payload.len() > 0 { payload } else { "null" })
+    }
+    not_here()
+}
+
 // ---------------------------------------------------------------------------------------------------------
 // Groups, such as companies
 
@@ -659,7 +617,7 @@ priv fn groups_answer(ask: Ask, id: str) -> http.Response needs { Store, People,
 // SQL
 
 /// Answers a question in SQL.
-priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let sql = match query_in(req.body_bytes()) { .Ok(q) => q, .Err(why) => return wrong_input(why) }
     let t0 = std.perf.now_ns()
     let r = try bloodstat.ask(sql, ask.now)

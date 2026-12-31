@@ -30,7 +30,7 @@ pub enum Expr {
 
 @derive(Copy, Eq)
 pub enum Func {
-    And, Or, Not, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Neg, In, NotIn, Like, NotLike, ILike, NotILike, Match,
+    And, Or, Not, Eq, Ne, Lt, Le, Gt, Ge, Add, Sub, Mul, Div, Mod, Neg, In, NotIn, Among, NotAmong, Like, NotLike, ILike, NotILike, Match,
     IsNull, IsNotNull, If, MultiIf, Coalesce, NullIf, Empty, NotEmpty,
     ToText, ToNum, ToInt, ToDate, ToTime, StartOf, Truncate, HourOf, MinuteOf, WeekdayOf, DayOf, MonthOf, YearOf, DateDiff, Unix, UnixMilli, Span,
     Now, Today, Yesterday,
@@ -39,15 +39,20 @@ pub enum Func {
 }
 
 @derive(Copy, Eq)
-pub enum Agg { Count, Uniq, Sum, Avg, Min, Max, Any, ArgMax, ArgMin, Quantile, List, UniqList }
+pub enum Agg { Count, Uniq, Sum, Avg, Min, Max, Any, ArgMax, ArgMin, Quantile, List, UniqList, Steps, StepTimes }
 
 pub struct Item { pub expr: Expr, pub name: str }
 
 /// `Nothing` is a question without FROM, which has one row.
 pub enum Source { Events, Sub(Box<Query>), Table(str), Nothing }
 
+/// What `IN` can look in besides a list: the answer to another question, or the people in a cohort.
+pub enum Inside { Ask(Box<Query>), Cohort(str) }
+
 pub struct Query {
     pub items: Vec<Item> = []
+    /// `Among` in an expression has the place of one of these.
+    pub inside: Vec<Inside> = []
     pub from: Source = .Events
     pub filter: Option<Expr> = .None
     pub groups: Vec<Expr> = []
@@ -133,6 +138,8 @@ priv struct Parser {
     i: u64 = 0
     /// Names for the table that people put before a column, such as `e` in `e.event`.
     tables: Vec<str> = []
+    /// What the question that is being read looks in.
+    inside: Vec<Inside> = []
     depth: u64 = 0
 }
 
@@ -149,6 +156,7 @@ pub fn parse_expr(text: str) -> Expr fails { SqlError } {
     let p = Parser { text: text.clone(), toks: lex(text)? }
     let e = p.expr(0)?
     if !(p.toks[p.i].tok is .End) { fail p.wrong("I expected this to end here") }
+    if p.inside.len() > 0 { fail p.wrong("I can't look in another question here") }
     e
 }
 
@@ -185,6 +193,7 @@ priv fn Parser.need_sym(mut p: Parser, s: str) fails { SqlError } { if !p.take_s
 priv fn Parser.query(mut p: Parser) -> Query fails { SqlError } {
     p.depth += 1
     if p.depth > 8 { fail p.wrong("There are too many questions inside each other") }
+    let outer = std.mem.replace(mut p.inside, [])
     let q = Query {}
     p.need_word("SELECT")?
     q.distinct = p.take_word("DISTINCT")
@@ -242,6 +251,7 @@ priv fn Parser.query(mut p: Parser) -> Query fails { SqlError } {
     }
     if p.take_word("OFFSET") { q.offset = p.count()? }
     p.depth -= 1
+    q.inside = std.mem.replace(mut p.inside, move outer)
     q
 }
 
@@ -368,10 +378,23 @@ priv fn Parser.worded(mut p: Parser, move left: Expr) -> Expr fails { SqlError }
     }
     let not = p.take_word("NOT")
     if p.take_word("IN") {
+        let place = p.inside.len()
+        if p.take_word("COHORT") {
+            let name = if p.toks[p.i].tok is .Num(n) { show_num(n) } else { "" }
+            if name.len() > 0 { p.i += 1 } else { name = p.name()? }
+            p.inside.push(.Cohort(name))
+            return .Call { f: if not { .NotAmong } else { .Among }, args: [move left, .Lit(.Num(place.to_f64()))] }
+        }
+        if p.is_sym("(") && p.word_at(p.i + 1, "SELECT") {
+            p.i += 1
+            let inner = p.query()?
+            p.need_sym(")")?
+            p.inside.push(.Ask(Box.new(move inner)))
+            return .Call { f: if not { .NotAmong } else { .Among }, args: [move left, .Lit(.Num(place.to_f64()))] }
+        }
         let args: Vec<Expr> = [move left]
         if p.take_sym("(") {
             loop {
-                if p.is_word("SELECT") { fail p.wrong("I can't look in another question here yet") }
                 args.push(p.expr(0)?)
                 if !p.take_sym(",") { break }
             }
@@ -620,6 +643,19 @@ priv fn Parser.call(mut p: Parser, name: str) -> Expr fails { SqlError } {
             p.need_sym(")")?
             n = args.len()
         }
+        // windowFunnel(86400)(timestamp, event = 'a', event = 'b')
+        if (f == .Steps || f == .StepTimes) && p.is_sym("(") {
+            if args.len() == 1 && args[0] is .Lit(.Num(x)) && x > 0.0 { param = x } else { fail SqlError { why: "$name needs a number of seconds, as in $name(86400)(timestamp, event = 'a', event = 'b').", at } }
+            p.i += 1
+            args = []
+            loop {
+                args.push(p.expr(0)?)
+                if !p.take_sym(",") { break }
+            }
+            p.need_sym(")")?
+            if !(args[0] is .Field(.Time)) || args.len() < 2 || args.len() > 33 || has_if { fail SqlError { why: "$name needs the timestamp and 1 to 32 conditions, as in $name(86400)(timestamp, event = 'a', event = 'b').", at } }
+            return .Agg { f, args, only: [], param }
+        }
         let only: Vec<Expr> = []
         if has_if {
             if n == 0 { fail SqlError { why: "$name needs a condition.", at } }
@@ -628,7 +664,7 @@ priv fn Parser.call(mut p: Parser, name: str) -> Expr fails { SqlError } {
         if low.starts_with("anylast") && args.len() == 1 { args.push(.Field(.Time)) }
         let kind: Agg = if f == .Count && distinct { .Uniq } else { f }
         if kind == .Count && args.len() == 1 && args[0] is .Star { args = [] }
-        let need: u64 = match kind { .Count => args.len(), .ArgMax | .ArgMin => 2, .Uniq => std.num.max(args.len(), 1), _ => 1 }
+        let need: u64 = match kind { .Count => args.len(), .ArgMax | .ArgMin => 2, .Steps | .StepTimes => 99, .Uniq => std.num.max(args.len(), 1), _ => 1 }
         if args.len() != need { fail SqlError { why: "$name needs ${if need == 1 { "one value" } else { "$need values" }}.", at } }
         return .Agg { f: kind, args, only, param }
     }
@@ -670,6 +706,8 @@ priv fn aggregate(low: str) -> Option<(Agg, bool, f64)> {
         "p99" => (.Quantile, 0.99)
         "grouparray" | "array_agg" => (.List, 0.0)
         "groupuniqarray" => (.UniqList, 0.0)
+        "windowfunnel" => (.Steps, 0.0)
+        "windowfunneltimes" => (.StepTimes, 0.0)
         _ => return .None
     }
     .Some((f, has_if, param))

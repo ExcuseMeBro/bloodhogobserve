@@ -1,0 +1,46 @@
+/// Cohorts: people who have something in common, such as everybody who pays, or who came back last week.
+namespace bloodstat
+
+/// A cohort as a condition in SQL that is true for every event of its people.
+pub fn cohort_sql(f: Fields, s: Settings, inside: u64, depth: u64) -> Result<str, str> {
+    // A list of people that somebody chose by hand.
+    if f.yes("is_static") {
+        let ids = list_of(f.raw("people"))
+        return .Ok(if ids.len() == 0 { "1 = 2" } else { "person_id IN (SELECT person_id FROM events WHERE distinct_id IN (${std.text.join([quote(plain(x)) for x in ids], ", ")}) GROUP BY person_id)" })
+    }
+    let query = Fields.read(f.raw("query")) ?? Fields {}
+    if query.text("query").len() > 0 {
+        let parsed = try parse_sql(query.text("query"))
+        return match parsed {
+            .Ok(q) => if q.items.len() == 1 { .Ok("person_id IN (${query.text("query").trim()})") } else { .Err("The question of a cohort has one column: person_id.") }
+            .Err(e) => .Err(e.why.clone())
+        }
+    }
+    let filters = Fields.read(f.raw("filters")) ?? Fields {}
+    let group = Fields.read(filters.raw("properties")) ?? Fields {}
+    if list_of(group.raw("values")).len() == 0 { return .Err("A cohort needs a condition.") }
+    let r = filter_sql(filters.raw("properties"), "person", s, inside, depth)
+    if r is .Ok(sql) {
+        let tried = try parse_sql("SELECT person_id FROM events WHERE $sql")
+        if tried is .Err(e) { return .Err(e.why.clone()) }
+    }
+    r
+}
+
+/// The people in a cohort, by its number or its name.
+pub fn cohort_people(name: str, now: i64) -> Vec<u32> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let s = Desk.read()
+    for by_name in [false, true] {
+        for (t, f) in s.of_kind("cohort") {
+            if (if by_name { f.text("name") } else { "${t.id}" }) != name { continue }
+            return match cohort_sql(f, s, t.id, 0) {
+                .Ok(sql) => {
+                    let a = ask("SELECT person_id FROM events WHERE $sql GROUP BY person_id LIMIT 5000000", now)?
+                    [(row[0].num() ?? 0.0).to_u32() for row in a.rows]
+                }
+                .Err(why) => fail AskError.Sql(SqlError { why: "The cohort ${f.text("name")} doesn't work: $why" })
+            }
+        }
+    }
+    fail AskError.Sql(SqlError { why: "There is no cohort $name." })
+}
