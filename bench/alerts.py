@@ -41,8 +41,8 @@ mode[0] = 'broken'; press('/alert', do='save', name='Too many errors', what='err
 ask('POST', '/batch/', json.dumps({'api_key': site, 'batch': [{'event': '$exception', 'distinct_id': 'ada', 'properties': {'$exception_list': [{'type': 'Oops', 'value': 'secret garlic'}]}} for _ in range(3)]}))
 check('it notices', until(lambda: 'Bleeding' in page())); check('the page says that Telegram is away', until(lambda: '502' in page(), 15))
 server.kill(); server.wait(); start(); mode[0] = 'moved'
-check('the message arrives after a crash, in the group that moved', until(lambda: len(sent) > 1) and sent[1] == (-10099, sent[1][1]), sent)
-check('with a number and a link, and nothing from the error itself', len(sent) > 1 and sent[1][1].startswith('🩸 Too many errors\n3 errors in your app, in the last 5 minutes. The limit is 2.\nhttp://127.0.0.1') and 'garlic' not in sent[1][1], sent)
+check('the message arrives after a crash, in the group that moved', until(lambda: len(sent) > 1) and sent[1][0] == -10099, sent)
+check('with a number and a link, and nothing from the error itself', sent[1:] and sent[1][1] == f'🩸 Too many errors\n3 errors in your app, in the last 5 minutes. The limit is 2.\nhttp://127.0.0.1:{port}/errors', sent)
 before = time.time(); server.terminate(); server.wait(); check('it stops at once', time.time() - before < 5); start(); time.sleep(3); check('and nothing is told twice', len(sent) == 2, sent)
 said = open(folder + '/out').read(); check('the token is in no message of the program', token not in said and token[:-3] not in said and token.split(':')[1][:12] not in said)
 sys.exit(bad > 0)

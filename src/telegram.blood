@@ -43,7 +43,7 @@ priv fn telegram(api: str, token: str, what: str, body: str) -> str needs { http
         401 | 404 => "Telegram doesn't know this bot. Copy the token from @BotFather again"
         409 => "Another program reads the messages of this bot. Make a new bot, or type the id of the chat yourself"
         429 => "Telegram wants a pause of $wait seconds"
-        s => if f.text("description").len() > 0 { "Telegram says: ${clip(f.text("description"), 300)}" } else { "Telegram answered with status $s" }
+        s => if f.text("description").len() > 0 { "Telegram says: ${clip(f.text("description").replace(token, "…").replace(token.split(":")[1], "…"), 300)}" } else { "Telegram answered with status $s" }
     }
     fail TelegramTrouble { why, wait, moved: more.raw("migrate_to_chat_id") }
 }
@@ -62,7 +62,11 @@ priv fn line_trouble(e: http.ClientError) -> str {
 }
 
 /// The name of a bot, without the @.
-pub fn bot_name(api: str, token: str) -> str needs { http.Client } fails { TelegramTrouble } { (Fields.read(telegram(api, token, "getMe", "{}")?) ?? Fields {}).text("username") }
+pub fn bot_name(api: str, token: str) -> str needs { http.Client } fails { TelegramTrouble } {
+    let name = (Fields.read(telegram(api, token, "getMe", "{}")?) ?? Fields {}).text("username")
+    if name.len() == 0 || name.len() > 64 || !only_has(name, "_") { fail TelegramTrouble { why: "Telegram's answer made no sense" } }
+    name
+}
 
 /// Who wrote to a bot lately or added it to a group, the last one first.
 pub fn bot_chats(api: str, token: str) -> Vec<TelegramChat> needs { http.Client } fails { TelegramTrouble } {

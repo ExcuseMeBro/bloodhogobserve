@@ -1,81 +1,135 @@
-# <img align="absmiddle" width="40" alt="" src="web/icon.svg"> Bloodstat
+<p align="center"><img src="docs/card.png" alt="BloodHog Observe: product analytics, logs, traces, metrics and alerts in Telegram, in one program of 3.7 MB"></p>
 
-> The PostHog alternative that is one program and a 2 MB download. Written in [Blood](https://blood-lang.org), and 100% open source.
+<h1 align="center">BloodHog Observe</h1>
 
-- Switch from PostHog by changing 2 lines.
-- See page views, clicks and your own events as they come in.
-- Watch replays of real visits, and see where people click, in blood on your own pages.
-- Find out where people leave, who comes back, and what breaks.
-- Turn things on for some of the people, try two versions, and ask your visitors what they miss.
-- See what your AI calls cost.
-- Read the logs, traces and metrics of your servers, next to who was waiting for them.
-- Ask anything with SQL, and keep the answer as a chart.
+<p align="center"><b>What people do in your app, what your servers do, and a message in Telegram when it goes wrong.</b><br>One program of 3.7 MB, written in <a href="https://blood-lang.org">Blood</a>. No database, no containers, no account.</p>
 
-[![Watch the film: Bloodstat, in blood](docs/play.jpg)](https://ogentoai.github.io/bloodstat/)
+<p align="center">
+<a href="https://github.com/ExcuseMeBro/bloodhogobserve/actions/workflows/build.yml"><img src="https://github.com/ExcuseMeBro/bloodhogobserve/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9a7be0" alt="MIT license"></a>
+<img src="https://img.shields.io/badge/program-3.7%20MB-c8102e" alt="3.7 MB">
+<img src="https://img.shields.io/badge/OpenTelemetry-HTTP-068a72" alt="OpenTelemetry over HTTP">
+</p>
 
-> Find out where it bleeds, and stop it. [Connect your agent](docs/ai-agents.md) and ask:
+<p align="center"><a href="#start">Start</a> · <a href="#what-you-get">What you get</a> · <a href="docs/alerts.md">Alerts</a> · <a href="docs/observability.md">Logs, traces, metrics</a> · <a href="docs/switch.md">Switch from PostHog</a> · <a href="#what-isnt-there">What isn't there</a></p>
 
-- "Which error hits the most people this week? Fix it."
-- "Where do people leave before they pay, and why?"
-- "Put the new checkout behind a flag, and turn it on for 10% of the people."
+---
 
-> It's 100% yours.
+Most teams run one tool for what visitors do and another for what servers do. When a payment fails, they search in both. Here the failed request, its logs and the person who was waiting are on one page.
 
-- One program and one folder, on your own machine. Nothing is sent anywhere else, unless you want [a copy in your own Postgres](docs/postgres.md).
-- Change anything you want. Bloodstat is open source.
+- **Keep your SDKs.** Apps with a PostHog SDK change 2 lines. Servers with OpenTelemetry set 4 variables.
+- **Ask anything in SQL,** in the browser, in the terminal, over the API, or from your coding agent through MCP.
+- **It's yours.** Everything is in one folder on your own machine. Nothing leaves it, except the alerts you set up and a copy in your own Postgres if you want one.
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.png"><img src="docs/overview.png" alt="The overview of a made-up shop, with visitors per day as a pool of blood"></picture>
+## What you get
 
-<picture><source media="(prefers-color-scheme: dark)" srcset="docs/funnels-dark.png"><img src="docs/funnels.png" alt="A funnel as five tubes of blood, from the first page to a paid order"></picture>
+The pictures are of the program as it runs, with the made-up shop that `bloodstat demo` opens.
 
-## What it takes
+### From a failed payment to the person who was waiting
 
-Bloodstat answers the same questions about the same 10 million events over 80x faster than PostHog on the same machine.
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/trace-dark.png"><img src="docs/trace.png" alt="A trace of a failed checkout: its steps in time, the error of the bank, its logs, and the visitor it was for"></picture>
 
-| | Bloodstat | PostHog on your own server |
-| --- | --- | --- |
-| Download | **2 MB** | 7.1 GB |
-| Runs as | **1 process** | 50 containers |
-| Memory when nothing happens | **4 MB** | 10.8 GB |
-| Events a second, until you can count them | **570,000** | 1,100 |
-| Ten questions about 10 million events | **0.24 s** | 20 s |
-| 10 million events on disk | **0.95 GB** | 2.4 GB |
+### Alerts in Telegram
 
-This is PostHog as it installs itself. If you give each property in these questions a column of its own, it needs 2.1 s. PostHog also does much more, and it can grow over many machines. [How we measured](bench/README.md)
+Errors, slow or failed requests, an event that stays away, or any number you can ask for in SQL. One message when it starts, one when it is over. [Set it up in a minute](docs/alerts.md)
 
-## Install
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/alerts-dark.png"><img src="docs/alerts.png" alt="A list of alerts with what each of them counts now, next to the chat in Telegram that gets them"></picture>
+
+### Logs, traces and metrics
+
+From anything that speaks OpenTelemetry. [How to send them](docs/observability.md)
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/logs-dark.png"><img src="docs/logs.png" alt="Logs of two services, with how many lines there were in the last 24 hours"></picture>
+
+<table><tr><td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/traces-dark.png"><img src="docs/traces.png" alt="Traces, with how often each kind of work failed and how long it took"></picture></td><td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/metrics-dark.png"><img src="docs/metrics.png" alt="A metric with a line for each service"></picture></td></tr></table>
+
+### Product analytics
+
+Visitors, funnels, retention, cohorts, heatmaps and replays of real visits. [Look around](docs/tour.md)
+
+<picture><source media="(prefers-color-scheme: dark)" srcset="docs/overview-dark.png"><img src="docs/overview.png" alt="The overview, with visitors per day as a pool of blood"></picture>
+
+<table>
+<tr><td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/funnels-dark.png"><img src="docs/funnels.png" alt="A funnel as five tubes of blood, from the first page to a paid order"></picture></td><td width="50%"><picture><source media="(prefers-color-scheme: dark)" srcset="docs/replay-dark.png"><img src="docs/replay.png" alt="A replay of a visit, paused at an error"></picture></td></tr>
+<tr><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/heatmaps-dark.png"><img src="docs/heatmaps.png" alt="Clots of blood on the page, where people clicked"></picture></td><td><picture><source media="(prefers-color-scheme: dark)" srcset="docs/retention-dark.png"><img src="docs/retention.png" alt="How many people come back, week after week"></picture></td></tr>
+</table>
+
+### And the rest
+
+<table>
+<tr><td width="50%"><b>Errors</b>, with your own code from source maps<br><picture><source media="(prefers-color-scheme: dark)" srcset="docs/error-dark.png"><img src="docs/error.png" alt="An error with its stack trace"></picture></td><td width="50%"><b>Experiments</b>, flags and surveys<br><picture><source media="(prefers-color-scheme: dark)" srcset="docs/experiment-dark.png"><img src="docs/experiment.png" alt="An experiment with the chance that each variant is better"></picture></td></tr>
+<tr><td><b>What your AI calls cost</b><br><picture><source media="(prefers-color-scheme: dark)" srcset="docs/ai-dark.png"><img src="docs/ai.png" alt="AI calls by model, with their cost"></picture></td><td><b>SQL</b>, and the answer as a chart<br><picture><source media="(prefers-color-scheme: dark)" srcset="docs/sql-dark.png"><img src="docs/sql.png" alt="A question in SQL with its answer as bars"></picture></td></tr>
+</table>
+
+## Start
+
+You need [Blood](https://blood-lang.org) 0.0.28 and Clang 18 or newer. This is for a Mac with Homebrew. For Linux, see [the build guide](docs/build.md).
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ogentoai/bloodstat/main/install.sh | sh
+brew install llvm lld
+curl -fsSLo install-blood.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install-blood.sh --version 0.0.28 && export PATH="$HOME/.blood/bin:$PATH"
+
+git clone https://github.com/ExcuseMeBro/bloodhogobserve.git && cd bloodhogobserve
+export BLOOD_CC=$(brew --prefix llvm)/bin/clang
+blood build -o bloodstat --opt z --lto full
 ./bloodstat demo
 ```
 
-This opens a made-up shop for vampire hunters, with 300,000 events to look around in. To count your own, run `./bloodstat`.
+It prints a link. Open it to look around in a shop for vampire hunters, with 300,000 events and a day of logs, traces and metrics. To count your own, run `./bloodstat`. The program is called `bloodstat`, like the project it comes from.
 
-It runs on Macs with Apple silicon and macOS 15, and on Linux with glibc 2.34, such as Ubuntu 22.04 and Debian 12, or newer. For a real website, follow the [server guide](docs/server.md). There is a [Dockerfile](Dockerfile) too.
-
-> **Bloodstat is new.** Version 0.4.0 came out on 31 December 2026, and Blood itself is still in early development. Nobody from outside has checked its security yet. Let it count next to what you have for a while, and keep secrets out of your events.
-
-## Switch from PostHog by changing 2 lines
-
-Keep your PostHog SDK and your tracking calls. Bloodstat prints your token when it starts. Then change 2 lines:
+**Your app,** with the PostHog SDK it has:
 
 ```diff
 -posthog.init("phc_<your PostHog token>", {
 -  api_host: "https://us.i.posthog.com",
-+posthog.init("phc_<your Bloodstat token>", {
++posthog.init("phc_<the token it prints>", {
 +  api_host: "https://stats.yourcompany.com",
    defaults: "2025-11-30",
  });
 ```
 
-If your app is already live, [switch step by step](docs/switch.md). You can let both count first, and returning visitors won't count as new people.
+**Your servers,** with OpenTelemetry. The page **Set up** has these with your own token:
 
-## Compatible with PostHog's SDKs and API
+```bash
+OTEL_SERVICE_NAME=your-app
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
+OTEL_EXPORTER_OTLP_ENDPOINT=https://stats.yourcompany.com
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer%20phc_…"
+```
 
-Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. After every change, [a script](bench/parity.mjs) does what is in this table with the first two and PostHog's tools for source maps, in a real browser. Other scripts compare who gets a flag, how sure an experiment is, and what AI calls cost with [PostHog's own code](docs/build.md#check-it). For the exports, [a script](bench/postgres.py) compares Postgres with the original.
+**Your Telegram:** write `/newbot` to [@BotFather](https://t.me/BotFather), and paste the token on the page **Alerts**.
 
-| PostHog feature | Bloodstat |
+For a real website, follow the [server guide](docs/server.md).
+
+## How we know that it works
+
+- 149 tests, and [scripts](docs/build.md#check-it) that start the real program and try to break it.
+- [OpenTelemetry's own library for Python](bench/otel.py) sends logs, traces and metrics. They are all there, also after a restart. Then come 9,000 broken requests.
+- [A script plays Telegram](bench/alerts.py), goes away, and kills the program in between. The alert still arrives, once.
+- [Another one](bench/crash.py) kills it while events pour in, and counts them afterwards.
+- PostHog's own SDKs and code say what the right answer is for [what they send](bench/parity.mjs), [flags](bench/flags.mjs), [experiments](bench/chances.py) and [AI costs](bench/costs.mjs).
+
+How fast it counts events next to PostHog was measured by the makers of Bloodstat, with version 0.1.0: ten questions about 10 million events took 0.24 s instead of 20 s. [How they measured](bench/README.md)
+
+## What isn't there
+
+> **This is new.** Blood is in early development, and nobody from outside has checked the security of this program. Let it run next to what you have for a while, and keep secrets out of your events and logs.
+
+- **One machine, one project.** No cluster and no storage in S3. For terabytes of logs a day, use something like [OpenObserve](https://openobserve.ai).
+- **No PromQL, and no OTLP over gRPC.** Use SQL and `http/protobuf`.
+- **Alerts go to Telegram,** and nowhere else yet.
+- **Memory:** after a million logs and a million spans sent in one go, it used about 1 GB.
+- PostHog and Datadog do much more. [All differences from PostHog](docs/api.md#differences-from-posthog)
+
+<details>
+<summary><b>What works of PostHog's SDKs and API</b></summary>
+
+<br>
+
+Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1.
+
+| PostHog feature | Here |
 | --- | --- |
 | Custom events | 🩸&nbsp;Supported |
 | Pageviews | 🩸&nbsp;Supported |
@@ -115,32 +169,28 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Dashboards and insights API | 🩸&nbsp;Supported |
 | Personal API keys | 🩸&nbsp;Supported |
 
-Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API reference](https://posthog.com/docs/api) for the features that Bloodstat supports. PostHog also has things that Bloodstat doesn't, such as alerts, workflows, a data warehouse, and more than one project. [All differences](docs/api.md#differences-from-posthog)
+The API uses the same addresses as [PostHog's](https://posthog.com/docs/api).
+
+</details>
 
 ## Docs
 
-- [Look around](docs/tour.md)
-- [Heatmaps](docs/heatmaps.md)
-- [Funnels, retention and cohorts](docs/funnels.md)
-- [Flags, experiments and surveys](docs/flags.md)
-- [What your AI calls cost](docs/ai-costs.md)
-- [Logs, traces and metrics of your servers](docs/observability.md)
-- [Run Bloodstat on a server](docs/server.md)
-- [Copy your events to your own Postgres](docs/postgres.md)
-- [Switch from PostHog step by step](docs/switch.md)
-- [Connect an AI agent](docs/ai-agents.md)
-- [See your own code in errors](docs/source-maps.md)
-- [Use SQL and the API](docs/api.md)
-- [See how Bloodstat works](docs/how-it-works.md)
-- [Build Bloodstat yourself](docs/build.md)
-- [How we measured it next to PostHog](bench/README.md)
+| Your app | Your servers | Your data |
+| --- | --- | --- |
+| [Look around](docs/tour.md) | [Logs, traces and metrics](docs/observability.md) | [SQL and the API](docs/api.md) |
+| [Funnels, retention and cohorts](docs/funnels.md) | [Alerts in Telegram](docs/alerts.md) | [Connect an AI agent](docs/ai-agents.md) |
+| [Flags, experiments and surveys](docs/flags.md) | [Run it on a server](docs/server.md) | [A copy in your own Postgres](docs/postgres.md) |
+| [Heatmaps](docs/heatmaps.md) | [Your own code in errors](docs/source-maps.md) | [How it works](docs/how-it-works.md) |
+| [Switch from PostHog](docs/switch.md) | [What AI calls cost](docs/ai-costs.md) | [Build it yourself](docs/build.md) |
 
-## Thanks to PostHog
+## Thanks
 
-The hard work in the browser is done by [posthog-js](https://github.com/PostHog/posthog-js), PostHog's own SDK. Its scripts are inside the program, under the Apache 2.0 license. The prices of AI models and the rules to work with them come from PostHog too. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Bloodstat isn't made by PostHog.
+This is a fork of [**Bloodstat**](https://github.com/ogentoai/bloodstat) by [Ogento](https://ogento.ai). The analytics, the engine that keeps and counts everything, and the design are theirs. New here are the logs, traces and metrics, and the alerts. Want only the analytics? Use the original. It is smaller, and has ready-made downloads.
 
-Keeping the SDK and changing 2 lines was the idea of [OpenHawk](https://github.com/every-app/openhawk). [Transfuse](https://github.com/s-kris/transfuse) showed how small a program in Blood can be.
+The hard work in the browser is done by [posthog-js](https://github.com/PostHog/posthog-js), whose scripts are inside the program under the Apache 2.0 license. See [`THIRD-PARTY-NOTICES.md`](THIRD-PARTY-NOTICES.md). Keeping the SDK and changing 2 lines was the idea of [OpenHawk](https://github.com/every-app/openhawk).
+
+This project isn't made by, or connected to, PostHog, Datadog, Telegram or Ogento.
 
 ## License
 
-[MIT](LICENSE), by [Ogento](https://ogento.ai)
+[MIT](LICENSE)

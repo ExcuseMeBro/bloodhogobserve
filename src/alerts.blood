@@ -38,6 +38,8 @@ pub struct AlertBook {
     pub chat: str = ""
     pub chat_name: str = ""
     pub notes: Vec<AlertNote> = []
+    /// Telegram wants no messages before this.
+    pub rest: i64 = 0
 }
 
 /// The last number that an alert saw, or why there is none.
@@ -145,9 +147,13 @@ pub fn Alert.value(a: Alert, now: i64) -> Result<Option<f64>, str> needs { Signa
 const CALM_MS: i64 = 5 * 60_000
 
 /// Takes a new number. Says whether it got wrong (`true`) or is over (`false`), if one of them happened now.
+/// Without a number nobody knows whether it is fine, so that doesn't end anything.
 pub fn Alert.step(mut a: Alert, value: Option<f64>, now: i64) -> Option<bool> {
-    let wrong = if value is .Some(v) { if a.less { v < a.than } else { v > a.than } } else { false }
-    if wrong {
+    let .Some(v) = value else {
+        a.calm = 0
+        return .None
+    }
+    if (if a.less { v < a.than } else { v > a.than }) {
         a.calm = 0
         if a.since > 0 { return .None }
         a.since = now
@@ -172,11 +178,11 @@ priv fn Alert.at(a: Alert) -> str { if a.of.len() > 0 { " in ${clip(a.of, 80)}" 
 pub fn Alert.say(a: Alert, v: f64) -> str {
     match a.what {
         "errors" => many(v, "error in your app", "errors in your app")
-        "events" => "${many(v, "time", "times")} ${clip(a.of, 80)}"
+        "events" => "${pretty(v)} × ${clip(a.of, 80)}"
         "logs" => "${many(v, "error", "errors")} in the logs${if a.of.len() > 0 { " of ${clip(a.of, 80)}" } else { "" }}"
         "failed" => "${many(v, "failed request", "failed requests")}${a.at()}"
         "share" => "${one_decimal(v)}% of the requests failed${a.at()}"
-        "slow" => "95% of the requests are faster than ${lasted(v)}${a.at()}"
+        "slow" => "The slowest 5% of the requests take ${lasted(v)} or more${a.at()}"
         _ => "The answer is ${pretty(v)}"
     }
 }
@@ -191,11 +197,11 @@ pub fn Alert.rule(a: Alert) -> str {
     let limit = "${if a.less { "less" } else { "more" }} than ${a.limit()}"
     let what = match a.what {
         "errors" => "$limit errors in your app"
-        "events" => "$limit times ${clip(a.of, 80)}"
+        "events" => "$limit × ${clip(a.of, 80)}"
         "logs" => "$limit errors in the logs${if a.of.len() > 0 { " of ${clip(a.of, 80)}" } else { "" }}"
         "failed" => "$limit failed requests${a.at()}"
         "share" => "$limit of the requests failed${a.at()}"
-        "slow" => "95% of the requests are faster than a time that is $limit${a.at()}"
+        "slow" => "the slowest 5% of the requests take $limit${a.at()}"
         _ => return capital("$limit as the answer to your question")
     }
     capital("$what, in the last ${stretch(a.minutes)}")
@@ -216,8 +222,8 @@ pub fn Alert.page(a: Alert) -> str {
 }
 
 /// The message. It has the name of the alert, a number and a link, and never text from logs or events.
-priv fn Alert.message(a: Alert, began: bool, value: Option<f64>, lasted_ms: i64, home: str) -> str {
-    let now = if value is .Some(v) { a.say(v) } else { "Nothing came in" }
+priv fn Alert.message(a: Alert, began: bool, value: f64, lasted_ms: i64, home: str) -> str {
+    let now = a.say(value)
     if !began { return "✅ ${a.name}\nIt is over, after ${length(lasted_ms.to_f64() / 1000.0)}. $now." }
     "🩸 ${a.name}\n$now${if a.what == "sql" { "" } else { ", in the last ${stretch(a.minutes)}" }}. The limit is ${a.limit()}.${if home.len() > 0 { "\n$home${a.page()}" } else { "" }}"
 }
@@ -226,7 +232,7 @@ priv fn Alert.message(a: Alert, began: bool, value: Option<f64>, lasted_ms: i64,
 // The watcher
 
 const LOOK_EVERY_MS: i64 = 30_000
-const NOTES_MAX: u64 = 100
+const NOTES_MAX: u64 = 1000
 
 /// One worker looks at the numbers and talks to Telegram, so that no page and no app ever waits for it.
 pub struct Watcher {
@@ -235,27 +241,21 @@ pub struct Watcher {
     pub started: i64 = 0
     looked: i64 = 0
     asked: i64 = 0
-    /// When Telegram gets another try, and not before which time, whatever happens.
+    /// When Telegram gets another try.
     next: i64 = 0
-    rest: i64 = 0
     pause: i64 = 0
     found: Found = Found {}
     said: str = ""
 }
 
 /// Looks at all alerts, and writes down what has to be told.
-priv fn Watcher.count(mut w: Watcher, now: i64) needs { Alerts, Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn Watcher.count(mut w: Watcher, now: i64, stop: std.sync.Atomic<bool>) needs { Alerts, Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let readings: Vec<AlertReading> = []
     for a in Alerts.read().alerts {
+        if stop.load(.Relaxed) { return }
         if !a.on { continue }
-        let value = match a.value(now) {
-            .Ok(v) => v
-            .Err(why) => {
-                readings.push(AlertReading { id: a.id, why: why.clone() })
-                continue
-            }
-        }
-        readings.push(AlertReading { id: a.id, value })
+        let (value, why): (Option<f64>, str) = match a.value(now) { .Ok(v) => (v, ""), .Err(why) => (.None, why.clone()) }
+        readings.push(AlertReading { id: a.id, value, why })
         if a.less && now - w.started < a.minutes.to_i64() * 60_000 { continue }
         // If this can't be saved, it is the same the next time.
         try { change_alerts({ mut b =>
@@ -263,7 +263,7 @@ priv fn Watcher.count(mut w: Watcher, now: i64) needs { Alerts, Signals, Store, 
             let (since, calm) = (b.alerts[i].since, b.alerts[i].calm)
             let news = b.alerts[i].step(value, now)
             if news is .Some(began) && b.chat.len() > 0 {
-                b.notes.push(AlertNote { text: b.alerts[i].message(began, value, if calm > 0 { calm - since } else { 0 }, b.home), at: now })
+                b.notes.push(AlertNote { text: b.alerts[i].message(began, value ?? 0.0, if calm > 0 { calm - since } else { 0 }, b.home), at: now })
                 while b.notes.len() > NOTES_MAX { let _ = b.notes.try_remove(0) }
             }
             b.alerts[i].since != since || b.alerts[i].calm != calm
@@ -310,7 +310,7 @@ priv fn Watcher.talk(mut w: Watcher, now: i64) needs { Alerts, http.Client } fai
             fail TelegramTrouble { why: e.why.clone(), wait: e.wait }
         } }
         change_alerts({ mut x =>
-            // Somebody may have chosen another chat in the meantime, which begins with nothing to tell.
+            // Somebody may have taken the bot away in the meantime, and with it what was left to tell.
             if x.notes.len() < n || x.notes[0] != b.notes[0] { return false }
             for _ in 0..n { let _ = x.notes.try_remove(0) }
             true
@@ -320,14 +320,14 @@ priv fn Watcher.talk(mut w: Watcher, now: i64) needs { Alerts, http.Client } fai
 }
 
 /// One turn. It is called about every second.
-pub fn Watcher.turn(mut w: Watcher, now: i64) needs { Alerts, Signals, Store, People, Desk, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+pub fn Watcher.turn(mut w: Watcher, now: i64, stop: std.sync.Atomic<bool>) needs { Alerts, Signals, Store, People, Desk, http.Client, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
     if now - w.looked >= LOOK_EVERY_MS || now < w.looked {
         w.looked = now
-        w.count(now)
+        w.count(now, stop)
     }
     // After a change there is a new chance that it works, but a pause that Telegram asks for counts.
-    let version = Alerts.read().version
-    if now >= w.rest && (now >= w.next || version != w.found.tried) {
+    let b = Alerts.read()
+    if !stop.load(.Relaxed) && now >= b.rest && (now >= w.next || b.version != w.found.tried) {
         let why = ""
         let wait: u64 = 0
         try { w.talk(now)? } catch {
@@ -337,6 +337,13 @@ pub fn Watcher.turn(mut w: Watcher, now: i64) needs { Alerts, Signals, Store, Pe
             }
             std.sys.IoError { .. } => why = "The disk didn't take it"
         }
+        if wait > 0 {
+            // Also after a start, so it goes in the book.
+            try { change_alerts({ mut x =>
+                x.rest = now + wait.to_i64() * 1000 + 1000
+                true
+            })? } catch { _ => {} }
+        }
         w.found.tried = Alerts.read().version
         if why.len() == 0 {
             w.pause = 0
@@ -345,7 +352,6 @@ pub fn Watcher.turn(mut w: Watcher, now: i64) needs { Alerts, Signals, Store, Pe
             w.found.trouble = why.clone()
             w.pause = std.num.min(std.num.max(w.pause * 2, 5_000), 300_000)
             w.next = now + w.pause
-            w.rest = now + wait.to_i64() * 1000
         }
         if why != w.said && why.len() > 0 { std.sys.Stdio.eprintln("Alerts: $why.") }
         w.said = why
@@ -360,7 +366,7 @@ pub fn keep_watch(stop: std.sync.Atomic<bool>, api: str) needs { Alerts, Signals
     provide { tls.Unaudited, Patience(stop), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: own, allow_private_ips: own }) } {
         let w = Watcher { api: api.clone(), started: now_ms() }
         while !stop.load(.Relaxed) {
-            w.turn(now_ms())
+            w.turn(now_ms(), stop)
             std.tasks.sleep(std.time.millis(1000)) ?? return
         }
     }

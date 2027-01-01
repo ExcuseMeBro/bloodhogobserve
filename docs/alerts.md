@@ -29,8 +29,8 @@ SELECT max(value) FROM metrics WHERE name = 'queue.length' AND timestamp > now()
 
 ## Good to know
 
-- **One message, not fifty:** an alert is over when the number is fine for 5 minutes. If it goes up and down around the limit, that stays one alert. If several alerts go off together, they come in one message.
-- **Nothing gets lost:** messages are on the disk until Telegram has taken them. If Telegram is away or Bloodstat starts again, they are sent later. If the line breaks just when Telegram takes one, it can come twice.
+- **One message, not fifty:** an alert is over when the number is fine for 5 minutes. No number, such as the time of requests when there are none, isn't fine: it goes on. If it goes up and down around the limit, that stays one alert. If several alerts go off together, they come in one message.
+- **Nothing gets lost:** messages are on the disk until Telegram has taken them, up to 1,000. If Telegram is away or Bloodstat starts again, they are sent later. If the line breaks just when Telegram takes one, it can come twice.
 - **After a start:** an alert about too little waits until Bloodstat has run for as long as the alert looks back. What it missed while it was off doesn't count.
 - **What goes to Telegram:** the name of the alert, its number, the service or event, and a link. Text from your logs, errors and events stays here.
 - **The token** is in `alerts.json` in the data folder. It is on no page, in no answer of the API, and not in the copy in Postgres.

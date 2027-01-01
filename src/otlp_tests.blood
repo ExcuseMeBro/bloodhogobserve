@@ -26,7 +26,8 @@ priv fn taken(json: str, kind: Signal) -> u64 needs { Signals } {
 test "what OpenTelemetry's own library writes can be asked about" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
         for (hex, kind, n) in [(LOGS_WIRE, Signal.Logs, 1u64), (SPANS_WIRE, .Spans, 2), (METRICS_WIRE, .Metrics, 3)] {
-            let json = otlp_json(wire(hex), kind) ?? ""
+            let over = false
+            let json = otlp_json(wire(hex), kind, mut over) ?? ""
             assert taken(json, kind) == n
         }
         assert said_by("SELECT service, severity, body, trace_id, span_id, scope FROM logs") == "shop|ERROR|No \"garlic\" left ž|5b8efff798038103d269b633813fc60c|eee19b7ec3c1b174|lib"
@@ -78,7 +79,8 @@ test "signals come in by the front door, and need the token" {
 
 test "signals survive a crash, and old ones go" {
     provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
-        let json = otlp_json(wire(SPANS_WIRE), .Spans) ?? ""
+        let over = false
+        let json = otlp_json(wire(SPANS_WIRE), .Spans, mut over) ?? ""
         provide { Signals.Disk("/d") } { assert taken(json, .Spans) == 2 }
         // The log is read again, and then it is a part file.
         provide { Signals.Disk("/d") } {
@@ -139,5 +141,46 @@ test "what two libraries say the same is two things, and the names of columns ar
         }
         assert said_by("SELECT count(), countIf(trace_id IS NULL), countIf(severity IS NULL), countIf(attributes.trace_id = 'mine') FROM logs") == "3|3|3|3"
         assert said_by("SELECT count(), uniq(series) FROM metrics") == "3|2"
+    }
+}
+
+/// A field of protobuf with bytes in it.
+priv fn wire_field(n: u8, inside: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [(n << 3) | 2]
+    let rest = inside.len()
+    while rest >= 0x80 {
+        out.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    out.push(rest.to_u8())
+    for b in inside { out.push(b) }
+    out
+}
+
+/// A request with one metric, a histogram with these buckets, from the library `a` of some version.
+priv fn histogram_wire(buckets: u64, version: str) -> Vec<u8> {
+    let point = wire_field(6, Vec.filled(buckets * 8, 0u8))
+    let metric = wire_field(1, std.bytes.of_str("h"))
+    for b in wire_field(9, wire_field(1, point)) { metric.push(b) }
+    let scope = wire_field(1, std.bytes.of_str("a"))
+    for b in wire_field(2, std.bytes.of_str(version)) { scope.push(b) }
+    let inside = wire_field(1, scope)
+    for b in wire_field(2, metric) { inside.push(b) }
+    wire_field(1, wire_field(2, inside))
+}
+
+test "a list of numbers in protobuf can't fill the memory" {
+    let over = false
+    assert otlp_json(histogram_wire(200, "1"), .Metrics, mut over) is .Some(json) && !over && json.contains("\"bucketCounts\":[\"0\",\"0\"")
+    assert otlp_json(histogram_wire(1_000_000, "1"), .Metrics, mut over) is .None && over
+}
+
+test "two versions of a library are two things, in protobuf too" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
+        for version in ["1", "2", "2"] {
+            let over = false
+            assert taken(otlp_json(histogram_wire(3, version), .Metrics, mut over) ?? "", .Metrics) <= 1
+        }
+        assert said_by("SELECT count(), uniq(series) FROM metrics") == "2|2"
     }
 }

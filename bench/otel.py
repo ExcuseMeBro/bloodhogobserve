@@ -79,6 +79,12 @@ for _ in range(20000): nested = b'\x2a' + (lambda n: bytes([n & 127 | 128, n >> 
 throw('/v1/logs', nested); throw('/v1/traces', gzip.compress(bytes(200 << 20)), Content_Encoding='gzip'); throw('/v1/traces', gzip.compress(good)[:-9], Content_Encoding='gzip')
 big = b'{"resourceLogs":[{"resource":{"attributes":[{"key":"k","value":{"stringValue":"' + b'x' * 8_000_000 + b'"}}]},"scopeLogs":[{"logRecords":[' + b'{},' * 999_999 + b'{}]}]}]}'
 throw('/v1/logs', big, Content_Type='application/json'); check('a small request that would become 8 TB is refused', seen.get(413), 1)
+def field(n, inside):
+    size, out = len(inside), b''
+    while size > 127: out += bytes([size & 127 | 128]); size >>= 7
+    return bytes([n << 3 | 2]) + out + bytes([size]) + inside
+memory = lambda: int(subprocess.check_output(['ps', '-o', 'rss=', '-p', str(server.pid)])) // 1024
+had = memory(); throw('/v1/metrics', gzip.compress(field(1, field(2, field(2, field(1, b'h') + field(10, field(1, field(8, field(2, bytes(39_000_000))))))))), Content_Encoding='gzip'); check('39 million buckets in 38 KB are refused', seen.get(413), 2); check('and take no memory to speak of', memory() - had < 200, True)
 throw('/v1/logs', b'{"resourceLogs":' + b'[' * 200_000, Content_Type='application/json')
 print('     answers to broken requests:', seen); check('broken requests get an answer, never an error of ours', set(seen) <= {200, 400, 413}, True); check('it still runs', server.poll(), None); check('and answers', sql("SELECT count() FROM logs WHERE service = 'bench'")[0][0] >= 1000, True)
 print('All fine.' if not bad else f'{bad} wrong'); sys.exit(bad > 0)

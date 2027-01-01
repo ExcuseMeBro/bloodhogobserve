@@ -17,6 +17,9 @@ test "an alert tells once when it gets wrong, and once when it is over" {
     assert a.step(.Some(9.0), 5000) == .None && a.step(.Some(11.0), 6000) == .None && a.step(.Some(9.0), 7000) == .None
     assert a.step(.Some(9.0), 7000 + 5 * MIN - 1) == .None && a.step(.Some(9.0), 7000 + 5 * MIN) == .Some(false)
     assert a.since == 0 && a.step(.Some(11.0), 900_000) == .Some(true)
+    // No number says nothing, and five minutes begin again after it.
+    assert a.step(.Some(1.0), 1_000_000) == .None && a.step(.None, 1_100_000) == .None && a.step(.Some(1.0), 1_200_000) == .None
+    assert a.step(.None, 9_000_000) == .None && a.since == 900_000 && a.step(.Some(1.0), 9_100_000) == .None && a.step(.Some(1.0), 9_100_000 + 5 * MIN) == .Some(false)
     // Too little: none at all is less than one.
     let few = Alert { than: 1.0, less: true }
     assert few.step(.Some(1.0), 1000) == .None && few.step(.Some(0.0), 2000) == .Some(true)
@@ -44,31 +47,32 @@ test "from a token to a message in Telegram" {
         let now: i64 = 1_798_711_200_000
         std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
         let s = Desk.read()
+        let stop = std.sync.Atomic.new<bool>(false)
         let w = Watcher { started: now - 60 * MIN }
-        w.turn(now)
+        w.turn(now, stop)
         assert html_of("/alerts", s.key).1.contains("@BotFather") && press("/alerts", s.key, "do=token&token=nonsense") == 400
         assert press("/alerts", s.key, "do=token&token=${encode(BOT)}") == 303
         // Telegram is away, and then it is back.
-        w.turn(now + 1000)
+        w.turn(now + 1000, stop)
         assert Alerts.found().trouble.len() > 0 && html_of("/alerts", s.key).1.contains("class=\"wrong\"")
         http.ClientStubCtrl.on_post("/bot$BOT/getMe", 200, "{\"ok\":true,\"result\":{\"id\":1,\"is_bot\":true,\"username\":\"garlic_bot\"}}")
         http.ClientStubCtrl.on_post("/bot$BOT/getUpdates", 200, "{\"ok\":true,\"result\":[{\"update_id\":1,\"message\":{\"chat\":{\"id\":77,\"first_name\":\"Ada\",\"type\":\"private\"}}},{\"update_id\":2,\"my_chat_member\":{\"chat\":{\"id\":-1009,\"title\":\"<b>Hunters\",\"type\":\"supergroup\"}}},{\"update_id\":3,\"message\":{\"chat\":{\"id\":77,\"first_name\":\"Ada\"}}}]}")
         http.ClientStubCtrl.on_post("/bot$BOT/sendMessage", 200, "{\"ok\":true,\"result\":{}}")
-        w.turn(now + 2000)
+        w.turn(now + 2000, stop)
         assert Alerts.read().bot.len() == 0
-        w.turn(now + 7000)
+        w.turn(now + 7000, stop)
         assert Alerts.read().bot == "garlic_bot" && Alerts.found().trouble.len() == 0
         // Messages are only read while somebody has the page open.
-        w.turn(now + 8000)
+        w.turn(now + 8000, stop)
         assert Alerts.found().chats.len() == 0
         assert html_of("/alerts", s.key).1.contains("@garlic_bot")
-        w.turn(now + 9000)
+        w.turn(now + 9000, stop)
         assert [c.name.clone() for c in Alerts.found().chats] == ["Ada", "<b>Hunters"]
         let (_, html) = html_of("/alerts", s.key)
         assert html.contains("&lt;b&gt;Hunters") && !html.contains("<b>Hunters")
         assert press("/alerts", s.key, "do=chat&chat=7+7") == 400 && press("/alerts", s.key, "do=chat&chat=-1009") == 303
         assert Alerts.read().chat_name == "<b>Hunters" && Alerts.read().notes.len() == 1
-        w.turn(now + 10_000)
+        w.turn(now + 10_000, stop)
         assert Alerts.read().notes.len() == 0
         // The token is in the file, and on no page.
         for p in ["/alerts", "/alert", "/setup"] { assert !html_of(p, s.key).1.contains("AAExample") }
@@ -78,29 +82,48 @@ test "from a token to a message in Telegram" {
         // Three orders are needed in an hour, and there is one.
         assert press("/alert", s.key, "do=save&name=Nobody+orders&what=events&of=paid&less=1&than=3&minutes=60") == 303
         assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"paid\",\"distinct_id\":\"ada\"}").status == 200
-        w.turn(now + 41_000)
+        w.turn(now + 41_000, stop)
         let (_, list) = html_of("/alerts", s.key)
-        assert Alerts.read().alerts[0].since == now + 41_000 && Alerts.read().notes.len() == 0 && list.contains("Bleeding") && list.contains("1 time paid")
+        assert Alerts.read().alerts[0].since == now + 41_000 && Alerts.read().notes.len() == 0 && list.contains("Bleeding") && list.contains("1 × paid")
         // Telegram wants a pause. The message waits, also when the program starts again.
         change_alerts({ mut b =>
             b.notes.push(AlertNote { text: "later", at: now })
             true
         })?
         provide { http.Client.Stub(.empty()) } {
-            http.ClientStubCtrl.on_post("/bot$BOT/sendMessage", 429, "{\"ok\":false,\"error_code\":429,\"parameters\":{\"retry_after\":60}}")
-            w.turn(now + 42_000)
+            http.ClientStubCtrl.on_post("/bot$BOT/sendMessage", 429, "{\"ok\":false,\"error_code\":429,\"description\":\"bad /bot$BOT/x\",\"parameters\":{\"retry_after\":60}}")
+            w.turn(now + 42_000, stop)
         }
         assert Alerts.found().trouble.contains("60 seconds") && Alerts.read().notes.len() == 1
-        provide { Alerts.Disk("/d") } { assert Alerts.read().notes[0].text == "later" && Alerts.read().alerts[0].since == now + 41_000 }
+        provide { Alerts.Disk("/d") } {
+            assert Alerts.read().notes[0].text == "later" && Alerts.read().alerts[0].since == now + 41_000
+            let other = Watcher { started: now - 60 * MIN }
+            other.turn(now + 50_000, stop)
+            assert Alerts.read().notes.len() == 1
+        }
+        // Another chat gets what the last one didn't, and a bad answer of Telegram doesn't show the token.
+        assert press("/alerts", s.key, "do=other") == 303 && press("/alerts", s.key, "do=chat&chat=77") == 303 && Alerts.read().notes.len() == 2
+        change_alerts({ mut b =>
+            let _ = b.notes.try_remove(1)
+            b.rest = 0
+            true
+        })?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/bot$BOT/sendMessage", 400, "{\"ok\":false,\"description\":\"bad /bot$BOT/x\"}")
+            w.turn(now + 43_000, stop)
+        }
+        assert Alerts.found().trouble == "Telegram says: bad /bot…/x"
         // It is over when there are enough for five minutes.
         for _ in 0..2u64 { assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"paid\",\"distinct_id\":\"ada\"}").status == 200 }
-        w.turn(now + 71_500)
-        provide { http.Client.Stub(.empty()) } { w.turn(now + 71_500 + 5 * MIN) }
+        provide { http.Client.Stub(.empty()) } {
+            w.turn(now + 71_500, stop)
+            w.turn(now + 71_500 + 5 * MIN, stop)
+        }
         let b = Alerts.read()
-        assert b.alerts[0].since == 0 && b.notes.len() == 2 && b.notes[1].text == "✅ Nobody orders\nIt is over, after 31 s. 3 times paid."
+        assert b.alerts[0].since == 0 && b.notes.len() == 2 && b.notes[1].text == "✅ Nobody orders\nIt is over, after 31 s. 3 × paid."
         assert std.sys.Stdio.Capture.stderr_text()?.contains("Alerts: ") && !std.sys.Stdio.Capture.stderr_text()?.contains("AAExample")
         // Both go in one message when Telegram is back.
-        w.turn(now + 71_500 + 6 * MIN)
+        w.turn(now + 71_500 + 6 * MIN, stop)
         assert Alerts.read().notes.len() == 0
         assert press("/alerts", s.key, "do=off") == 303 && Alerts.read().token.len() == 0 && Alerts.read().notes.len() == 0
     }

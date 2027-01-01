@@ -51,7 +51,7 @@ priv fn field_of(shape: WireShape, n: u32) -> Option<WireField> {
         .ScopeSpans => match n { 1 => holds("scope", .Scope), 2 => lists("spans", .Span), _ => .None }
         .ScopeMetrics => match n { 1 => holds("scope", .Scope), 2 => lists("metrics", .Metric), _ => .None }
         .Resource => match n { 1 => lists("attributes", .KeyValue), _ => .None }
-        .Scope => match n { 1 => plain_field("name", .Text), _ => .None }
+        .Scope => match n { 1 => plain_field("name", .Text), 2 => plain_field("version", .Text), 3 => lists("attributes", .KeyValue), _ => .None }
         .KeyValue => match n { 1 => plain_field("key", .Text), 2 => holds("value", .Any), _ => .None }
         .Any => match n {
             1 => plain_field("stringValue", .Text)
@@ -143,14 +143,21 @@ priv fn field_of(shape: WireShape, n: u32) -> Option<WireField> {
 /// JSON has no word for infinity. OTLP writes it as text.
 priv fn double_json(x: f64) -> str { if x.is_nan() { "\"NaN\"" } else if x.is_infinite() { if x > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" } } else { show_num(x) } }
 
-/// The same message in OTLP's JSON, so that there is only one place that knows what it means.
-priv fn message_json(data: [u8], move from: proto.Reader, shape: WireShape, mut out: str) fails { proto.Error } {
+/// A histogram has some hundred buckets at most. A list of more bytes than this isn't one, and would take many times its size.
+const PACKED_BYTES: u64 = 80_000
+
+/// The same message in OTLP's JSON, so that there is only one place that knows what it means. It stops when `room` is used up:
+/// in JSON, a small message can be a large one.
+priv fn message_json(data: [u8], move from: proto.Reader, shape: WireShape, mut out: str, mut room: u64) fails { proto.Error } {
     let r = from
     // The name of each field, whether it is a list, and what it holds.
     let fields: Vec<(str, bool, str)> = []
     while r.next(data)? is .Some(f) {
         let .Some(k) = field_of(shape, f.number()) else { continue }
         let v = ""
+        let list = k.form == .Many || k.form == .ManyVarint || k.form == .ManyFixed64 || k.form == .ManyDouble
+        if list && k.form != .Many && f.payload(data).len() > PACKED_BYTES { room = 0 }
+        if room == 0 { return }
         match k.form {
             .Text => v = std.json.encode(std.text.from_utf8_lossy(r.bytes_view(data, f)?))
             .Hex => v = "\"${std.enc.hex_str(r.bytes_view(data, f)?)}\""
@@ -177,9 +184,11 @@ priv fn message_json(data: [u8], move from: proto.Reader, shape: WireShape, mut 
                 r.read_repeated_double(data, f, mut xs)?
                 v = std.text.join([double_json(x) for x in xs], ",")
             }
-            .One | .Many => message_json(data, r.child(data, f)?, k.shape, mut v)?
+            .One | .Many => message_json(data, r.child(data, f)?, k.shape, mut v, mut room)?
         }
-        let list = k.form == .Many || k.form == .ManyVarint || k.form == .ManyFixed64 || k.form == .ManyDouble
+        // What is in a message inside was counted there.
+        let size = k.name.len() + 4 + (if k.form == .One || k.form == .Many { 0 } else { v.len() })
+        room -= std.num.min(size, room)
         let at = fields.len()
         for i in 0..fields.len() { if fields[i].0 == k.name { at = i } }
         if at == fields.len() {
@@ -199,15 +208,17 @@ priv fn message_json(data: [u8], move from: proto.Reader, shape: WireShape, mut 
     out.push("}")
 }
 
-/// A request in protobuf as OTLP's JSON, or nothing if it isn't one.
-pub fn otlp_json(data: [u8], kind: Signal) -> Option<str> {
+/// A request in protobuf as OTLP's JSON, or nothing if it isn't one, or if it is too much. Then `over` says so.
+pub fn otlp_json(data: [u8], kind: Signal, mut over: bool) -> Option<str> {
+    let room = REQUEST_BYTES
     let limits = proto.Options { max_message_bytes: MAX_JSON, max_depth: 40, max_fields: 20_000_000, max_unknown_bytes: 0, discard_unknown: true }
     let done: Option<str> = try {
         let out = ""
-        message_json(data, proto.Reader.new(data, limits)?, match kind { .Logs => .Logs, .Spans => .Spans, .Metrics => .Metrics }, mut out)?
+        message_json(data, proto.Reader.new(data, limits)?, match kind { .Logs => .Logs, .Spans => .Spans, .Metrics => .Metrics }, mut out, mut room)?
         out
     }
-    done
+    over = room == 0
+    if over { .None } else { done }
 }
 
 // ---------------------------------------------------------------------------------------------------------
@@ -259,15 +270,17 @@ priv fn any_json(c: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
             }
             "doubleValue" => return double_of(v)?
             "arrayValue" if sort is .Object => {
-                let out: Vec<str> = []
+                let out = "["
                 if v.opt_field("values")? is .Some(list) && list.kind()? is .Array {
                     let items = list
                     while items.next_elem()? is .Some(e) {
                         let x = any_json(e, depth + 1)?
+                        if out.len() > 1 { out.push(",") }
                         out.push(if x.len() == 0 { "null" } else { x })
                     }
                 }
-                return "[${std.text.join(out, ",")}]"
+                out.push("]")
+                return out
             }
             "kvlistValue" if sort is .Object => {
                 let flat: Vec<(str, str)> = []
@@ -596,7 +609,7 @@ priv fn read_point(p: std.json.Cursor, from: Sender, name: str, mut l: RowText, 
     let at: u64 = 0
     let more: Vec<(str, str)> = []
     let series = std.hash.wyhash(name, from.hash)
-    let (bounds, counts, scaled): (str, str, Vec<str>) = ("", "", [])
+    let (bounds, counts, scaled): (str, str, str) = ("", "", "")
     let fields = p
     while fields.next_field()? is .Some(f) {
         let v = f.value
@@ -611,7 +624,7 @@ priv fn read_point(p: std.json.Cursor, from: Sender, name: str, mut l: RowText, 
             "max" => l.put("max", double_of(v)?)
             "explicitBounds" if sort is .Array => bounds = std.text.from_utf8_lossy(v.raw()?)
             "bucketCounts" if sort is .Array => counts = std.text.from_utf8_lossy(v.raw()?).replace("\"", "")
-            "scale" | "zeroCount" | "positive" | "negative" => scaled.push("\"${std.text.from_utf8_lossy(f.key_raw)}\":${std.text.from_utf8_lossy(v.raw()?)}")
+            "scale" | "zeroCount" | "positive" | "negative" => scaled.push("${if scaled.len() > 0 { "," } else { "" }}\"${std.text.from_utf8_lossy(f.key_raw)}\":${std.text.from_utf8_lossy(v.raw()?)}")
             "quantileValues" if sort is .Array => l.put("quantiles", std.text.from_utf8_lossy(v.raw()?))
             "attributes" => {
                 read_attributes(v, "", 0, mut more)?
@@ -620,7 +633,7 @@ priv fn read_point(p: std.json.Cursor, from: Sender, name: str, mut l: RowText, 
             _ => {}
         }
     }
-    if counts.len() > 2 { l.put("buckets", "{\"bounds\":${if bounds.len() > 0 { bounds } else { "[]" }},\"counts\":$counts}") } else if scaled.len() > 0 { l.put("buckets", "{${std.text.join(scaled, ",")}}") }
+    if counts.len() > 2 { l.put("buckets", "{\"bounds\":${if bounds.len() > 0 { bounds } else { "[]" }},\"counts\":$counts}") } else if scaled.len() > 0 { l.put("buckets", "{$scaled}") }
     // Points with the same attributes from the same app belong to one line.
     l.put("series", "\"${std.enc.hex_str(std.hash.blake3("$series")[0..8])}\"")
     l.text("scope", scope)

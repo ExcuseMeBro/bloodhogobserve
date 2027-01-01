@@ -69,16 +69,14 @@ pub fn change_alerts_page(req: http.Request, ask: Ask) -> http.Response needs { 
                 b.bot = ""
                 b.chat = ""
                 b.notes = []
+                b.rest = 0
             }
-            "other" => {
-                b.chat = ""
-                b.notes = []
-            }
+            // What still has to be told goes to the next chat.
+            "other" => b.chat = ""
             "chat" | "test" => {
                 if what == "chat" {
                     b.chat = chat.clone()
                     b.chat_name = name.clone()
-                    b.notes = []
                 }
                 if b.chat.len() == 0 { return false }
                 b.notes.push(AlertNote { text: "🩸 Bloodstat can reach you here. This is where alerts come in.", at: ask.now })
@@ -120,7 +118,7 @@ pub fn alert_page(ask: Ask, sent: Option<Alert>, why: str) -> http.Response need
     }
     let unit = match tab {
         "failed" => "<select name=\"what\" aria-label=\"Counted how\">${choices([("failed", "failed requests"), ("share", "% of the requests")], a.what)}</select>"
-        "slow" => "ms for the slowest 5%"
+        "slow" => "ms for the slowest 5%,"
         "events" => "times"
         "sql" => ""
         _ => "errors"

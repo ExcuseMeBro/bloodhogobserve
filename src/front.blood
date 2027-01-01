@@ -263,7 +263,9 @@ priv fn take_signals(req: http.Request, kind: Signal) -> http.Response needs { S
     let body: Vec<u8> = []
     if !body_json(req.body_bytes(), mut body) { return http.Response.json(400, Refusal { detail: "This can't be unzipped, or it is too large." }) }
     let now = now_ms()
-    let found: Option<Records> = if !binary { read_otlp(body, kind, now) } else if otlp_json(body, kind) is .Some(json) { read_otlp(json, kind, now) } else { .None }
+    let over = false
+    let found: Option<Records> = if !binary { read_otlp(body, kind, now) } else if otlp_json(body, kind, mut over) is .Some(json) { read_otlp(json, kind, now) } else { .None }
+    if over { return http.Response.json(413, Refusal { detail: "These records are too large together. Send fewer at once." }) }
     let .Some(r) = found else { return http.Response.json(400, Refusal { detail: "This isn't what OpenTelemetry sends." }) }
     if r.over { return http.Response.json(413, Refusal { detail: "These records are too large together. Send fewer at once." }) }
     for rows in r.batches {
