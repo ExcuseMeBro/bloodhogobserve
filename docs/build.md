@@ -1,6 +1,15 @@
 # Build Bloodstat yourself
 
-You need [Blood](https://blood-lang.org) 0.0.28 and Clang 18 or newer. On a Mac, use the one from Homebrew: `export BLOOD_CC=$(brew --prefix llvm)/bin/clang`.
+You need [Blood](https://blood-lang.org) 0.0.28 and Clang 18 or newer. On a Mac, they come from Homebrew and the installer of Blood:
+
+```bash
+brew install llvm lld
+curl -fsSLo install-blood.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
+sh install-blood.sh --version 0.0.28
+export PATH="$HOME/.blood/bin:$PATH" BLOOD_CC=$(brew --prefix llvm)/bin/clang
+```
+
+Then, in the folder of this project:
 
 ```bash
 blood test
