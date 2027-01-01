@@ -21,6 +21,7 @@ node bench/costs.mjs ./bloodstat     # what AI calls cost, against PostHog's own
 python3 bench/chances.py ./bloodstat  # experiments, against PostHog's own statistics
 python3 bench/insights.py ./bloodstat # trends, funnels and retention, against plain Python
 python3 bench/mistakes.py ./bloodstat # 10,000 mistakes in requests, and what comes of each
+uv run --with "opentelemetry-sdk>=1.46" --with opentelemetry-exporter-otlp-proto-http python3 bench/otel.py ./bloodstat # logs, traces and metrics, with OpenTelemetry's own library
 ```
 
 The first four also run after every change, on Linux and on a Mac. The others run on Linux.

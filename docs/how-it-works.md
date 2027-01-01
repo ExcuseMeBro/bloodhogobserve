@@ -15,6 +15,7 @@ One program takes in the events, keeps them, answers questions about them, and d
 | --- | --- |
 | `logs` | The newest events, as they came in |
 | `parts` | Older events, in columns |
+| `signals` | Logs, traces and metrics of your servers, with `logs` and `parts` of their own |
 | `postgres` | Logs that still have to go to Postgres, if you [keep a copy there](postgres.md) |
 | `people.ids`, `people.merges`, `sessions.ids` | Who is who |
 | `replays` | Recordings, one file for each visit |
@@ -32,6 +33,7 @@ The code is in [`src`](../src), about 20,000 lines with its tests.
 
 - [`ingest.blood`](../src/ingest.blood) reads what SDKs send.
 - [`store.blood`](../src/store.blood) keeps the events.
+- [`otlp.blood`](../src/otlp.blood) reads what OpenTelemetry sends, [`signals.blood`](../src/signals.blood) lets the same engine answer questions about it, and [`watch.blood`](../src/watch.blood) draws it.
 - [`engine.blood`](../src/engine.blood) answers questions.
 - [`heat.blood`](../src/heat.blood) keeps where people click, and [`heat.js`](../web/heat.js) draws it.
 - [`maps.blood`](../src/maps.blood) and [`sourcemap.blood`](../src/sourcemap.blood) give errors the developer's own names.

@@ -8,6 +8,7 @@
 - Find out where people leave, who comes back, and what breaks.
 - Turn things on for some of the people, try two versions, and ask your visitors what they miss.
 - See what your AI calls cost.
+- Read the logs, traces and metrics of your servers, next to who was waiting for them.
 - Ask anything with SQL, and keep the answer as a chart.
 
 [![Watch the film: Bloodstat, in blood](docs/play.jpg)](https://ogentoai.github.io/bloodstat/)
@@ -97,6 +98,7 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | [Source maps](docs/source-maps.md) | 🩸&nbsp;Supported |
 | Web vitals | 🩸&nbsp;Supported |
 | [AI events, with their costs](docs/ai-costs.md) | 🩸&nbsp;Supported |
+| [Logs, traces and metrics](docs/observability.md) over OpenTelemetry (HTTP) | 🩸&nbsp;Supported |
 | Dashboards | 🩸&nbsp;Supported |
 | HogQL on events | 🩸&nbsp;Supported |
 | HogQL on sessions | 🩸&nbsp;Supported |
@@ -113,7 +115,7 @@ Tested with posthog-js 1.468.0, posthog-node 6.15.0 and posthog-python 8.21.1. A
 | Dashboards and insights API | 🩸&nbsp;Supported |
 | Personal API keys | 🩸&nbsp;Supported |
 
-Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API reference](https://posthog.com/docs/api) for the features that Bloodstat supports. PostHog also has things that Bloodstat doesn't, such as logs, alerts, workflows, a data warehouse, and more than one project. [All differences](docs/api.md#differences-from-posthog)
+Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API reference](https://posthog.com/docs/api) for the features that Bloodstat supports. PostHog also has things that Bloodstat doesn't, such as alerts, workflows, a data warehouse, and more than one project. [All differences](docs/api.md#differences-from-posthog)
 
 ## Docs
 
@@ -122,6 +124,7 @@ Bloodstat's API uses the same addresses as PostHog's API. Use [PostHog's API ref
 - [Funnels, retention and cohorts](docs/funnels.md)
 - [Flags, experiments and surveys](docs/flags.md)
 - [What your AI calls cost](docs/ai-costs.md)
+- [Logs, traces and metrics of your servers](docs/observability.md)
 - [Run Bloodstat on a server](docs/server.md)
 - [Copy your events to your own Postgres](docs/postgres.md)
 - [Switch from PostHog step by step](docs/switch.md)

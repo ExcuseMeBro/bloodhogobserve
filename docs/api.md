@@ -26,7 +26,7 @@ bloodstat ask "SELECT properties.\$browser, uniq(person_id) FROM events GROUP BY
 
 The SQL is the part of PostHog's HogQL that questions about events need:
 
-- **Tables:** `events`, `sessions` and `persons`. A question can also read from another one: `FROM (SELECT …)`.
+- **Tables:** `events`, `sessions` and `persons`. What your servers send is in [`logs`, `spans` and `metrics`](observability.md#ask-about-them). A question can also read from another one: `FROM (SELECT …)`.
 - **Properties:** `properties.$browser`, `properties.basket.size`, and `person.properties.plan`.
 - **Functions:** about a hundred, such as `countIf`, `uniq`, `argMax`, `quantile(0.9)(x)`, `windowFunnel(3600)(timestamp, …)`, `toStartOfDay`, `dateDiff` and `now() - INTERVAL 7 DAY`.
 - **People:** `person_id IN COHORT 'Regulars'`, and `person_id IN (SELECT person_id FROM events WHERE …)`.
@@ -67,7 +67,7 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 
 ## Differences from PostHog
 
-- **Not in Bloodstat:** actions, logs, alerts, workflows and the data warehouse.
+- **Not in Bloodstat:** actions, alerts, workflows and the data warehouse.
 - **Not yet:** deleting one person. With `--keep`, everything older than some days is deleted.
 - **One of each:** one project, one key and one dashboard. The key reads and changes everything, and has no scopes.
 - **Less SQL:** there are no joins and no `WITH`.

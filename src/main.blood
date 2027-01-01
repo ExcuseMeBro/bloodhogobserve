@@ -3,7 +3,8 @@ namespace bloodstat
 pub const VERSION: str = "0.4.0"
 pub const PORT: u64 = 7777
 
-const HELP: str = "Bloodstat counts what people do in your app. It takes events from the PostHog SDKs.
+const HELP: str = "Bloodstat counts what people do in your app. It takes events from the PostHog SDKs,
+and logs, traces and metrics of your servers from OpenTelemetry.
 
   bloodstat                   start, and keep everything in ./bloodstat-data
   bloodstat demo              start with a made-up shop, to look around
@@ -15,7 +16,7 @@ const HELP: str = "Bloodstat counts what people do in your app. It takes events 
   --data DIR      another folder                      (or BLOODSTAT_DATA)
   --port N        another port than 7777              (or PORT)
   --public        accept connections from outside, not only from this computer
-  --keep DAYS     delete events, recordings and heat that are older
+  --keep DAYS     delete events, recordings, heat, logs, traces and metrics that are older
   --postgres URL  copy events, flags and lists to it  (or BLOODSTAT_POSTGRES)
   --events N      how many events the demo makes, 300000 if you leave it out
   --days N        over how many days the demo spreads them, 60 if you leave it out
