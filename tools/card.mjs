@@ -15,5 +15,5 @@ h1 { font-size: 84px; line-height: .98; font-weight: 800; letter-spacing: -.025e
 <div class="win a">${pic('overview')}</div><div class="win b">${pic('trace-dark')}</div>
 <div class="text"><div class="name"><img src="${data('web/icon.svg', 'image/svg+xml')}">BloodHog Observe</div><h1>See where<br>it bleeds.</h1><p>Product analytics, logs, traces, metrics and alerts in Telegram. One program, one folder.</p></div>
 <div class="msg"><b>🩸 Payments are declined</b>7 errors in the logs of payments, in the last 6 hours. The limit is 3.<br><a>stats.yourcompany.com/logs</a></div>
-<div class="facts"><div><b>3.7 MB</b><span>the whole program</span></div><div><b>1</b><span>process, no database</span></div></div>`;
+<div class="facts"><div><b>&lt;5 MB</b><span>the whole program</span></div><div><b>1</b><span>process, no database</span></div></div>`;
 const b = await chromium.launch({ channel: 'chrome' }), p = await b.newPage({ viewport: { width: 1600, height: 900 } }); await p.setContent(html); await p.evaluate(() => document.fonts.ready); await p.screenshot({ path: root + 'docs/card.png' }); await b.close();

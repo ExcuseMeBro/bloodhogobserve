@@ -1,13 +1,13 @@
-<p align="center"><img src="docs/card.png" alt="BloodHog Observe: product analytics, logs, traces, metrics and alerts in Telegram, in one program of 3.7 MB"></p>
+<p align="center"><img src="docs/card.png" alt="BloodHog Observe: product analytics, logs, traces, metrics and alerts in Telegram, in one program of less than 5 MB"></p>
 
 <h1 align="center">BloodHog Observe</h1>
 
-<p align="center"><b>What people do in your app, what your servers do, and a message in Telegram when it goes wrong.</b><br>One program of 3.7 MB, written in <a href="https://blood-lang.org">Blood</a>. No database, no containers, no account.</p>
+<p align="center"><b>What people do in your app, what your servers do, and a message in Telegram when it goes wrong.</b><br>One program of less than 5 MB, written in <a href="https://blood-lang.org">Blood</a>. No database, no containers, no account.</p>
 
 <p align="center">
 <a href="https://github.com/ExcuseMeBro/bloodhogobserve/actions/workflows/build.yml"><img src="https://github.com/ExcuseMeBro/bloodhogobserve/actions/workflows/build.yml/badge.svg" alt="Build"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-9a7be0" alt="MIT license"></a>
-<img src="https://img.shields.io/badge/program-3.7%20MB-c8102e" alt="3.7 MB">
+<img src="https://img.shields.io/badge/program-%3C5%20MB-c8102e" alt="less than 5 MB">
 <img src="https://img.shields.io/badge/OpenTelemetry-HTTP-068a72" alt="OpenTelemetry over HTTP">
 </p>
 

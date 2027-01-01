@@ -35,8 +35,13 @@ lost = [b for b in accepted if found.get(b) != 400]; torn = [b for b, k in found
 print(f'{times} crashes. {sent:,} events sent, {yes:,} accepted, {n:,} found. Accepted and lost: {len(lost)}. Counted twice: {n - ids}. Half a request: {len(torn)}. {len(clicked):,} clicks older than a second, {len(gone)} lost, {len(double)} counted twice.')
 p.terminate(); p.wait()
 # Linux may keep the port of a killed program for a moment. The next one waits for it, but not forever.
+def take():
+    for _ in range(100):
+        try: return socket.create_server(('127.0.0.1', port))
+        except OSError: time.sleep(.05)
+    sys.exit('FAIL: the port of a killed server stays taken')
 def taken(seconds):
-    with open(folder + '/out', 'w') as out, socket.create_server(('127.0.0.1', port)) as other:
+    with open(folder + '/out', 'w') as out, take():
         p = subprocess.Popen([sys.argv[1], '--data', folder + '/data', '--port', str(port)], stdout=out, stderr=subprocess.STDOUT)
         try: p.wait(seconds)
         except subprocess.TimeoutExpired: pass
