@@ -265,6 +265,7 @@ priv fn take_signals(req: http.Request, kind: Signal) -> http.Response needs { S
     let now = now_ms()
     let found: Option<Records> = if !binary { read_otlp(body, kind, now) } else if otlp_json(body, kind) is .Some(json) { read_otlp(json, kind, now) } else { .None }
     let .Some(r) = found else { return http.Response.json(400, Refusal { detail: "This isn't what OpenTelemetry sends." }) }
+    if r.over { return http.Response.json(413, Refusal { detail: "These records are too large together. Send fewer at once." }) }
     for rows in r.batches {
         match try Signals.add(rows, now) {
             .Ok(_) => {}
@@ -273,7 +274,27 @@ priv fn take_signals(req: http.Request, kind: Signal) -> http.Response needs { S
             .Err(_) => return http.Response.json(400, Refusal { detail: "This isn't what OpenTelemetry sends." })
         }
     }
-    if binary { http.Response.bytes(200, []).with_content_type("application/x-protobuf") } else { http.Response.text(200, "{}").with_content_type("application/json") }
+    let why = "They have no id or no name, or aren't records."
+    if binary { return http.Response.bytes(200, if r.rejected > 0 { partly(r.rejected, why) } else { [] }).with_content_type("application/x-protobuf") }
+    let name = match kind { .Logs => "rejectedLogRecords", .Spans => "rejectedSpans", .Metrics => "rejectedDataPoints" }
+    http.Response.text(200, if r.rejected > 0 { "{\"partialSuccess\":{\"$name\":\"${r.rejected}\",\"errorMessage\":\"$why\"}}" } else { "{}" }).with_content_type("application/json")
+}
+
+/// How OpenTelemetry says in protobuf that some records were left out: field 1 has in it how many (1), and why (2).
+priv fn partly(n: u64, why: str) -> Vec<u8> {
+    let inside: Vec<u8> = [0x08]
+    let rest = n
+    while rest >= 0x80 {
+        inside.push((rest & 0x7f).to_u8() | 0x80)
+        rest = rest >> 7
+    }
+    inside.push(rest.to_u8())
+    inside.push(0x12)
+    inside.push(why.len().to_u8())
+    for b in std.bytes.of_str(why) { inside.push(b) }
+    let out: Vec<u8> = [0x0a, inside.len().to_u8()]
+    for b in inside { out.push(b) }
+    out
 }
 
 /// Whether a request says that it is from a website, which programs on a server don't do.

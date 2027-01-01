@@ -61,6 +61,13 @@ test "signals come in by the front door, and need the token" {
         for bad in ["", "[]", "7", "{\"resourceLogs\":[", "${log}x"] { assert http.call(.Post, "/v1/logs", "$json${s.token}\r\n", bad).status == 400 }
         let r = http.call(.Post, "/v1/logs", "$json${s.token}\r\nOrigin: https://a.example\r\n", log)
         assert r.status == 200 && body_of(r) == "{}" && r.header("access-control-allow-origin") == .Some("https://a.example")
+        // Something else where a list or an object belongs isn't taken, and nothing of the request is.
+        for bad in ["{\"resourceLogs\":\"x\"}", "{\"resourceLogs\":[7]}", "{\"resourceLogs\":[{\"resource\":[]}]}", "{\"resourceLogs\":[{\"scopeLogs\":7}]}", "{\"resourceLogs\":[{\"scopeLogs\":[{\"scope\":7}]}]}", "{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[{}]},{\"logRecords\":{}}]}]}"] { assert http.call(.Post, "/v1/logs", "$json${s.token}\r\n", bad).status == 400 }
+        assert http.call(.Post, "/v1/metrics", "$json${s.token}\r\n", "{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"a\",\"gauge\":{\"dataPoints\":7}}]}]}]}").status == 400
+        // Records that can't be kept are counted for the sender.
+        assert body_of(http.call(.Post, "/v1/traces", "$json${s.token}\r\n", "{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"x\"},7]}]}]}")).contains("\"rejectedSpans\":\"2\"")
+        let left_out = body_of(http.call(.Post, "/v1/traces", "Authorization: Bearer ${s.token}\r\nContent-Type: application/x-protobuf\r\n", "\x0a\x06\x12\x04\x12\x02\x2a\x00"))
+        assert left_out.byte(0) == 0x0a && left_out.byte(1).to_u64() == left_out.len() - 2 && left_out.byte(2) == 0x08 && left_out.byte(3) == 1 && left_out.byte(4) == 0x12 && left_out.byte(5).to_u64() == left_out.len() - 6
         // Two that are the same in one request are two. The same request again is none, because the first answer got lost.
         assert http.call(.Post, "/v1/logs", "$json${s.key}\r\n", log).status == 200
         assert said_by("SELECT service, severity, count() FROM logs GROUP BY 1, 2") == "api|WARN|2"
@@ -100,7 +107,7 @@ test "odd signals do no harm" {
             "{\"timeUnixNano\":-5,\"body\":{\"doubleValue\":\"NaN\"},\"severityNumber\":99,\"traceId\":\"zz\",\"spanId\":\"00\"}"
             "{\"body\":$deep,\"attributes\":[7,{},{\"key\":5},{\"key\":\"\",\"value\":{\"intValue\":1}},{\"key\":\"$$session_id\",\"value\":{\"stringValue\":\"s\"}},{\"key\":\"token\",\"value\":{\"stringValue\":\"t\"}},{\"key\":\"$$set\",\"value\":{\"kvlistValue\":{\"values\":[]}}},{\"key\":\".event\",\"value\":{\"stringValue\":\"e\"}}]}"
         ]
-        assert taken("{\"resourceLogs\":[null,7,{\"scopeLogs\":7},{\"resource\":[],\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}", .Logs) == 4
+        assert taken("{\"resourceLogs\":[{\"scopeLogs\":null},{\"resource\":null,\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}", .Logs) == 4
         assert said_by("SELECT count(), countIf(trace_id IS NULL), countIf(token = 't'), countIf(session_id IS NULL), countIf(timestamp > now() + INTERVAL 1 DAY) FROM logs") == "4|4|1|4|0"
         // A span that isn't in a trace is left out.
         assert taken("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"x\"},{\"traceId\":\"00000000000000000000000000000000\",\"spanId\":\"eee19b7ec3c1b174\"}]}]}]}", .Spans) == 0
@@ -109,4 +116,28 @@ test "odd signals do no harm" {
 
 test "levels have one name" {
     assert severity_of(9, "whatever") == "INFO" && severity_of(24, "") == "FATAL" && severity_of(0, "Warning") == "WARN" && severity_of(0, "crit") == "FATAL" && severity_of(0, "") == "" && severity_of(25, "debug") == "DEBUG"
+}
+
+/// The same record from the libraries a, b and b once more.
+priv fn two_scopes(kind: str, list: str, record: str) -> str {
+    let each: Vec<str> = ["{\"scope\":{\"name\":\"$s\"},\"$list\":[$record]}" for s in ["a", "b", "b"]]
+    "{\"resource$kind\":[{\"scope$kind\":[${std.text.join(each, ",")}]}]}"
+}
+
+test "a small request can't become a large one" {
+    let long = "x".repeat(200_000)
+    let json = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"k\",\"value\":{\"stringValue\":\"$long\"}}]},\"scopeLogs\":[{\"logRecords\":[${std.text.join(["{}" for _ in 0..1000u64], ",")}]}]}]}"
+    let .Some(r) = read_otlp(json, .Logs, WIRE_MS) else { assert false; return }
+    assert r.over && r.count == 0 && r.batches.len() == 0
+}
+
+test "what two libraries say the same is two things, and the names of columns are ours" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
+        for _ in 0..2u64 {
+            assert taken(two_scopes("Logs", "logRecords", "{\"timeUnixNano\":\"1798711200123000000\",\"body\":{\"stringValue\":\"up\"},\"attributes\":[{\"key\":\"trace_id\",\"value\":{\"stringValue\":\"mine\"}},{\"key\":\"severity\",\"value\":{\"stringValue\":\"bad\"}}]}"), .Logs) == 3
+            assert taken(two_scopes("Metrics", "metrics", "{\"name\":\"n\",\"sum\":{\"isMonotonic\":true,\"aggregationTemporality\":2,\"dataPoints\":[{\"timeUnixNano\":\"1798711200123000000\",\"asInt\":\"5\"}]}}"), .Metrics) == 3
+        }
+        assert said_by("SELECT count(), countIf(trace_id IS NULL), countIf(severity IS NULL), countIf(attributes.trace_id = 'mine') FROM logs") == "3|3|3|3"
+        assert said_by("SELECT count(), uniq(series) FROM metrics") == "3|2"
+    }
 }

@@ -77,6 +77,8 @@ for i in range(9000):
 nested = b'\x0a\x01x'
 for _ in range(20000): nested = b'\x2a' + (lambda n: bytes([n & 127 | 128, n >> 7 & 127 | 128, n >> 14 & 127 | 128, n >> 21]))(len(nested)) + nested if len(nested) < 300_000 else nested
 throw('/v1/logs', nested); throw('/v1/traces', gzip.compress(bytes(200 << 20)), Content_Encoding='gzip'); throw('/v1/traces', gzip.compress(good)[:-9], Content_Encoding='gzip')
+big = b'{"resourceLogs":[{"resource":{"attributes":[{"key":"k","value":{"stringValue":"' + b'x' * 8_000_000 + b'"}}]},"scopeLogs":[{"logRecords":[' + b'{},' * 999_999 + b'{}]}]}]}'
+throw('/v1/logs', big, Content_Type='application/json'); check('a small request that would become 8 TB is refused', seen.get(413), 1)
 throw('/v1/logs', b'{"resourceLogs":' + b'[' * 200_000, Content_Type='application/json')
 print('     answers to broken requests:', seen); check('broken requests get an answer, never an error of ours', set(seen) <= {200, 400, 413}, True); check('it still runs', server.poll(), None); check('and answers', sql("SELECT count() FROM logs WHERE service = 'bench'")[0][0] >= 1000, True)
 print('All fine.' if not bad else f'{bad} wrong'); sys.exit(bad > 0)

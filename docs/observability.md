@@ -59,7 +59,8 @@ One question can read events, or logs, spans and metrics, but not both. Ask two,
 ## Good to know
 
 - `--keep` counts for these as well as for events.
-- The same request twice counts once, so a sender can try again safely.
+- A sender that gets no answer can send the same request again, and it counts once. As with events, Bloodstat remembers the ids of the last 200,000 records or more.
+- One request may have 32 MB, and its records 128 MB after the attributes of the server are added to each. What is larger gets a 413.
 - They aren't copied [to Postgres](postgres.md).
 - Servers don't count as visitors, and nothing here changes the numbers about people.
 - Logs often hold things that events don't, such as addresses and keys. Bloodstat keeps what you send as it is, so take secrets out before.

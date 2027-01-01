@@ -324,13 +324,39 @@ priv fn RowText.put(mut l: RowText, name: str, json: str) {
 
 priv fn RowText.text(mut l: RowText, name: str, s: str) { if s.len() > 0 { l.put(name, std.json.encode(s)) } }
 
-priv fn RowText.all(mut l: RowText, list: [(str, str)]) { for (k, v) in list { l.put(k, v) } }
+/// Adds attributes. One with the name of a column of ours steps aside, also when this row has nothing in that column.
+priv fn RowText.all(mut l: RowText, list: [(str, str)], ours: [str]) { for (k, v) in list { l.put(if is_one_of(ours, k) { "attributes.$k" } else { k.clone() }, v) } }
+
+const LOG_OWN: [str; 7] = ["service", "severity", "body", "name", "trace_id", "span_id", "scope"]
+const SPAN_OWN: [str; 13] = ["service", "name", "kind", "trace_id", "span_id", "parent_span_id", "start_us", "duration_ms", "status", "status_message", "events", "links", "scope"]
+const METRIC_OWN: [str; 14] = ["service", "name", "type", "unit", "temporality", "value", "count", "sum", "min", "max", "buckets", "quantiles", "series", "scope"]
+const EVENT_OWN: [str; 2] = ["name", "at_us"]
 
 /// RowList on their way to the table, in lists that aren't too large.
-priv struct RowList { now: i64, done: Vec<str> = [], open: str = "", n: u64 = 0, count: u64 = 0 }
+/// `over` says that the rows are too large together.
+priv struct RowList { now: i64, done: Vec<str> = [], open: str = "", n: u64 = 0, count: u64 = 0, bytes: u64 = 0, rejected: u64 = 0, over: bool = false }
+
+/// How large the rows of one request may be together. Each of them repeats what the request says once about its app, so a
+/// small request could fill the memory.
+const REQUEST_BYTES: u64 = 128 * 1024 * 1024
+
+/// A request in which something has the wrong form.
+pub struct NotOtlp {}
+
+/// A list in an object. To leave one out is fine, and to put something else there isn't.
+priv fn list_in(c: std.json.Cursor, name: str) -> Option<std.json.Cursor> fails { std.json.Bad, NotOtlp } {
+    let .Some(v) = c.opt_field(name)? else { return .None }
+    let sort = v.kind()?
+    if sort is .Null { return .None }
+    if !(sort is .Array) { fail NotOtlp {} }
+    .Some(v)
+}
 
 /// Adds a row. Its id comes from what it says, so a request that is sent again brings the same ids.
 priv fn RowList.add(mut r: RowList, kind: str, move line: RowText, ms: u64, raw: [u8], seed: u64) {
+    r.bytes += line.out.len() + 200
+    if r.bytes > REQUEST_BYTES { r.over = true }
+    if r.over { return }
     let id: [u8; 16] = [0; 16]
     let a = std.hash.wyhash(raw, seed)
     let b = std.hash.wyhash(raw, std.hash.mix64(seed ^ 0x5eed))
@@ -355,7 +381,8 @@ priv fn RowList.close(mut r: RowList) {
     r.n = 0
 }
 
-pub struct Records { pub count: u64, pub batches: Vec<str> }
+/// What was in a request. `rejected` are records that can't be kept, and with `over` there is nothing, because it was too much.
+pub struct Records { pub count: u64, pub rejected: u64 = 0, pub over: bool = false, pub batches: Vec<str> }
 
 /// The rows in a request, or nothing if it isn't one.
 pub fn read_otlp(json: [u8], kind: Signal, now: i64) -> Option<Records> {
@@ -368,26 +395,37 @@ pub fn read_otlp(json: [u8], kind: Signal, now: i64) -> Option<Records> {
         let end = c
         end.skip_value()?
         if std.bytes.trim_ascii(json[std.num.min(end.offset(), json.len())..]).len() > 0 { return .None }
-        if c.opt_field(outer)? is .Some(list) && list.kind()? is .Array {
+        let i: u64 = 0
+        if list_in(c, outer)? is .Some(list) {
             let resources = list
-            while resources.next_elem()? is .Some(r) {
-                if !(r.kind()? is .Object) { continue }
+            while !rows.over && resources.next_elem()? is .Some(r) {
+                if !(r.kind()? is .Object) { return .None }
                 let from = Sender {}
-                if r.opt_field("resource")? is .Some(about) && about.kind()? is .Object { read_resource(about, mut from)? }
-                let .Some(scopes) = r.opt_field(middle)? else { continue }
-                if !(scopes.kind()? is .Array) { continue }
+                if r.opt_field("resource")? is .Some(about) {
+                    let sort = about.kind()?
+                    if sort is .Object { read_resource(about, mut from)? } else if !(sort is .Null) { return .None }
+                }
+                let .Some(scopes) = list_in(r, middle)? else { continue }
+                let app = from.hash
                 let each = scopes
-                while each.next_elem()? is .Some(s) {
-                    if !(s.kind()? is .Object) { continue }
+                while !rows.over && each.next_elem()? is .Some(s) {
+                    if !(s.kind()? is .Object) { return .None }
                     let scope = ""
-                    if s.opt_field("scope")? is .Some(x) && x.kind()? is .Object && x.opt_field("name")? is .Some(n) && n.kind()? is .Str { scope = n.as_str()? }
-                    let .Some(records) = s.opt_field(inner)? else { continue }
-                    if !(records.kind()? is .Array) { continue }
+                    from.hash = app
+                    if s.opt_field("scope")? is .Some(x) {
+                        let sort = x.kind()?
+                        if sort is .Object {
+                            // Two libraries in one app can say the same, and it still are two things.
+                            from.hash = std.hash.wyhash(x.raw()?, app)
+                            if x.opt_field("name")? is .Some(n) && n.kind()? is .Str { scope = n.as_str()? }
+                        } else if !(sort is .Null) { return .None }
+                    }
+                    let .Some(records) = list_in(s, inner)? else { continue }
                     let all = records
-                    let i: u64 = 0
-                    while all.next_elem()? is .Some(e) {
+                    while !rows.over && all.next_elem()? is .Some(e) {
+                        // The place in the whole request, because the same library can be in it twice.
                         i += 1
-                        if !(e.kind()? is .Object) { continue }
+                        if !(e.kind()? is .Object) { rows.rejected += 1; continue }
                         match kind {
                             .Logs => read_log_record(e, from, scope, i, mut rows)?
                             .Spans => read_span(e, from, scope, mut rows)?
@@ -399,8 +437,9 @@ pub fn read_otlp(json: [u8], kind: Signal, now: i64) -> Option<Records> {
         }
     }
     if done is .None { return .None }
+    if rows.over { return .Some(Records { count: 0, over: true, batches: [] }) }
     rows.close()
-    .Some(Records { count: rows.count, batches: rows.done })
+    .Some(Records { count: rows.count, rejected: rows.rejected, batches: rows.done })
 }
 
 priv fn read_resource(c: std.json.Cursor, mut from: Sender) fails { std.json.Bad } {
@@ -454,8 +493,8 @@ priv fn read_log_record(c: std.json.Cursor, from: Sender, scope: str, place: u64
     l.text("trace_id", trace)
     l.text("span_id", span)
     l.text("scope", scope)
-    l.all(more)
-    l.all(from.more)
+    l.all(more, LOG_OWN)
+    l.all(from.more, LOG_OWN)
     rows.add(LOG_ROW, move l, if at > 0 { at } else { seen }, c.raw()?, from.hash ^ place)
 }
 
@@ -497,7 +536,7 @@ priv fn read_span(c: std.json.Cursor, from: Sender, scope: str, mut rows: RowLis
         }
     }
     // A span that can't be found in a trace is of no use.
-    if trace.len() == 0 || span.len() == 0 { return }
+    if trace.len() == 0 || span.len() == 0 { rows.rejected += 1; return }
     l.text("service", from.service)
     l.text("name", name)
     l.text("kind", match kind { 1 => "internal", 2 => "server", 3 => "client", 4 => "producer", 5 => "consumer", _ => "" })
@@ -512,8 +551,8 @@ priv fn read_span(c: std.json.Cursor, from: Sender, scope: str, mut rows: RowLis
     if events.len() > 0 { l.put("events", "[${std.text.join(events, ",")}]") }
     if links.len() > 0 { l.put("links", "[${std.text.join(links, ",")}]") }
     l.text("scope", scope)
-    l.all(more)
-    l.all(from.more)
+    l.all(more, SPAN_OWN)
+    l.all(from.more, SPAN_OWN)
     rows.add(SPAN_ROW, move l, start / 1_000_000, "$trace$span$kind", from.hash)
 }
 
@@ -523,26 +562,25 @@ priv fn span_event(c: std.json.Cursor) -> str fails { std.json.Bad } {
     if c.opt_field("timeUnixNano")? is .Some(t) { l.put("at_us", "${whole_of(t)? / 1000}") }
     let more: Vec<(str, str)> = []
     if c.opt_field("attributes")? is .Some(a) { read_attributes(a, "", 0, mut more)? }
-    l.all(more)
+    l.all(more, EVENT_OWN)
     "${l.out}}"
 }
 
-priv fn read_metric(c: std.json.Cursor, from: Sender, scope: str, place: u64, mut rows: RowList) fails { std.json.Bad } {
-    let name = if c.opt_field("name")? is .Some(x) && x.kind()? is .Str { x.as_str()? } else { return }
+priv fn read_metric(c: std.json.Cursor, from: Sender, scope: str, place: u64, mut rows: RowList) fails { std.json.Bad, NotOtlp } {
+    let name = if c.opt_field("name")? is .Some(x) && x.kind()? is .Str { x.as_str()? } else { rows.rejected += 1; return }
     let unit = if c.opt_field("unit")? is .Some(x) && x.kind()? is .Str { x.as_str()? } else { "" }
     for (field, kind) in [("gauge", "gauge"), ("sum", "sum"), ("histogram", "histogram"), ("exponentialHistogram", "histogram"), ("summary", "summary")] {
         let .Some(data) = c.opt_field(field)? else { continue }
-        if !(data.kind()? is .Object) { continue }
+        if !(data.kind()? is .Object) { fail NotOtlp {} }
         let kept = if data.opt_field("aggregationTemporality")? is .Some(t) { match whole_of(t)? { 1 => "delta", 2 => "cumulative", _ => "" } } else { "" }
         // A sum that only grows is a counter. One that can go down is the same as a gauge.
         let grows = if data.opt_field("isMonotonic")? is .Some(m) && m.kind()? is .Bool { m.as_bool()? } else { false }
-        let .Some(list) = data.opt_field("dataPoints")? else { continue }
-        if !(list.kind()? is .Array) { continue }
+        let .Some(list) = list_in(data, "dataPoints")? else { continue }
         let points = list
         let i: u64 = 0
-        while points.next_elem()? is .Some(p) {
+        while !rows.over && points.next_elem()? is .Some(p) {
             i += 1
-            if !(p.kind()? is .Object) { continue }
+            if !(p.kind()? is .Object) { rows.rejected += 1; continue }
             let l = RowText {}
             l.text("service", from.service)
             l.text("name", name)
@@ -586,7 +624,7 @@ priv fn read_point(p: std.json.Cursor, from: Sender, name: str, mut l: RowText, 
     // Points with the same attributes from the same app belong to one line.
     l.put("series", "\"${std.enc.hex_str(std.hash.blake3("$series")[0..8])}\"")
     l.text("scope", scope)
-    l.all(more)
-    l.all(from.more)
+    l.all(more, METRIC_OWN)
+    l.all(from.more, METRIC_OWN)
     rows.add(METRIC_ROW, std.mem.replace(mut l, RowText {}), at, p.raw()?, series ^ place)
 }
