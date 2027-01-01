@@ -19,7 +19,7 @@ priv fn js_moment(ms: i64) -> str { if ms == 0 { "null" } else { "\"${iso(ms)}\"
 priv fn js_time(v: Value) -> str { if v.num() is .Some(ms) { "\"${iso(ms.to_i64())}\"" } else { "null" } }
 
 /// Everything under /api/. `req` has shown the key already.
-pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn api_answer(req: http.Request, ask: Ask) -> http.Response needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let at: Vec<str> = []
     for s in ask.path.split("/") { if s.len() > 0 { at.push(s.clone()) } }
     let get = req.method() == .Get
@@ -488,7 +488,7 @@ priv fn property_names(ask: Ask) -> http.Response needs { Store, People, Desk, s
 
 const DISPLAYS: [(str, str); 4] = [("line", "ActionsLineGraph"), ("bars", "ActionsBar"), ("number", "BoldNumber"), ("table", "ActionsTable")]
 
-priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let display = "ActionsTable"
     for (kind, name) in DISPLAYS { if kind == c.kind { display = name.clone() } }
     let result = "\"result\":null,\"columns\":null,\"hasMore\":null"
@@ -497,7 +497,7 @@ priv fn insight_json(c: Chart, now: i64, answer: bool) -> str needs { Store, Peo
         query = c.sql.clone()
         if answer && run_insight(source_of(c.sql), now) is .Ok(i) { result = "\"result\":${insight_results(i, source_of(c.sql), now)},\"columns\":null,\"hasMore\":${has_more(i)}" }
     } else if answer {
-        let r = try bloodstat.ask(c.sql, now)
+        let r = try ask_any(c.sql, now)
         if r is .Ok(a) {
             let rows = ""
             push_rows_json(mut rows, a)
@@ -535,13 +535,13 @@ priv fn no_chart(body: [u8]) -> str {
 }
 
 /// What is wrong with the question of a chart, if anything.
-pub fn try_chart(c: Chart, now: i64) -> Option<str> needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn try_chart(c: Chart, now: i64) -> Option<str> needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if c.is_insight() { return if run_insight(source_of(c.sql), now) is .Err(why) { .Some(why.clone()) } else { .None } }
-    let tried = try bloodstat.ask(c.sql, now)
+    let tried = try ask_any(c.sql, now)
     if tried is .Err(AskError.Sql(e)) { .Some(e.why.clone()) } else { .None }
 }
 
-priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let s = Desk.read()
     if id.len() == 0 {
         if req.method() == .Get {
@@ -589,7 +589,7 @@ priv fn insights_answer(req: http.Request, ask: Ask, id: str) -> http.Response n
     }
 }
 
-priv fn dashboards_answer(ask: Ask, id: str) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn dashboards_answer(ask: Ask, id: str) -> http.Response needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let head = "\"id\":1,\"name\":\"Overview\",\"description\":\"\",\"pinned\":true,\"created_at\":\"${iso(std.num.max(Store.totals().first, 0))}\",\"created_by\":null,\"is_shared\":false,\"deleted\":false,\"creation_mode\":\"default\",\"tags\":[],\"team_id\":1,\"file_system_id\":null,\"file_system_path\":null,\"folder\":null,\"last_accessed_at\":null,\"last_refresh\":null,\"last_viewed_at\":null,\"search_match_type\":null,\"user_access_level\":null"
     if id.len() == 0 { return as_json(200, "{\"count\":1,\"next\":null,\"previous\":null,\"results\":[{$head}]}") }
     if id != "1" { return not_here() }
@@ -696,7 +696,7 @@ priv fn groups_answer(ask: Ask, id: str) -> http.Response needs { Store, People,
 // SQL
 
 /// Answers a question in SQL.
-priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let sent = Fields.read(std.text.from_utf8_lossy(req.body_bytes())) ?? Fields {}
     let source = source_of(sent.raw("query"))
     if source.text("kind") == "ExperimentQuery" {
@@ -710,7 +710,7 @@ priv fn query_answer(req: http.Request, ask: Ask) -> http.Response needs { Store
     }
     let sql = match query_in(req.body_bytes()) { .Ok(q) => q, .Err(why) => return wrong_input(why) }
     let t0 = std.perf.now_ns()
-    let r = try bloodstat.ask(sql, ask.now)
+    let r = try ask_any(sql, ask.now)
     match r {
         .Ok(a) => {
             let types: Vec<str> = []

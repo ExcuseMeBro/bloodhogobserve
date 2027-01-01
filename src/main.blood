@@ -169,7 +169,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
     // Before anything runs side by side: a thread that is older than this would let a signal end the program on Linux.
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer signals.close() ?? ()
-    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone(), o.postgres.len() > 0), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Maps.Disk(o.data.clone()), Crowd.Here } {
+    provide { People.Disk(o.data.clone()), Store.Disk(o.data.clone(), o.postgres.len() > 0), Desk.Disk(o.data.clone()), Replays.Disk(o.data.clone()), Heat.Disk(o.data.clone()), Maps.Disk(o.data.clone()), Crowd.Here, Signals.Disk(o.data.clone()) } {
         if std.sys.Env.var("BLOODSTAT_KEY") is .Some(key) && key.len() > 0 {
             change_desk({ mut s => s.key = key.clone() })?
         }
@@ -179,7 +179,9 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
             let end = now_ms()
             provide { Visitors.Here(end) } { make_demo(o.events, o.days, end, 42) }
             provide { Visitors.Here(end) } { make_trials(end)? }
+            provide { Visitors.Here(end) } { make_servers(end) }
             Store.flush()?
+            Signals.flush()?
             make_heat(o.events, o.days, end)?
         }
         let addr = if o.public_ { http.ANY_ADDR } else { http.LOOPBACK }
@@ -214,6 +216,7 @@ priv fn serve(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std.sy
             let _ = crew.join_ok()
         }
         Store.sync()?
+        Signals.sync()?
         Heat.sync()?
         std.sys.Stdio.eprintln("Stopped. Everything is saved.")
     }
@@ -230,26 +233,32 @@ priv fn zone_name() -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if offset_at(1_798_000_000_000) == 0 && offset_at(1_782_000_000_000) == 0 { "UTC" } else { "" }
 }
 
-priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+priv fn hold_door(listener: std.os.Fd, how: http.ServeOptions, stop: std.sync.Atomic<bool>) needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
     provide { Front } {
         let _: Option<()> = try http.serve_on(listener, how, { _ => if stop.load(.Relaxed) { .Stop } else { .Continue } })
     }
 }
 
 /// Work that has to be done now and then: putting events on the disk for good, and deleting old ones.
-priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Maps, Store, Replays, Heat, std.sys.Clock, std.tasks.Tasks } {
+priv fn look_after(stop: std.sync.Atomic<bool>, keep: u64) needs { Signals, Maps, Store, Replays, Heat, std.sys.Clock, std.tasks.Tasks } {
     let n: u64 = 0
     while !stop.load(.Relaxed) {
         std.tasks.sleep(std.time.millis(1000)) ?? return
         Store.sync() ?? ()
+        Signals.sync() ?? ()
         Store.rest() ?? ()
+        Signals.rest() ?? ()
         Heat.sync() ?? ()
         if n % 3600 == 0 { Heat.tidy(day_of(now_ms()), if keep > 0 { day_of(now_ms()) - keep.to_i64() } else { 0 }) ?? () }
         if keep > 0 && n % 3600 == 0 {
             // Parts are deleted as a whole, so with --keep none may have more than a day.
-            if n % 86_400 == 0 { Store.flush() ?? () }
+            if n % 86_400 == 0 {
+                Store.flush() ?? ()
+                Signals.flush() ?? ()
+            }
             let before = now_ms() - keep.to_i64() * DAY_MS
             let _ = Store.forget(before) ?? 0
+            let _ = Signals.forget(before) ?? 0
             Replays.forget(before) ?? ()
             Maps.tidy(before)
         }
@@ -293,10 +302,16 @@ priv fn ask_here(o: Options) needs { std.sys.Host, std.tasks.Tasks } fails { std
 
 /// Answers, unless the folder changed while it was read. Without `before` it always answers.
 priv fn ask_once(o: Options, before: str) -> bool needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, BadPart, AskError } {
+    // A folder from an older version has no signals.
+    if !std.sys.Fs.exists("${o.data}/signals/seed")? { provide { Signals.None } { return ask_folder(o, before)? } }
+    provide { Signals.Look(o.data.clone()) } { ask_folder(o, before)? }
+}
+
+priv fn ask_folder(o: Options, before: str) -> bool needs { Signals, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, BadPart, AskError } {
     provide { People.Look(o.data.clone()), Store.Look(o.data.clone()), Desk.Look(o.data.clone()) } {
         if before.len() > 0 && folder_state(o.data)? != before { return false }
         let t0 = std.perf.now_ns()
-        let a = ask(o.rest[0], now_ms())?
+        let a = ask_any(o.rest[0], now_ms())?
         let us = (std.perf.now_ns() - t0) / 1000
         if o.json {
             let out = ""

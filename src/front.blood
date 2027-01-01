@@ -17,14 +17,18 @@ pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
-pub layer Front: http.App needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Front: http.App needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
     fn handle(mut req: http.Request) -> http.Response { open_door(req) }
 }
 
-priv fn open_door(req: http.Request) -> http.Response needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn open_door(req: http.Request) -> http.Response needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
+    if signal_route(path) is .Some(kind) {
+        if method == .Options { return preflight(req) }
+        return allow_origin(take_signals(req, kind), req)
+    }
     let sdk = sdk_route(path)
     if sdk != .None {
         if method == .Options { return preflight(req) }
@@ -235,6 +239,41 @@ priv fn sdk_answer(req: http.Request, kind: Sdk, path: str) -> http.Response nee
         }
         .None => http.Response.status(404)
     }
+}
+
+/// Where OpenTelemetry sends things. These are its own addresses.
+priv fn signal_route(path: str) -> Option<Signal> {
+    match path {
+        "/v1/logs" | "/v1/logs/" => .Some(.Logs)
+        "/v1/traces" | "/v1/traces/" => .Some(.Spans)
+        "/v1/metrics" | "/v1/metrics/" => .Some(.Metrics)
+        _ => .None
+    }
+}
+
+/// Takes logs, spans or metrics. The token of the site is enough to send them, and the key is too.
+priv fn take_signals(req: http.Request, kind: Signal) -> http.Response needs { Signals, Desk, std.sys.Clock } {
+    if req.method() != .Post { return http.Response.status(405).with_header("Allow", "POST") }
+    let s = Desk.read()
+    let given = req.bearer() ?? ""
+    if !bearer_ok(req, s.key) && !all_tokens(s).contains(given) { return http.Response.json(401, Refusal { detail: "Send the token as a bearer token. It is on the page Set up." }) }
+    let form = (req.header("content-type") ?? "").ascii_lower_str()
+    let binary = form.starts_with("application/x-protobuf")
+    if !binary && !form.starts_with("application/json") { return http.Response.json(415, Refusal { detail: "Send OTLP as application/x-protobuf or application/json." }) }
+    let body: Vec<u8> = []
+    if !body_json(req.body_bytes(), mut body) { return http.Response.json(400, Refusal { detail: "This can't be unzipped, or it is too large." }) }
+    let now = now_ms()
+    let found: Option<Records> = if !binary { read_otlp(body, kind, now) } else if otlp_json(body, kind) is .Some(json) { read_otlp(json, kind, now) } else { .None }
+    let .Some(r) = found else { return http.Response.json(400, Refusal { detail: "This isn't what OpenTelemetry sends." }) }
+    for rows in r.batches {
+        match try Signals.add(rows, now) {
+            .Ok(_) => {}
+            .Err(AddError.Disk(_)) => return http.Response.json(503, Refusal { detail: "The disk didn't take it. Try again." }).with_added_header("Retry-After", "5")
+            .Err(AddError.Upload(.TooMany)) => return http.Response.json(413, Refusal { detail: "These records have more than 5,000 different attributes." })
+            .Err(_) => return http.Response.json(400, Refusal { detail: "This isn't what OpenTelemetry sends." })
+        }
+    }
+    if binary { http.Response.bytes(200, []).with_content_type("application/x-protobuf") } else { http.Response.text(200, "{}").with_content_type("application/json") }
 }
 
 /// Whether a request says that it is from a website, which programs on a server don't do.

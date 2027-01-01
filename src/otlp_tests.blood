@@ -1,0 +1,112 @@
+namespace bloodstat
+
+// Written by OpenTelemetry's own library for Python, from records with the values that the tests look for.
+const LOGS_WIRE: str = "0ac1020a300a160a0c736572766963652e6e616d6512060a0473686f700a160a09686f73742e6e616d6512090a0763727970742d31128c020a050a036c696212820209150de0784e4ef61810111a054572726f722a150a134e6f20226761726c696322206c65667420c5be321c0a13687474702e726571756573742e6d6574686f6412050a0347455432140a057472696573120b18fdffffffffffffffff0132110a03626967120a1880808080808080804032080a026f6b1202100032120a05726174696f120921000000000000d03f32130a0474616773120b2a090a030a01610a02180232190a04757365721211320f0a0d0a04706c616e12050a0370726f32150a0b64697374696e63745f696412060a046d696e65320f0a04626f647912070a056f746865724a105b8efff798038103d269b633813fc60c5208eee19b7ec3c1b174"
+const SPANS_WIRE: str = "0af3010a300a160a0c736572766963652e6e616d6512060a0473686f700a160a09686f73742e6e616d6512090a0763727970742d3112be0112780a105b8efff798038103d269b633813fc60c1208eee19b7ec3c1b1742a0b474554202f6261736b6574300239150de0784e4ef6184135c99e794e4ef6185a2f09fd10e0784e4ef6181209657863657074696f6e1a190a0e657863657074696f6e2e7479706512070a055374616b657a081204626f6f6d180212420a105b8efff798038103d269b633813fc60c1208aaa19b7ec3c1b1742208eee19b7ec3c1b1742a0653454c454354300339554fef784e4ef61841d5d30d794e4ef618"
+const METRICS_WIRE: str = "0afd010a300a160a0c736572766963652e6e616d6512060a0473686f700a160a09686f73742e6e616d6512090a0763727970742d3112c80112320a0474656d701a0343656c2a250a2319150de0784e4ef6182100000000008035403a0f0a04726f6f6d12070a05637279707412270a0872657175657374731a01313a180a1219150de0784e4ef618312a000000000000001002180112690a04776169741a026d734a5d0a5919150de0784e4ef618210300000000000000290000000000004e4032180100000000000000020000000000000000000000000000003a10000000000000244000000000000049405900000000000014406100000000000044401001"
+
+/// 2026-12-31T10:00:00.123Z, in milliseconds.
+const WIRE_MS: i64 = 1_798_711_200_123
+
+priv fn wire(hex: str) -> Vec<u8> { std.enc.hex_decode_vec(hex) ?? [] }
+priv fn said_by(sql: str) -> str needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match try ask_any(sql, WIRE_MS + 1000) {
+        .Ok(a) => std.text.join([std.text.join([v.show() for v in row], "|") for row in a.rows], "\n")
+        .Err(AskError.Sql(e)) => "! ${e.why}"
+        .Err(_) => "! disk"
+    }
+}
+priv fn send_wire(path: str, token: str, body: str) -> u16 needs { http.App } { http.call(.Post, path, "Authorization: Bearer $token\r\nContent-Type: application/x-protobuf\r\n", body).status }
+priv fn taken(json: str, kind: Signal) -> u64 needs { Signals } {
+    let .Some(r) = read_otlp(json, kind, WIRE_MS) else { return 999 }
+    for b in r.batches { let _: Option<Added> = try Signals.add(b, WIRE_MS) }
+    r.count
+}
+
+test "what OpenTelemetry's own library writes can be asked about" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
+        for (hex, kind, n) in [(LOGS_WIRE, Signal.Logs, 1u64), (SPANS_WIRE, .Spans, 2), (METRICS_WIRE, .Metrics, 3)] {
+            let json = otlp_json(wire(hex), kind) ?? ""
+            assert taken(json, kind) == n
+        }
+        assert said_by("SELECT service, severity, body, trace_id, span_id, scope FROM logs") == "shop|ERROR|No \"garlic\" left ž|5b8efff798038103d269b633813fc60c|eee19b7ec3c1b174|lib"
+        assert said_by("SELECT toUnixTimestamp64Milli(timestamp) FROM logs") == "$WIRE_MS"
+        // Names with dots, with and without `properties`, and names that mean something else for events.
+        assert said_by("SELECT http.request.method, properties.http.request.method, resource.host.name, tries, big, ok, ratio, user.plan, distinct_id FROM logs") == "GET|GET|crypt-1|-3|4611686018427387904|false|0.25|pro|mine"
+        assert said_by("SELECT tags, attributes.body FROM logs WHERE http.request.method = 'GET' AND severity = 'ERROR'") == "[\"a\",2]|other"
+        assert said_by("SELECT name, kind, duration_ms, status, status_message, parent_span_id FROM spans ORDER BY duration_ms DESC") == "GET /basket|server|12.5|error|boom|\nSELECT|client|2|unset||eee19b7ec3c1b174"
+        assert said_by("SELECT events FROM spans WHERE kind = 'server'") == "[{\"name\":\"exception\",\"at_us\":1798711200123457,\"exception.type\":\"Stake\"}]"
+        assert said_by("SELECT service, count() AS n, max(duration_ms) FROM spans GROUP BY service HAVING n > 1") == "shop|2|12.5"
+        assert said_by("SELECT name, type, unit, temporality, value, count, sum, min, max, room, buckets FROM metrics ORDER BY name") == "requests|counter|1|cumulative|42||||||\ntemp|gauge|Cel||21.5|||||crypt|\nwait|histogram|ms|delta||3|60|5|40||{\"bounds\":[10,50],\"counts\":[1,2,0]}"
+        assert said_by("SELECT any(unit) AS unit, max(value) AS value FROM metrics WHERE name = 'temp' ORDER BY value") == "Cel|21.5"
+        assert said_by("SELECT count() FROM (SELECT trace_id FROM spans GROUP BY trace_id)") == "1"
+        assert said_by("SELECT body FROM logs WHERE trace_id IN (SELECT trace_id FROM spans WHERE status = 'error')") == "No \"garlic\" left ž"
+        // Servers aren't visitors.
+        assert Store.totals().events == 0 && said_by("SELECT count(), uniq(person_id) FROM events") == "0|0"
+        assert said_by("SELECT count() FROM logs WHERE trace_id IN (SELECT properties.trace_id FROM events)").contains("can't read events together")
+        assert said_by("SELECT person.properties.email FROM logs").contains("no person")
+    }
+}
+
+test "signals come in by the front door, and need the token" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+        std.sys.Clock.Test.advance(std.time.nanos(WIRE_MS.to_u64() * 1_000_000))
+        let s = Desk.read()
+        let log = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1798711200123000000\",\"severityText\":\"warning\",\"body\":{\"stringValue\":\"slow\"}},{\"timeUnixNano\":\"1798711200123000000\",\"severityText\":\"warning\",\"body\":{\"stringValue\":\"slow\"}}]}]}]}"
+        let json = "Content-Type: application/json\r\nAuthorization: Bearer "
+        assert http.call(.Post, "/v1/logs", "Content-Type: application/json\r\n", log).status == 401
+        assert http.call(.Post, "/v1/logs", "${json}wrong\r\n", log).status == 401
+        assert http.call(.Get, "/v1/logs", "$json${s.token}\r\n").status == 405
+        assert http.call(.Post, "/v1/logs", "Content-Type: text/plain\r\nAuthorization: Bearer ${s.token}\r\n", log).status == 415
+        for bad in ["", "[]", "7", "{\"resourceLogs\":[", "${log}x"] { assert http.call(.Post, "/v1/logs", "$json${s.token}\r\n", bad).status == 400 }
+        let r = http.call(.Post, "/v1/logs", "$json${s.token}\r\nOrigin: https://a.example\r\n", log)
+        assert r.status == 200 && body_of(r) == "{}" && r.header("access-control-allow-origin") == .Some("https://a.example")
+        // Two that are the same in one request are two. The same request again is none, because the first answer got lost.
+        assert http.call(.Post, "/v1/logs", "$json${s.key}\r\n", log).status == 200
+        assert said_by("SELECT service, severity, count() FROM logs GROUP BY 1, 2") == "api|WARN|2"
+        assert send_wire("/v1/traces", s.token, "\x0a\x05") == 400
+        assert send_wire("/v1/traces", s.token, "") == 200
+    }
+}
+
+test "signals survive a crash, and old ones go" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d") } {
+        let json = otlp_json(wire(SPANS_WIRE), .Spans) ?? ""
+        provide { Signals.Disk("/d") } { assert taken(json, .Spans) == 2 }
+        // The log is read again, and then it is a part file.
+        provide { Signals.Disk("/d") } {
+            assert Signals.totals().events == 2
+            let _ = taken(json, .Spans)
+            assert Signals.totals().events == 2
+            Signals.flush()?
+            assert Signals.totals().parts == 1
+        }
+        provide { Signals.Look("/d") } { assert said_by("SELECT count(), uniq(trace_id) FROM spans") == "2|1" }
+        provide { Signals.Disk("/d") } {
+            assert Signals.forget(WIRE_MS + DAY_MS)? == 2
+            assert said_by("SELECT count() FROM spans") == "0"
+        }
+    }
+}
+
+test "odd signals do no harm" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
+        let deep = "{\"stringValue\":\"x\"}"
+        for _ in 0..40u64 { deep = "{\"arrayValue\":{\"values\":[$deep]}}" }
+        let records: Vec<str> = [
+            "{}"
+            "null"
+            "{\"timeUnixNano\":\"99999999999999999999999\",\"body\":7,\"attributes\":{}}"
+            "{\"timeUnixNano\":-5,\"body\":{\"doubleValue\":\"NaN\"},\"severityNumber\":99,\"traceId\":\"zz\",\"spanId\":\"00\"}"
+            "{\"body\":$deep,\"attributes\":[7,{},{\"key\":5},{\"key\":\"\",\"value\":{\"intValue\":1}},{\"key\":\"$$session_id\",\"value\":{\"stringValue\":\"s\"}},{\"key\":\"token\",\"value\":{\"stringValue\":\"t\"}},{\"key\":\"$$set\",\"value\":{\"kvlistValue\":{\"values\":[]}}},{\"key\":\".event\",\"value\":{\"stringValue\":\"e\"}}]}"
+        ]
+        assert taken("{\"resourceLogs\":[null,7,{\"scopeLogs\":7},{\"resource\":[],\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}", .Logs) == 4
+        assert said_by("SELECT count(), countIf(trace_id IS NULL), countIf(token = 't'), countIf(session_id IS NULL), countIf(timestamp > now() + INTERVAL 1 DAY) FROM logs") == "4|4|1|4|0"
+        // A span that isn't in a trace is left out.
+        assert taken("{\"resourceSpans\":[{\"scopeSpans\":[{\"spans\":[{\"name\":\"x\"},{\"traceId\":\"00000000000000000000000000000000\",\"spanId\":\"eee19b7ec3c1b174\"}]}]}]}", .Spans) == 0
+    }
+}
+
+test "levels have one name" {
+    assert severity_of(9, "whatever") == "INFO" && severity_of(24, "") == "FATAL" && severity_of(0, "Warning") == "WARN" && severity_of(0, "crit") == "FATAL" && severity_of(0, "") == "" && severity_of(25, "debug") == "DEBUG"
+}

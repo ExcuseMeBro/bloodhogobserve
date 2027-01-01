@@ -3,10 +3,11 @@ namespace bloodstat
 
 priv fn wordmark() -> str { "<svg viewBox=\"3 -69 433 71\" role=\"img\" aria-label=\"Bloodstat\"><path d=\"$NAME_PATH\"/></svg>" }
 
-/// The pages in the menu, with a little room between groups: what happens, who does it, what you try out, and what breaks or costs money.
-const MENU: [(str, str); 18] = [
+/// The pages in the menu, with a little room between groups: what happens, who does it, what you try out, what your servers do, and what breaks or costs money.
+const MENU: [(str, str); 22] = [
     ("/", "Overview"), ("/events", "Events"), ("/funnels", "Funnels"), ("/retention", "Retention"), ("/heatmaps", "Heatmaps"), ("/replays", "Replays"), ("", ""),
     ("/people", "People"), ("/cohorts", "Cohorts"), ("", ""), ("/feature-flags", "Flags"), ("/experiments", "Experiments"), ("/surveys", "Surveys"), ("", ""),
+    ("/logs", "Logs"), ("/traces", "Traces"), ("/metrics", "Metrics"), ("", ""),
     ("/errors", "Errors"), ("/ai", "AI"), ("/sql", "SQL"), ("/setup", "Set up"),
 ]
 
@@ -40,7 +41,7 @@ pub fn login_page(wrong: bool) -> http.Response {
     whole("Sign in", "<div class=\"gate\"><form method=\"post\"><div class=\"mark\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</div><label for=\"key\">Your key. The server printed it when it started, and it is in <code>settings.json</code>.</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" autofocus required>${if wrong { "<p class=\"wrong\">That isn't the key.</p>" } else { "" }}<button>Sign in</button></form></div>")
 }
 
-pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match ask.path {
         "/" => overview(ask)
         "/events" => events_page(ask)
@@ -65,6 +66,11 @@ pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Maps, S
         "/replay/file" => replay_file(ask)
         "/heatmaps" => heatmaps_page(ask)
         "/heatmaps/places" => heat_places(ask)
+        "/logs" => logs_page(ask)
+        "/log" => log_page(ask)
+        "/traces" => traces_page(ask)
+        "/traces/one" => one_trace_page(ask)
+        "/metrics" => metrics_page(ask)
         "/errors" => errors_page(ask)
         "/error" => if ask.post { settle_error(req, ask) } else { error_page(ask) }
         "/event" => event_page(ask)
@@ -298,7 +304,7 @@ priv const HOW_TO_COUNT: [(str, str, str); 3] = [
 
 priv fn time_of(ms: i64) -> str { "toDateTime(${ms / 1000})" }
 
-priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn overview(ask: Ask) -> http.Response needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if Store.totals().events == 0 { return welcome(ask) }
     let s = span_of(ask)
     let f = filters_of(ask)
@@ -363,7 +369,7 @@ priv fn overview(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
                 out.push("</section>")
                 continue
             }
-            let r = try bloodstat.ask(c.sql, ask.now)
+            let r = try ask_any(c.sql, ask.now)
             match r {
                 .Ok(a) => out.push(draw(a, c.kind))
                 .Err(AskError.Sql(e)) => out.push("<p class=\"wrong\">${esc(e.why)}</p>")
@@ -510,7 +516,10 @@ priv fn event_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.s
     if a.rows.len() == 0 { return with_status(page("Event", "/events", "<h1>This event isn't here</h1>"), 404) }
     let who = cell(a, 0, 2).show()
     let what = said(cell(a, 0, 0), cell(a, 0, 4))
-    page(what, "/events", "<div class=\"top\"><h1>${esc(what)}</h1></div><div class=\"stack\"><p>${esc(show_or(cell(a, 0, 1)))} by <a href=\"/person?id=${encode(who)}\"><b>${esc(short_id(who))}</b></a></p>${properties_list(cell(a, 0, 3).show(), 500)}</div>")
+    let f = Fields.read(cell(a, 0, 3).show()) ?? Fields {}
+    let trace = if f.text("trace_id").len() > 0 { f.text("trace_id") } else { f.text("$$trace_id") }
+    let see = if trace.len() > 0 { "<a class=\"button quiet\" href=\"/traces/one?id=${encode(trace)}\">See the trace</a>" } else { "" }
+    page(what, "/events", "<div class=\"top\"><h1>${esc(what)}</h1>$see</div><div class=\"stack\"><p>${esc(show_or(cell(a, 0, 1)))} by <a href=\"/person?id=${encode(who)}\"><b>${esc(short_id(who))}</b></a></p>${properties_list(cell(a, 0, 3).show(), 500)}</div>")
 }
 
 priv fn show_or(v: Value) -> str { v.show() }
@@ -735,7 +744,7 @@ const EXAMPLES: [(str, str, str); 6] = [
     ("Newest events", "table", "SELECT timestamp, event, distinct_id, properties.$$current_url\nFROM events\nORDER BY timestamp DESC\nLIMIT 20"),
 ]
 
-priv fn sql_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn sql_page(ask: Ask) -> http.Response needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let q = ask.get("q")
     let kind = ask.get("as")
     if !is_one_of(KINDS, kind) { kind = "" }
@@ -743,7 +752,7 @@ priv fn sql_page(ask: Ask) -> http.Response needs { Store, People, Desk, std.sys
     let first = if q.trim().len() == 0 { EXAMPLES[0].2.clone() } else { q.clone() }
     if q.trim().len() > 0 {
         let t0 = std.perf.now_ns()
-        let r = try bloodstat.ask(q, ask.now)
+        let r = try ask_any(q, ask.now)
         let us = (std.perf.now_ns() - t0) / 1000
         match r {
             .Ok(a) => {
@@ -823,7 +832,7 @@ priv fn draw(a: Answer, kind: str) -> str {
     }
 }
 
-priv fn change_charts(req: http.Request) -> http.Response needs { Desk, std.sys.Clock } {
+priv fn change_charts(req: http.Request) -> http.Response needs { Signals, Desk, std.sys.Clock } {
     let remove = form_value(req, "remove")
     let c = Chart { title: clip(form_value(req, "title"), 100), sql: form_value(req, "sql"), kind: form_value(req, "kind"), made: now_ms(), changed: now_ms() }
     if remove.len() == 0 && c.sql.trim().len() == 0 { return http.Response.status(400) }
@@ -847,17 +856,19 @@ priv fn snippet(token: str, address: str) -> str {
     "<pre id=\"code\"><del>- posthog.init(\"phc_your_posthog_token\", {</del><del>-   api_host: \"https://us.i.posthog.com\",</del><ins>+ posthog.init(\"${esc(token)}\", {</ins><ins>+   api_host: \"${esc(address)}\",</ins>    defaults: \"2025-11-30\",\n  })</pre>"
 }
 
-priv fn welcome(ask: Ask) -> http.Response needs { Store, Desk } {
+priv fn welcome(ask: Ask) -> http.Response needs { Signals, Store, Desk } {
     let token = Desk.read().token
     page("Welcome", "/", "<div class=\"stack\" style=\"max-width:700px\"><h1>Nothing counted yet</h1><p>Change two lines where your app starts PostHog, and open your app. This page fills up by itself.</p>${snippet(token, ask.home)}<p>New to this? <a href=\"/setup\"><b>Set up from the start</b></a></p></div><meta http-equiv=\"refresh\" content=\"4\">")
 }
 
-priv fn setup_page(ask: Ask) -> http.Response needs { Store, Desk } {
+priv fn setup_page(ask: Ask) -> http.Response needs { Signals, Store, Desk } {
     let s = Desk.read()
     let address = ask.home
     let old = ""
     for t in s.old_tokens { old.push("<li><div class=\"row\"><code>${esc(t)}</code><form method=\"post\"><input type=\"hidden\" name=\"forget\" value=\"${esc(t)}\"><button class=\"quiet\" style=\"padding:2px 10px\">Remove</button></form></div></li>") }
-    page("Set up", "/setup", "<div class=\"top\"><h1>Set up</h1></div><ol class=\"steps\"><li><h2>An app that uses PostHog</h2><p>Change two lines. Everything else stays as it is.</p>${snippet(s.token, address)}<p class=\"soft\">On a server, change the token and <code>host</code> in the same way.</p></li><li><h2>An app without it</h2><p>Put this in the head of your pages. The script comes from this server.</p><pre id=\"tag\">&lt;script src=\"${esc(address)}/static/array.js\"&gt;&lt;/script&gt;\n&lt;script&gt;\n  posthog.init(\"${esc(s.token)}\", { api_host: \"${esc(address)}\", defaults: \"2025-11-30\" })\n&lt;/script&gt;</pre><p><button class=\"quiet\" data-copy=\"#tag\">Copy</button></p></li><li><h2>Your coding agent</h2><p>It can ask questions, look into errors and add charts.</p><pre id=\"agent\">claude mcp add --transport http bloodstat ${esc(address)}/mcp --header \"Authorization: Bearer ${esc(s.key)}\"</pre><p><button class=\"quiet\" data-copy=\"#agent\">Copy</button></p></li><li><h2>Keep a token you have</h2><p>If you can't change the token in an app, add the one it has. Then only the address changes.</p><form method=\"post\" class=\"line\"><input name=\"token\" placeholder=\"phc_…\" aria-label=\"Token\" required size=\"44\"><button class=\"quiet\">Add</button></form><ol class=\"rows\">$old</ol></li><li><h2>Recordings</h2><p>${if s.record { "Visits are recorded. What people type is hidden." } else { "Visits aren't recorded." }}</p><form method=\"post\"><button class=\"quiet\" name=\"record\" value=\"${if s.record { "off" } else { "on" }}\">${if s.record { "Stop recording" } else { "Record visits" }}</button></form></li></ol>")
+    let sent = Signals.totals()
+    let servers = if sent.events == 0 { "" } else { " So far ${with_commas(sent.events)} came in, which take ${with_commas((sent.bytes + 999_999) / 1_000_000)} MB." }
+    page("Set up", "/setup", "<div class=\"top\"><h1>Set up</h1></div><ol class=\"steps\"><li><h2>An app that uses PostHog</h2><p>Change two lines. Everything else stays as it is.</p>${snippet(s.token, address)}<p class=\"soft\">On a server, change the token and <code>host</code> in the same way.</p></li><li><h2>An app without it</h2><p>Put this in the head of your pages. The script comes from this server.</p><pre id=\"tag\">&lt;script src=\"${esc(address)}/static/array.js\"&gt;&lt;/script&gt;\n&lt;script&gt;\n  posthog.init(\"${esc(s.token)}\", { api_host: \"${esc(address)}\", defaults: \"2025-11-30\" })\n&lt;/script&gt;</pre><p><button class=\"quiet\" data-copy=\"#tag\">Copy</button></p></li><li><h2>Your servers</h2><p>Anything with OpenTelemetry can send its logs, traces and metrics here.${servers}</p>${otel_settings(ask)}</li><li><h2>Your coding agent</h2><p>It can ask questions, look into errors and add charts.</p><pre id=\"agent\">claude mcp add --transport http bloodstat ${esc(address)}/mcp --header \"Authorization: Bearer ${esc(s.key)}\"</pre><p><button class=\"quiet\" data-copy=\"#agent\">Copy</button></p></li><li><h2>Keep a token you have</h2><p>If you can't change the token in an app, add the one it has. Then only the address changes.</p><form method=\"post\" class=\"line\"><input name=\"token\" placeholder=\"phc_…\" aria-label=\"Token\" required size=\"44\"><button class=\"quiet\">Add</button></form><ol class=\"rows\">$old</ol></li><li><h2>Recordings</h2><p>${if s.record { "Visits are recorded. What people type is hidden." } else { "Visits aren't recorded." }}</p><form method=\"post\"><button class=\"quiet\" name=\"record\" value=\"${if s.record { "off" } else { "on" }}\">${if s.record { "Stop recording" } else { "Record visits" }}</button></form></li></ol>")
 }
 
 priv fn change_setup(req: http.Request) -> http.Response needs { Desk } {

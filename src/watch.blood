@@ -1,0 +1,445 @@
+/// The pages about servers: what they wrote down, how long their work took, and what they measured.
+namespace bloodstat
+
+/// A stretch of time, in minutes: its name, how long one point is, and how many there are.
+const SPANS_OF_TIME: [(str, str, i64, u64); 5] = [("15m", "15 min", 1, 15), ("1h", "1 hour", 2, 30), ("24h", "24 hours", 30, 48), ("7d", "7 days", 180, 56), ("30d", "30 days", 720, 60)]
+const LEVELS: [str; 6] = ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"]
+const LOGS_SHOWN: u64 = 100
+const SPANS_SHOWN: u64 = 1_000
+const LINE_POINTS: u64 = 200_000
+
+/// The window that a page is about. `start` is by the clock on the wall.
+priv struct Window { name: str, from: i64, start: i64, step: i64, points: u64, zone: Zone, now: i64 }
+
+priv fn window_of(ask: Ask, usual: str) -> Window needs { std.sys.Clock } {
+    let name = ask.get("range")
+    if !SPANS_OF_TIME.any({ w => w.0 == name }) { name = usual.clone() }
+    let zone = Zone.of(ask.now - 40 * DAY_MS, ask.now + DAY_MS)
+    let w = Window { name, from: 0, start: 0, step: 60_000, points: 1, zone, now: ask.now }
+    for (id, _, minutes, points) in SPANS_OF_TIME { if id == w.name {
+        w.step = minutes * 60_000
+        w.points = points
+    } }
+    w.start = (floor_div(w.zone.local(ask.now), w.step) - w.points.to_i64() + 1) * w.step
+    w.from = w.zone.utc(w.start)
+    w
+}
+
+/// Starts with a condition on the time, which is what makes a question about a large table fast.
+priv fn Window.sql(w: Window) -> str { "timestamp >= toDateTime(${w.from / 1000})" }
+
+/// The point that a moment by the clock on the wall belongs to.
+priv fn Window.place(w: Window, local: i64) -> Option<u64> {
+    let i = floor_div(local - w.start, w.step)
+    if i >= 0 && i < w.points.to_i64() { .Some(i.to_u64()) } else { .None }
+}
+
+priv fn Window.labels(w: Window) -> (Vec<str>, Vec<(u64, str)>) {
+    let labels: Vec<str> = []
+    let marks: Vec<(u64, str)> = []
+    let every = std.num.max(w.points / 6, 1)
+    for i in 0..w.points {
+        let t = w.start + i.to_i64() * w.step
+        let clock = show_time(t)[11..16].clone()
+        labels.push("${day_name(t)}, $clock")
+        if i % every == every / 2 { marks.push((i, if w.step * w.points.to_i64() > 2 * DAY_MS { day_name(t) } else { clock })) }
+    }
+    (labels, marks)
+}
+
+priv fn window_tabs(path: str, w: Window, rest: str) -> str {
+    let out = "<div class=\"ranges\">"
+    for (id, name, _, _) in SPANS_OF_TIME { out.push("<a href=\"$path?range=$id$rest\"${if id == w.name { " aria-current=\"true\"" } else { "" }}>$name</a>") }
+    "$out</div>"
+}
+
+/// An answer about signals, or an empty one. These are our own questions.
+priv fn signals_table(sql: str, now: i64) -> Answer needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    match try ask_signals(sql, now) {
+        .Ok(a) => a
+        .Err(AskError.Sql(e)) => {
+            let _ = dbg("$sql: ${e.why}")
+            Answer {}
+        }
+        .Err(_) => Answer {}
+    }
+}
+
+/// A number for every point of the window.
+priv fn Window.count(w: Window, how: str, from: str, filter: str) -> Vec<f64> needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let out: Vec<f64> = Vec.filled(w.points, 0.0)
+    let unit = if w.step >= 3_600_000 { "toStartOfHour(timestamp)" } else { "toStartOfMinute(timestamp)" }
+    for row in signals_table("SELECT $unit AS t, $how FROM $from WHERE $filter GROUP BY t LIMIT 100000", w.now).rows {
+        if row[0] is .Time(t) && w.place(t) is .Some(i) { out[i] += row[1].num() ?? 0.0 }
+    }
+    out
+}
+
+/// Conditions from the address of a page, as SQL and as the rest of a link.
+priv struct Wanted { sql: str, link: str = "" }
+
+priv fn Wanted.only(mut a: Wanted, ask: Ask, key: str, sql: str -> str) {
+    let v = ask.get(key).trim().clone()
+    if v.len() == 0 { return }
+    a.sql.push(" AND ${sql(v)}")
+    a.link.push("&$key=${encode(v)}")
+}
+
+/// Text anywhere in a column, where a percent sign is just a percent sign.
+priv fn has_text(column: str, s: str) -> str { "$column ILIKE ${quote("%${s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")}%")}" }
+
+priv fn choice(name: str, label: str, all: str, options: [str], chosen: str) -> str {
+    let out = "<select name=\"$name\" aria-label=\"$label\"><option value=\"\">$all</option>"
+    let known = false
+    for o in options {
+        if o == chosen { known = true }
+        out.push("<option${if o == chosen { " selected" } else { "" }}>${esc(o)}</option>")
+    }
+    if !known && chosen.len() > 0 { out.push("<option selected>${esc(chosen)}</option>") }
+    "$out</select>"
+}
+
+priv fn services_in(table_name: str, w: Window) -> Vec<str> needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    [r[0].show() for r in signals_table("SELECT service, count() AS n FROM $table_name WHERE ${w.sql()} AND service IS NOT NULL GROUP BY service ORDER BY n DESC LIMIT 200", w.now).rows]
+}
+
+/// What to do before there is anything to see.
+priv fn how_to_send(ask: Ask, what: str) -> str needs { Desk } {
+    "<div class=\"stack\" style=\"max-width:720px\"><p>Here you see $what. Anything that speaks OpenTelemetry can send them. Most apps only need these variables:</p>${otel_settings(ask)}<p class=\"soft\">An OpenTelemetry Collector sends here too, with its <code>otlphttp</code> exporter.</p></div>"
+}
+
+priv fn otel_settings(ask: Ask) -> str needs { Desk } {
+    "<pre id=\"otel\">OTEL_SERVICE_NAME=your-app\nOTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf\nOTEL_EXPORTER_OTLP_ENDPOINT=${esc(ask.home)}\nOTEL_EXPORTER_OTLP_HEADERS=\"Authorization=Bearer%20${esc(Desk.read().token)}\"</pre><p><button class=\"quiet\" data-copy=\"#otel\">Copy</button></p>"
+}
+
+/// Whether there is anything of a kind at all, in any time.
+priv fn any_signal(from: str, now: i64) -> bool needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { Signals.totals().events > 0 && signals_table("SELECT timestamp FROM $from LIMIT 1", now).rows.len() > 0 }
+
+priv fn figure(value: str, name: str) -> str { "<div class=\"figure\"><b>$value</b><span>$name</span></div>" }
+
+/// How long something took, from milliseconds.
+pub fn lasted(ms: f64) -> str {
+    if ms < 0.0 { return "0 ms" }
+    if ms < 1.0 { return "${show_num((ms * 1000.0).round())} µs" }
+    if ms < 100.0 { return "${one_decimal(ms)} ms" }
+    took(ms / 1000.0)
+}
+
+/// The severity of a log, red if it is a bad one.
+priv fn level(v: Value) -> str {
+    let s = v.show()
+    if s == "ERROR" || s == "FATAL" { "<b class=\"wrong\">${esc(s)}</b>" } else if s == "WARN" { "<b>${esc(s)}</b>" } else { "<span class=\"soft\">${esc(s)}</span>" }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Logs
+
+const LOG_COLUMNS: str = "timestamp, toUnixTimestamp64Milli(timestamp), uuid, severity, service, body, name, trace_id, span_id"
+
+priv fn log_rows(a: Answer, shown: u64, today: i64) -> str {
+    let out = ""
+    for i in 0..shown {
+        let to = "/log?id=${cell(a, i, 2).show()}&amp;at=${show_num(count_in(a, i, 1))}"
+        let said = if cell(a, i, 5).is_null() { cell(a, i, 6).show() } else { cell(a, i, 5).show() }
+        out.push("<tr data-to=\"$to\"><td class=\"t\"><a href=\"$to\">${when(cell(a, i, 0), today)}</a></td><td>${level(cell(a, i, 3))}</td><td class=\"wide\">${esc(clip(cell(a, i, 4).show(), 60))}</td><td class=\"said\"><code>${esc(clip(said, 400))}</code></td></tr>")
+    }
+    out
+}
+
+priv fn log_list(rows: str) -> str { "<div class=\"scroll\"><table class=\"table logs\"><thead><tr><th>When</th><th>Level</th><th class=\"wide\">Service</th><th>Message</th></tr></thead><tbody>$rows</tbody></table></div>" }
+
+pub fn logs_page(ask: Ask) -> http.Response needs { Signals, Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let w = window_of(ask, "24h")
+    let c = Wanted { sql: w.sql() }
+    c.only(ask, "q", { v => "(${has_text("body", v)} OR trace_id = ${quote(v.ascii_lower_str())})" })
+    c.only(ask, "service", { v => "service = ${quote(v)}" })
+    c.only(ask, "level", { v => if v == "WARN" { "severity IN ('WARN', 'ERROR', 'FATAL')" } else if v == "ERROR" { "severity IN ('ERROR', 'FATAL')" } else { "severity = ${quote(v)}" } })
+    let top = "<div class=\"top\"><h1>Logs</h1>${window_tabs("/logs", w, c.link)}</div>"
+    if !any_signal("logs", ask.now) { return page("Logs", "/logs", "<div class=\"top\"><h1>Logs</h1></div>${how_to_send(ask, "what your servers write down")}") }
+    let form = "<form class=\"line\" style=\"margin-bottom:22px\"><input type=\"hidden\" name=\"range\" value=\"${w.name}\"><input name=\"q\" type=\"search\" value=\"${esc(ask.get("q"))}\" placeholder=\"Words, or the id of a trace\" aria-label=\"Find in logs\" size=\"30\">${choice("service", "Service", "All services", services_in("logs", w), ask.get("service"))}<select name=\"level\" aria-label=\"Level\"><option value=\"\">All levels</option>${std.text.join(["<option value=\"$l\"${if l == ask.get("level") { " selected" } else { "" }}>$l${if l == "WARN" || l == "ERROR" { " and worse" } else { "" }}</option>" for l in LEVELS], "")}</select><button class=\"quiet\">Find</button></form>"
+    let sum = signals_table("SELECT count(), countIf(severity IN ('ERROR', 'FATAL')), countIf(severity = 'WARN'), uniq(service) FROM logs WHERE ${c.sql}", ask.now)
+    let (labels, marks) = w.labels()
+    let line = Series { labels, marks, values: w.count("count()", "logs", c.sql), unit: "lines", open_end: true }
+    // A page goes on after the last line of the one before, because new ones come in all the time.
+    let older = ""
+    let at = ask.get("before").split("_")
+    let ms = std.num.parse_i64(at[0]) ?? 0
+    if at.len() == 2 && ms > 0 && ms < 253_402_300_799_999 { older = " AND timestamp <= '${iso(ms)}' AND (timestamp < '${iso(ms)}' OR uuid < ${quote(at[1])})" }
+    let a = signals_table("SELECT $LOG_COLUMNS FROM logs WHERE ${c.sql}$older ORDER BY timestamp DESC, uuid DESC LIMIT ${LOGS_SHOWN + 1}", ask.now)
+    let shown = std.num.min(a.rows.len(), LOGS_SHOWN)
+    let list = if shown == 0 { "<p class=\"soft\" style=\"margin-top:26px\">No logs like this in this period</p>" } else { "<section style=\"margin-top:30px\">${log_list(log_rows(a, shown, local_now(ask.now)))}</section>" }
+    let next = if a.rows.len() > shown { "<p style=\"margin-top:18px\"><a class=\"button quiet\" href=\"/logs?range=${w.name}${esc(c.link)}&amp;before=${show_num(count_in(a, shown - 1, 1))}_${cell(a, shown - 1, 2).show()}\">Older</a></p>" } else { "" }
+    page("Logs", "/logs", "$top$form<div class=\"figures\">${figure(short(count_in(sum, 0, 0)), "lines")}${figure(short(count_in(sum, 0, 1)), "errors")}${figure(short(count_in(sum, 0, 2)), "warnings")}${figure(pretty(count_in(sum, 0, 3)), if count_in(sum, 0, 3) == 1.0 { "service" } else { "services" })}</div>${pool(line)}$list$next")
+}
+
+/// A moment in an address, in milliseconds, as a condition.
+priv fn at_moment(ask: Ask) -> str {
+    let at = round_off(std.num.parse_f64(ask.get("at")) ?? 0.0, 253_402_300_000_000.0)
+    "timestamp >= toDateTime(${floor_div(at, 1000) - 1}) AND timestamp < toDateTime(${floor_div(at, 1000) + 2})"
+}
+
+pub fn log_page(ask: Ask) -> http.Response needs { Signals, Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let a = signals_table("SELECT timestamp, severity, service, body, trace_id, span_id, properties FROM logs WHERE ${at_moment(ask)} AND uuid = ${quote(ask.get("id"))} LIMIT 1", ask.now)
+    if a.rows.len() == 0 { return with_status(page("Log", "/logs", "<h1>This log isn't here</h1>"), 404) }
+    let f = Fields.read(cell(a, 0, 6).show()) ?? Fields {}
+    f.all.retain({ x => x.0 != "body" && x.0 != "severity" && x.0 != "service" })
+    let trace = cell(a, 0, 4).show()
+    let see = if trace.len() > 0 { "<a class=\"button quiet\" href=\"/traces/one?id=${encode(trace)}&amp;span=${encode(cell(a, 0, 5).show())}\">See the trace</a>" } else { "" }
+    page("Log", "/logs", "<div class=\"top\"><h1>${level(cell(a, 0, 1))} ${esc(cell(a, 0, 2).show())}</h1>$see</div><div class=\"stack\"><p class=\"soft\">${esc(cell(a, 0, 0).show())}</p><pre>${esc(clip(cell(a, 0, 3).show(), 100_000))}</pre>${properties_list(f.json(), 4000)}</div>")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Traces
+
+/// The spans that are a piece of work of their own, and not a step in one.
+const OWN_WORK: str = "(parent_span_id IS NULL OR kind IN ('server', 'consumer'))"
+
+pub fn traces_page(ask: Ask) -> http.Response needs { Signals, Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let w = window_of(ask, "1h")
+    if !any_signal("spans", ask.now) { return page("Traces", "/traces", "<div class=\"top\"><h1>Traces</h1></div>${how_to_send(ask, "how long the work of your servers takes, step by step")}") }
+    let c = Wanted { sql: w.sql() }
+    c.only(ask, "q", { v => "(${has_text("name", v)} OR trace_id = ${quote(v.ascii_lower_str())})" })
+    c.only(ask, "service", { v => "service = ${quote(v)}" })
+    c.only(ask, "failed", { _ => "status = 'error'" })
+    c.only(ask, "slower", { v => "duration_ms >= ${show_num(std.num.parse_f64(v) ?? 0.0)}" })
+    let form = "<form class=\"line\" style=\"margin-bottom:22px\"><input type=\"hidden\" name=\"range\" value=\"${w.name}\"><input name=\"q\" type=\"search\" value=\"${esc(ask.get("q"))}\" placeholder=\"A name, or the id of a trace\" aria-label=\"Find traces\" size=\"28\">${choice("service", "Service", "All services", services_in("spans", w), ask.get("service"))}<label>Slower than <input name=\"slower\" type=\"number\" min=\"0\" step=\"any\" value=\"${esc(ask.get("slower"))}\" style=\"width:92px\"> ms</label><label><input type=\"checkbox\" name=\"failed\" value=\"1\"${if ask.get("failed").len() > 0 { " checked" } else { "" }}> Failed</label><button class=\"quiet\">Find</button></form>"
+    let work = "${c.sql} AND $OWN_WORK"
+    let sum = signals_table("SELECT count(), countIf(status = 'error'), quantile(0.5)(duration_ms), quantile(0.95)(duration_ms) FROM spans WHERE $work", ask.now)
+    let n = count_in(sum, 0, 0)
+    let (labels, marks) = w.labels()
+    let line = Series { labels, marks, values: w.count("count()", "spans", work), unit: "requests", open_end: true }
+    let figures = "<div class=\"figures\">${figure(short(n), "requests")}${figure(percent(count_in(sum, 0, 1), n), "failed")}${if n > 0.0 { "${figure(lasted(count_in(sum, 0, 2)), "usual time")}${figure(lasted(count_in(sum, 0, 3)), "95% are faster")}" } else { "" }}</div>"
+    let ops = signals_table("SELECT service, name, count() AS n, countIf(status = 'error'), quantile(0.5)(duration_ms), quantile(0.95)(duration_ms) FROM spans WHERE $work GROUP BY service, name ORDER BY n DESC LIMIT 15", ask.now)
+    let op_rows = ""
+    for i in 0..ops.rows.len() {
+        let (service, name) = (cell(ops, i, 0).show(), cell(ops, i, 1).show())
+        let to = "/traces?range=${w.name}&amp;service=${encode(service)}&amp;q=${encode(name)}"
+        let bad = count_in(ops, i, 3)
+        op_rows.push("<tr data-to=\"$to\"><td><a href=\"$to\">${esc(clip(name, 120))}</a></td><td class=\"wide soft\">${esc(clip(service, 60))}</td><td class=\"n\">${short(count_in(ops, i, 2))}</td><td class=\"n\">${if bad > 0.0 { "<b class=\"wrong\">${percent(bad, count_in(ops, i, 2))}</b>" } else { "0%" }}</td><td class=\"n wide\">${lasted(count_in(ops, i, 4))}</td><td class=\"n\">${lasted(count_in(ops, i, 5))}</td></tr>")
+    }
+    // A condition is about one span, and the list about all spans of its trace.
+    let which = if c.link.len() == 0 { w.sql() } else { "${w.sql()} AND trace_id IN (SELECT trace_id FROM spans WHERE ${c.sql} GROUP BY trace_id)" }
+    let a = signals_table("SELECT min(timestamp) AS t, trace_id, argMin(name, start_us), argMin(service, start_us), max(duration_ms), count(), countIf(status = 'error'), uniq(service) FROM spans WHERE $which GROUP BY trace_id ORDER BY t DESC LIMIT 100", ask.now)
+    let today = local_now(ask.now)
+    let longest: f64 = 0.0
+    for i in 0..a.rows.len() { longest = std.f64.max(longest, count_in(a, i, 4)) }
+    let rows = ""
+    for i in 0..a.rows.len() {
+        let to = "/traces/one?id=${encode(cell(a, i, 1).show())}"
+        let ms = count_in(a, i, 4)
+        rows.push("<tr data-to=\"$to\"><td class=\"t\"><a href=\"$to\">${when(cell(a, i, 0), today)}</a></td><td>${esc(clip(cell(a, i, 2).show(), 120))}${if count_in(a, i, 6) > 0.0 { " <b class=\"wrong\">failed</b>" } else { "" }}</td><td class=\"wide soft\">${esc(clip(cell(a, i, 3).show(), 60))}${if count_in(a, i, 7) > 1.0 { " +${show_num(count_in(a, i, 7) - 1.0)}" } else { "" }}</td><td class=\"n wide\">${pretty(count_in(a, i, 5))}</td><td class=\"n took\" style=\"--w:${one_decimal(if longest > 0.0 { ms / longest * 100.0 } else { 0.0 })}%\">${lasted(ms)}</td></tr>")
+    }
+    let lists = if a.rows.len() == 0 { "<p class=\"soft\" style=\"margin-top:26px\">No traces like this in this period</p>" } else { "<section style=\"margin-top:34px\"><header><h2>Kinds of work</h2></header><div class=\"scroll\"><table class=\"table\"><thead><tr><th>Name</th><th class=\"wide\">Service</th><th class=\"n\">Times</th><th class=\"n\">Failed</th><th class=\"n wide\">Usual</th><th class=\"n\">95% faster than</th></tr></thead><tbody>$op_rows</tbody></table></div></section><section style=\"margin-top:34px\"><header><h2>Latest</h2></header><div class=\"scroll\"><table class=\"table\"><thead><tr><th>When</th><th>What</th><th class=\"wide\">Service</th><th class=\"n wide\">Steps</th><th class=\"n\">Took</th></tr></thead><tbody>$rows</tbody></table></div></section>" }
+    page("Traces", "/traces", "<div class=\"top\"><h1>Traces</h1>${window_tabs("/traces", w, c.link)}</div>$form$figures${pool(line)}$lists")
+}
+
+/// The steps of a trace in the order of a tree, with how deep each is. A step whose parent isn't here stands at the top.
+pub fn in_order(spans: [(str, str)]) -> Vec<(u64, u64)> {
+    let place: Map<str, u64> = Map.new()
+    for i in 0..spans.len() { place.insert(spans[i].0.clone(), i) }
+    let under: Vec<Vec<u64>> = [[] for _ in 0..spans.len()]
+    let stack: Vec<(u64, u64)> = []
+    for i in 0..spans.len() {
+        let parent = place.get_cloned(spans[i].1)
+        if parent is .Some(p) && p != i { under[p].push(i) } else { stack.push((i, 0)) }
+    }
+    stack.reverse()
+    let out: Vec<(u64, u64)> = []
+    let seen: Vec<bool> = Vec.filled(spans.len(), false)
+    let next: u64 = 0
+    loop {
+        while stack.len() > 0 {
+            let (i, depth) = stack[stack.len() - 1]
+            stack.truncate(stack.len() - 1)
+            if seen[i] { continue }
+            seen[i] = true
+            out.push((i, depth))
+            for k in 0..under[i].len() { stack.push((under[i][under[i].len() - 1 - k], depth + 1)) }
+        }
+        // Steps that are each other's parent have no top. Start with the first of them.
+        while next < spans.len() && seen[next] { next += 1 }
+        if next == spans.len() { return out }
+        stack.push((next, 0))
+    }
+}
+
+pub fn one_trace_page(ask: Ask) -> http.Response needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = ask.get("id").trim().ascii_lower_str()
+    let a = signals_table("SELECT timestamp, span_id, parent_span_id, name, service, kind, start_us, duration_ms, status, status_message, events, properties FROM spans WHERE trace_id = ${quote(id)} ORDER BY start_us, duration_ms DESC LIMIT $SPANS_SHOWN", ask.now)
+    let logs = signals_table("SELECT $LOG_COLUMNS FROM logs WHERE trace_id = ${quote(id)} ORDER BY timestamp, uuid LIMIT 200", ask.now)
+    if a.rows.len() == 0 && logs.rows.len() == 0 { return with_status(page("Trace", "/traces", "<h1>This trace isn't here</h1>"), 404) }
+    let today = local_now(ask.now)
+    let (first, last, bad): (f64, f64, u64) = (std.f64.MAX, 0.0, 0)
+    let services: Vec<str> = []
+    for i in 0..a.rows.len() {
+        first = std.f64.min(first, count_in(a, i, 6))
+        last = std.f64.max(last, count_in(a, i, 6) + count_in(a, i, 7) * 1000.0)
+        if cell(a, i, 8).show() == "error" { bad += 1 }
+        let s = cell(a, i, 4).show()
+        if !services.contains(s) { services.push(s) }
+    }
+    let whole_us = std.f64.max(last - first, 1.0)
+    let steps = ""
+    let order = in_order([(cell(a, i, 1).show(), cell(a, i, 2).show()) for i in 0..a.rows.len()])
+    for (i, depth) in order {
+        let failed = cell(a, i, 8).show() == "error"
+        let f = Fields.read(cell(a, i, 11).show()) ?? Fields {}
+        f.all.retain({ x => !is_one_of(["name", "service", "trace_id", "start_us", "duration_ms", "status", "status_message", "events"], x.0) })
+        let more = ""
+        if failed && !cell(a, i, 9).is_null() { more.push("<p class=\"wrong\">${esc(clip(cell(a, i, 9).show(), 2000))}</p>") }
+        for e in list_of(if cell(a, i, 10).is_null() { "" } else { cell(a, i, 10).show() }) {
+            let what = Fields.read(e) ?? Fields {}
+            let since = ((what.num("at_us") ?? first) - first) / 1000.0
+            let title = "${esc(clip(what.text("name"), 200))}, at ${lasted(since)}"
+            what.all.retain({ x => x.0 != "name" && x.0 != "at_us" })
+            more.push("<div class=\"turn\"><b>$title</b>${properties_list(what.json(), 4000)}</div>")
+        }
+        let open = cell(a, i, 1).show() == ask.get("span") && ask.get("span").len() > 0
+        let service = services.find_index({ s => s == cell(a, i, 4).show() }) ?? 0
+        steps.push("<li><details${if open { " open" } else { "" }}><summary><span class=\"what\" style=\"--d:${std.num.min(depth, 12)}\"><span class=\"${if failed { "wrong" } else { "" }}\">${esc(clip(cell(a, i, 3).show(), 200))}</span> <small>${esc(clip(cell(a, i, 4).show(), 60))}</small></span><span class=\"bar s${service % 5}${if failed { " bad" } else { "" }}\"><i style=\"left:${one_decimal((count_in(a, i, 6) - first) / whole_us * 100.0)}%;width:${one_decimal(count_in(a, i, 7) * 1000.0 / whole_us * 100.0)}%\"></i></span><b>${lasted(count_in(a, i, 7))}</b></summary><div class=\"more\">$more${properties_list(f.json(), 4000)}</div></details></li>")
+    }
+    let title = if order.len() > 0 { cell(a, order[0].0, 3).show() } else { "Trace" }
+    let facts = if a.rows.len() == 0 { "No spans came in for this trace, only logs." } else { "${esc(cell(a, 0, 0).show())}, ${lasted(whole_us / 1000.0)}, ${a.rows.len()} ${if a.rows.len() == 1 { "step" } else { "steps" }}${if a.more { " of more" } else { "" }} in ${services.len()} ${if services.len() == 1 { "service" } else { "services" }}${if bad > 0 { ", <b class=\"wrong\">$bad failed</b>" } else { "" }}" }
+    let written = if logs.rows.len() > 0 { "<section style=\"margin-top:34px\"><header><h2>What was written down</h2></header>${log_list(log_rows(logs, logs.rows.len(), today))}</section>" } else { "" }
+    // An app that puts the id of its trace in an event shows who was waiting for this.
+    let e = table("SELECT timestamp, toUnixTimestamp(timestamp), uuid, event, distinct_id FROM events WHERE properties.trace_id = ${quote(id)} OR properties.$$trace_id = ${quote(id)} ORDER BY timestamp DESC LIMIT 50", ask.now)
+    let people = ""
+    for i in 0..e.rows.len() {
+        let to = "/event?id=${cell(e, i, 2).show()}&amp;at=${show_num(count_in(e, i, 1))}"
+        people.push("<tr data-to=\"$to\"><td class=\"t\"><a href=\"$to\">${when(cell(e, i, 0), today)}</a></td><td>${esc(event_name(cell(e, i, 3).show()))}</td><td>${esc(short_id(cell(e, i, 4).show()))}</td></tr>")
+    }
+    if people.len() > 0 { people = "<section style=\"margin-top:34px\"><header><h2>Who it was for</h2></header><div class=\"scroll\"><table class=\"table\"><thead><tr><th>When</th><th>What</th><th>Who</th></tr></thead><tbody>$people</tbody></table></div></section>" }
+    page(title, "/traces", "<div class=\"top\"><h1>${esc(clip(title, 200))}</h1></div><p style=\"margin-bottom:24px\">$facts</p><ol class=\"steps-in-time\">$steps</ol>$written$people")
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Metrics
+
+/// A reading of a counter or a histogram: when, by the clock on the wall, when the one before it was, which line it is on, its
+/// group, and its numbers.
+pub struct Measure { pub since: i64, pub at: i64, pub series: str, pub group: str, pub value: f64, pub count: f64 }
+
+/// How much was added between each reading and the one before it on the same line. A counter that starts again from
+/// zero has added all that it shows. `readings` are in the order of time.
+pub fn grown(readings: [Measure]) -> Vec<Measure> {
+    let last: Map<str, (i64, f64, f64)> = Map.new()
+    let out: Vec<Measure> = []
+    for r in readings {
+        if last.get_cloned(r.series) is .Some((since, value, count)) {
+            let again = r.value < value || r.count < count
+            out.push(Measure { since, at: r.at, series: r.series.clone(), group: r.group.clone(), value: if again { r.value } else { r.value - value }, count: if again { r.count } else { r.count - count } })
+        }
+        last.insert(r.series.clone(), (r.at, r.value, r.count))
+    }
+    out
+}
+
+/// The lines of a metric, the largest first, and what their numbers are.
+priv struct MetricLines { lines: Vec<(str, Vec<f64>)> = [], unit: str, cut: bool = false }
+
+priv fn draw_metric(w: Window, name: str, by: str, filter: str, kind: str, unit: str, kept: str) -> MetricLines needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let group = if by.len() > 0 { "toString(properties[${quote(by)}])" } else { "''" }
+    // What a counter added by its first reading here, only the reading before it can tell.
+    let sums_up = kind == "counter" || kind == "histogram" || kind == "summary"
+    let what = "timestamp >= toDateTime(${(if sums_up { w.from - w.step } else { w.from }) / 1000}) AND name = ${quote(name)}$filter"
+    let sums: Map<str, Vec<f64>> = Map.new()
+    let counts: Map<str, Vec<f64>> = Map.new()
+    let d = MetricLines { unit: unit.clone() }
+    let spread = kind == "histogram" || kind == "summary"
+    let a = if spread || kind == "counter" {
+        signals_table("SELECT timestamp, series, $group, ${if spread { "sum, count" } else { "value, 1" }} FROM metrics WHERE $what ORDER BY timestamp DESC LIMIT $LINE_POINTS", w.now)
+    } else {
+        signals_table("SELECT ${if w.step >= 3_600_000 { "toStartOfHour(timestamp)" } else { "toStartOfMinute(timestamp)" }} AS t, '', $group AS g, sum(value), count() FROM metrics WHERE $what GROUP BY t, g LIMIT $LINE_POINTS", w.now)
+    }
+    d.cut = a.more
+    let all: Vec<Measure> = []
+    for i in 0..a.rows.len() {
+        let r = a.rows[a.rows.len() - 1 - i]
+        if r[0] is .Time(at) { all.push(Measure { since: at, at, series: r[1].show(), group: if r[2].show().len() == 0 && by.len() > 0 { "(none)" } else { r[2].show() }, value: r[3].num() ?? 0.0, count: if kind == "counter" { 0.0 } else { r[4].num() ?? 0.0 } }) }
+    }
+    if (spread || kind == "counter") && kept != "delta" { all = grown(all) }
+    for r in all {
+        // What was added is spread over the time since the reading before.
+        let to = floor_div(r.at - w.start, w.step)
+        let from = std.num.max(floor_div(r.since - w.start, w.step), 0)
+        if to < 0 || from >= w.points.to_i64() { continue }
+        if !sums.contains(r.group) {
+            sums.insert(r.group.clone(), Vec.filled(w.points, 0.0))
+            counts.insert(r.group.clone(), Vec.filled(w.points, 0.0))
+        }
+        let s = sums.get_cloned(r.group) ?? []
+        let n = counts.get_cloned(r.group) ?? []
+        for i in from..std.num.min(to, w.points.to_i64() - 1) + 1 {
+            let begins = w.start + i * w.step
+            let part = if r.at > r.since { (std.num.min(r.at, begins + w.step) - std.num.max(r.since, begins)).to_f64() / (r.at - r.since).to_f64() } else { 1.0 }
+            s[i.to_u64()] += r.value * part
+            n[i.to_u64()] += r.count * part
+        }
+        sums.insert(r.group.clone(), move s)
+        counts.insert(r.group.clone(), move n)
+    }
+    let size: Vec<(str, f64)> = []
+    for (g, s) in move sums.into_entries() {
+        let n = counts.get_cloned(g) ?? []
+        let values: Vec<f64> = []
+        let end: u64 = 0
+        for i in 0..w.points { if n[i] > 0.0 { end = i } }
+        for i in 0..w.points {
+            values.push(if kind == "counter" {
+                let passed = std.num.min(w.step, w.zone.local(w.now) - w.start - i.to_i64() * w.step)
+                s[i] / (std.num.max(passed, 1).to_f64() / 1000.0)
+            } else if n[i] > 0.0 { s[i] / n[i] } else if i > 0 && (i < end || i == w.points - 1 && end + 1 == i) {
+                // Between two readings it was not zero, only nobody looked.
+                values[i - 1]
+            } else { 0.0 })
+        }
+        let total: f64 = 0.0
+        for v in values { total += v }
+        size.push((g.clone(), total))
+        d.lines.push((if g.len() == 0 { name.clone() } else { g.clone() }, values))
+    }
+    let order: Vec<u64> = [i for i in 0..d.lines.len()]
+    order.sort_by { x, y => if size[x].1 > size[y].1 { .Less } else if size[x].1 < size[y].1 { .Greater } else { size[x].0.cmp(size[y].0) } }
+    d.lines = [d.lines[i].clone() for i in order]
+    if kind == "counter" { d.unit = if unit.len() == 0 || unit == "1" { "per second" } else { "${unit.replace("{", "").replace("}", "")} per second" } } else if unit == "1" { d.unit = "" }
+    d
+}
+
+pub fn metrics_page(ask: Ask) -> http.Response needs { Signals, Store, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let w = window_of(ask, "24h")
+    if !any_signal("metrics", ask.now) { return page("Metrics", "/metrics", "<div class=\"top\"><h1>Metrics</h1></div>${how_to_send(ask, "what your servers measure")}") }
+    let names = signals_table("SELECT name, any(type), any(unit), any(temporality), count() FROM metrics WHERE ${w.sql()} GROUP BY name ORDER BY name LIMIT 1000", ask.now)
+    let chosen = ask.get("name")
+    if chosen.len() == 0 && names.rows.len() > 0 { chosen = cell(names, 0, 0).show() }
+    let c = Wanted { sql: "" }
+    c.only(ask, "service", { v => "service = ${quote(v)}" })
+    let by = ask.get("by")
+    let rest = "&name=${encode(chosen)}${c.link}${if by.len() > 0 { "&by=${encode(by)}" } else { "" }}"
+    let side = "<ol class=\"rows\">"
+    let (kind, unit, kept) = ("", "", "")
+    for i in 0..names.rows.len() {
+        let n = cell(names, i, 0).show()
+        if n == chosen {
+            kind = cell(names, i, 1).show()
+            unit = cell(names, i, 2).show()
+            kept = cell(names, i, 3).show()
+        }
+        side.push("<li><a href=\"/metrics?range=${w.name}&amp;name=${encode(n)}\" title=\"${esc(n)}\"${if n == chosen { " aria-current=\"true\"" } else { "" }}><span>${if n == chosen { "<b>${esc(n)}</b>" } else { esc(n) }}</span></a></li>")
+    }
+    side.push("</ol>")
+    let top = "<div class=\"top\"><h1>${if chosen.len() > 0 { esc(chosen) } else { "Metrics" }}</h1>${window_tabs("/metrics", w, rest)}</div>"
+    if kind.len() == 0 { return page("Metrics", "/metrics", "$top<div class=\"split\"><div>$side</div><p class=\"soft\">Nothing measured in this period</p></div>") }
+    // The last point of a counter says something only once it is long enough for more than one reading.
+    if kind == "counter" && w.zone.local(w.now) - w.start - (w.points - 1).to_i64() * w.step < std.num.max(w.step / 4, 300_000) { w.points -= 1 }
+    let d = draw_metric(w, chosen, by, c.sql, kind, unit, kept)
+    // What a point can be split by: everything that came with the newest one.
+    let newest = signals_table("SELECT properties FROM metrics WHERE ${w.sql()} AND name = ${quote(chosen)} LIMIT 1", ask.now)
+    let parts: Vec<str> = ["service"]
+    for (k, _) in (Fields.read(cell(newest, 0, 0).show()) ?? Fields {}).all { if !is_one_of(["service", "name", "type", "unit", "temporality", "value", "count", "sum", "min", "max", "buckets", "quantiles", "series", "scope"], k) { parts.push(k.clone()) } }
+    let form = "<form class=\"line\" style=\"margin-bottom:22px\"><input type=\"hidden\" name=\"range\" value=\"${w.name}\"><input type=\"hidden\" name=\"name\" value=\"${esc(chosen)}\">${choice("service", "Service", "All services", services_in("metrics", w), ask.get("service"))}${choice("by", "Split by", "One line", parts, by)}<button class=\"quiet\">Show</button></form>"
+    let how = match kind { "counter" => "How fast it grows", "histogram" | "summary" => "The average", _ => "The average of what was measured" }
+    let (labels, marks) = w.labels()
+    let chart = if d.lines.len() == 0 { "<p class=\"soft\">${if kind == "counter" || kind == "histogram" { "One more reading is needed to see how it changes" } else { "Nothing measured in this period" }}</p>" } else if d.lines.len() == 1 { line_chart(Series { labels, marks, values: d.lines[0].1.clone(), unit: d.unit.clone() }) } else { many_lines(d.lines, labels, marks) }
+    let sql = "SELECT timestamp, service, ${if kind == "histogram" || kind == "summary" { "count, sum" } else { "value" }} FROM metrics WHERE name = ${quote(chosen)} ORDER BY timestamp DESC LIMIT 100"
+    page("Metrics", "/metrics", "$top<div class=\"split\"><div class=\"metric-names\">$side</div><div>$form<section><header><h2>$how${if d.unit.len() > 0 { ", ${esc(d.unit)}" } else { "" }}</h2><a href=\"/sql?q=${encode(sql)}\">SQL</a></header>$chart</section>${if d.cut { "<p class=\"soft\" style=\"margin-top:14px\">There are too many readings to show all of this period. The oldest are left out.</p>" } else { "" }}</div></div>")
+}

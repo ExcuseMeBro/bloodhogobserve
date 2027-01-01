@@ -1,0 +1,105 @@
+/// The servers behind the made-up shop: a day of their traces, logs and metrics, as OpenTelemetry sends them.
+namespace bloodstat
+
+const DEMO_TRACES: u64 = 3_000
+
+/// What the shop's servers are asked for: name, what it asks the database, how often, and the usual time in microseconds.
+const DEMO_WORK: [(str, str, u64, u64); 5] = [
+    ("GET /api/products", "SELECT products", 52, 18_000),
+    ("GET /api/basket", "SELECT basket_items", 24, 9_000),
+    ("POST /api/basket", "INSERT basket_items", 14, 14_000),
+    ("POST /api/checkout", "INSERT orders", 7, 62_000),
+    ("GET /api/search", "SELECT products", 3, 140_000),
+]
+
+priv fn hex_of(mut d: Dice, bytes: u64) -> str {
+    let out = ""
+    while out.len() < bytes * 2 {
+        let x = d.roll()
+        for i in 0..16u64 { out.push("0123456789abcdef"[((x >> (i * 4)) & 15)..((x >> (i * 4)) & 15) + 1]) }
+    }
+    out
+}
+
+priv fn demo_text(key: str, v: str) -> str { "{\"key\":${js(key)},\"value\":{\"stringValue\":${js(v)}}}" }
+
+/// Records of one service, as a request to this server.
+priv fn demo_request(kind: Signal, service: str, records: str) -> str {
+    let (outer, scope_name, list) = match kind { .Logs => ("resourceLogs", "scopeLogs", "logRecords"), .Spans => ("resourceSpans", "scopeSpans", "spans"), .Metrics => ("resourceMetrics", "scopeMetrics", "metrics") }
+    "{\"$outer\":[{\"resource\":{\"attributes\":[${demo_text("service.name", service)},${demo_text("host.name", "castle-1")}]},\"$scope_name\":[{\"$list\":[$records]}]}]}"
+}
+
+priv fn demo_send(kind: Signal, service: str, records: str, end: i64) needs { Signals } {
+    let .Some(r) = read_otlp(demo_request(kind, service, records), kind, end) else { return }
+    for b in r.batches { let _: Option<Added> = try Signals.add(b, end) }
+}
+
+priv struct DemoSpan { trace: str, id: str, parent: str = "", name: str, kind: u64 = 1, start_us: i64, took_us: u64, more: str = "", wrong: str = "" }
+
+priv fn DemoSpan.json(s: DemoSpan) -> str {
+    let status = if s.wrong.len() > 0 { ",\"status\":{\"code\":2,\"message\":${js(s.wrong)}},\"events\":[{\"name\":\"exception\",\"timeUnixNano\":\"${(s.start_us + s.took_us.to_i64()) * 1000}\",\"attributes\":[${demo_text("exception.type", "PaymentDeclined")},${demo_text("exception.message", s.wrong)}]}]" } else { "" }
+    "{\"traceId\":\"${s.trace}\",\"spanId\":\"${s.id}\",\"parentSpanId\":\"${s.parent}\",\"name\":${js(s.name)},\"kind\":${s.kind},\"startTimeUnixNano\":\"${s.start_us * 1000}\",\"endTimeUnixNano\":\"${(s.start_us + s.took_us.to_i64()) * 1000}\",\"attributes\":[${s.more}]$status}"
+}
+
+priv fn demo_log(at_us: i64, number: u64, text: str, trace: str, span: str) -> str { "{\"timeUnixNano\":\"${at_us * 1000}\",\"severityNumber\":$number,\"body\":{\"stringValue\":${js(text)}},\"traceId\":\"$trace\",\"spanId\":\"$span\"}" }
+
+/// A day of work, in which the payments go wrong for a while.
+pub fn make_servers(end: i64) needs { Signals, Visitors } {
+    let d = Dice { x: 1897 }
+    let day = DAY_MS.to_u64()
+    let trouble = end - 5 * 3_600_000
+    let (web, pay, web_logs, pay_logs, lost): (Vec<str>, Vec<str>, Vec<str>, Vec<str>, Vec<str>) = ([], [], [], [], [])
+    for n in 0..DEMO_TRACES {
+        // Quiet at the start of the day that ends now, and busier after it.
+        let at = end - 2_000 - std.num.min(d.below(day), d.below(day * 3 / 2)).to_i64()
+        let (name, query, _, usual) = DEMO_WORK[d.pick([w.2 for w in DEMO_WORK])]
+        let (trace, top, db) = (hex_of(mut d, 16), hex_of(mut d, 8), hex_of(mut d, 8))
+        let slow = if d.chance(30) { 6 } else { 1 }
+        let took_us = (usual / 2 + d.below(usual)) * slow
+        let start = at * 1000
+        let asks = took_us * 6 / 10
+        let whole_took = took_us
+        let wrong = ""
+        if name == "POST /api/checkout" {
+            let (call, work) = (hex_of(mut d, 8), hex_of(mut d, 8))
+            let paying = 90_000 + d.below(160_000)
+            if d.chance(if at > trouble && at < trouble + 3_600_000 { 550 } else { 25 }) { wrong = "The bank of Transylvania said no" }
+            whole_took += paying + 4_000
+            web.push(DemoSpan { trace: trace.clone(), id: call.clone(), parent: top.clone(), name: "POST payments/charge", kind: 3, start_us: start + took_us.to_i64(), took_us: paying + 3_000, wrong: wrong.clone() }.json())
+            pay.push(DemoSpan { trace: trace.clone(), id: work.clone(), parent: call.clone(), name: "charge", kind: 2, start_us: start + took_us.to_i64() + 1_200, took_us: paying, wrong: wrong.clone(), more: demo_text("payment.method", if d.chance(600) { "card" } else { "gold" }) }.json())
+            pay_logs.push(demo_log(start + took_us.to_i64() + 1_200 + paying.to_i64(), if wrong.len() > 0 { 17 } else { 9 }, if wrong.len() > 0 { "Charge failed: $wrong" } else { "Charged ${18 + d.below(160)} EUR" }, trace, work))
+            if wrong.len() > 0 { lost.push("{\"uuid\":\"${uuid_of(trace)}\",\"event\":\"checkout failed\",\"distinct_id\":\"guest-$n\",\"timestamp\":\"${iso(at)}\",\"properties\":{\"$$pathname\":\"/checkout\",\"trace_id\":\"$trace\"}}") }
+        }
+        web.push(DemoSpan { trace: trace.clone(), id: db.clone(), parent: top.clone(), name: query.clone(), kind: 3, start_us: start + (took_us / 10).to_i64(), took_us: asks, more: demo_text("db.system.name", "postgresql") }.json())
+        let code: u64 = if wrong.len() > 0 { 502 } else { 200 }
+        web.push(DemoSpan { trace: trace.clone(), id: top.clone(), name: name.clone(), kind: 2, start_us: start, took_us: whole_took, wrong: wrong.clone(), more: "${demo_text("http.route", name.split(" ")[1])},{\"key\":\"http.response.status_code\",\"value\":{\"intValue\":\"$code\"}}" }.json())
+        if slow > 1 { web_logs.push(demo_log(start + asks.to_i64(), 13, "Slow query: $query took ${asks / 1000} ms", trace, db)) }
+        web_logs.push(demo_log(start + whole_took.to_i64(), if code == 200 { 9 } else { 17 }, "$name $code in ${whole_took / 1000} ms", trace, top))
+    }
+    demo_send(.Spans, "shop-api", std.text.join(web, ","), end)
+    demo_send(.Spans, "payments", std.text.join(pay, ","), end)
+    demo_send(.Logs, "shop-api", std.text.join(web_logs, ","), end)
+    demo_send(.Logs, "payments", std.text.join(pay_logs, ","), end)
+    if lost.len() > 0 { Visitors.send(std.bytes.of_str("{\"api_key\":\"phc_demo\",\"historical_migration\":true,\"batch\":[${std.text.join(lost, ",")}]}")) }
+    for (service, busy, memory) in [("shop-api", 40u64, 310_000_000u64), ("payments", 6, 120_000_000)] {
+        let (asked, times, spent): (Vec<str>, Vec<str>, Vec<str>) = ([], [], [])
+        let (total, took_ms): (u64, u64) = (0, 0)
+        let begun = end - DAY_MS
+        for i in 0..1440u64 {
+            let at = "${(begun + i.to_i64() * 60_000) * 1_000_000}"
+            // The server starts again once, and its counters with it.
+            if i == 900 {
+                total = 0
+                took_ms = 0
+            }
+            let more = busy * (20 + i / 48) / 2 + d.below(busy * 6)
+            total += more
+            took_ms += more * (24 + d.below(14))
+            asked.push("{\"timeUnixNano\":\"$at\",\"asInt\":\"$total\"}")
+            times.push("{\"timeUnixNano\":\"$at\",\"count\":\"$total\",\"sum\":$took_ms,\"bucketCounts\":[\"$total\",\"0\"],\"explicitBounds\":[1000]}")
+            let filled = i % 900
+            spent.push("{\"timeUnixNano\":\"$at\",\"asInt\":\"${memory + filled * 90_000 + d.below(memory / 20)}\"}")
+        }
+        demo_send(.Metrics, service, "{\"name\":\"http.server.requests\",\"unit\":\"{request}\",\"sum\":{\"isMonotonic\":true,\"aggregationTemporality\":2,\"dataPoints\":[${std.text.join(asked, ",")}]}},{\"name\":\"http.server.request.duration\",\"unit\":\"ms\",\"histogram\":{\"aggregationTemporality\":2,\"dataPoints\":[${std.text.join(times, ",")}]}},{\"name\":\"process.memory.usage\",\"unit\":\"By\",\"gauge\":{\"dataPoints\":[${std.text.join(spent, ",")}]}}", end)
+    }
+}

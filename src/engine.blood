@@ -64,7 +64,7 @@ pub fn answer(q: Query, now: i64) -> Answer needs { Store, People, Desk, std.sys
             answer_rows(q, table, now)?
         }
         .Table(name) => {
-            let view_sql = table_sql(name) ?? fail AskError.Sql(SqlError { why: "I don't know the table $name. There are events, sessions and persons." })
+            let view_sql = table_sql(name) ?? fail AskError.Sql(SqlError { why: "I don't know the table $name. There are events, sessions, persons, logs, spans and metrics." })
             let inner = parse_sql(view_sql) catch { e => fail AskError.Sql(e) }
             // The properties of people are columns of that table as well.
             if name.ascii_lower_str() == "persons" {

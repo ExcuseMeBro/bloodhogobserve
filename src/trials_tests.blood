@@ -3,7 +3,7 @@ namespace bloodstat
 priv fn sent(token: str, name: str, who: str, more: str) -> str { "{\"api_key\":\"$token\",\"event\":${js(name)},\"distinct_id\":\"$who\",\"properties\":{$more}}" }
 
 test "flags, cohorts, experiments and surveys over the API" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -94,7 +94,7 @@ test "flags, cohorts, experiments and surveys over the API" {
 }
 
 test "forms make the same things, and what people type stays text" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = signed_in(s.key)

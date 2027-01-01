@@ -1,0 +1,592 @@
+/// Reads what OpenTelemetry sends: logs, spans and metrics, as protobuf or as JSON. Every record becomes a row for the
+/// same kind of table that events are in, and every attribute a property of it.
+namespace bloodstat
+
+@derive(Copy, Eq)
+pub enum Signal { Logs, Spans, Metrics }
+
+/// What a row of each kind is called in the table.
+pub const LOG_ROW: str = "$$log"
+pub const SPAN_ROW: str = "$$span"
+pub const METRIC_ROW: str = "$$metric"
+
+/// RowList that go in the table at once, and about how many bytes.
+const BATCH_ROWS: u64 = 5_000
+const BATCH_BYTES: u64 = 8_000_000
+/// Values inside values are followed this deep.
+const DEEPEST: u64 = 8
+/// The most attributes of one record. OpenTelemetry's own limit is 128.
+const MOST_ATTRIBUTES: u64 = 500
+
+// ---------------------------------------------------------------------------------------------------------
+// Protobuf
+
+/// The messages of OTLP, as far as something in them is kept.
+@derive(Copy, Eq)
+priv enum WireShape {
+    Logs, Spans, Metrics, ResourceLogs, ResourceSpans, ResourceMetrics, ScopeLogs, ScopeSpans, ScopeMetrics, Resource, Scope, KeyValue, Any, Array, KvList,
+    Log, Span, Event, Link, Status, Metric, Gauge, Sum, Histogram, Exponential, Summary, Number, HistogramPoint, ExponentialPoint, SummaryPoint, Buckets, Quantile
+}
+
+/// How a field is written.
+@derive(Copy, Eq)
+priv enum WireForm { Text, Hex, Base64, Bool, Varint, Int64, Zigzag, Fixed64, Signed64, Double, ManyVarint, ManyFixed64, ManyDouble, One, Many }
+
+priv struct WireField { name: str, form: WireForm, shape: WireShape = .Any }
+
+priv fn plain_field(name: str, form: WireForm) -> Option<WireField> { .Some(WireField { name: name.clone(), form }) }
+priv fn holds(name: str, shape: WireShape) -> Option<WireField> { .Some(WireField { name: name.clone(), form: .One, shape }) }
+priv fn lists(name: str, shape: WireShape) -> Option<WireField> { .Some(WireField { name: name.clone(), form: .Many, shape }) }
+
+/// The name of a field in OTLP's JSON, by its number in protobuf.
+priv fn field_of(shape: WireShape, n: u32) -> Option<WireField> {
+    match shape {
+        .Logs => match n { 1 => lists("resourceLogs", .ResourceLogs), _ => .None }
+        .Spans => match n { 1 => lists("resourceSpans", .ResourceSpans), _ => .None }
+        .Metrics => match n { 1 => lists("resourceMetrics", .ResourceMetrics), _ => .None }
+        .ResourceLogs => match n { 1 => holds("resource", .Resource), 2 => lists("scopeLogs", .ScopeLogs), _ => .None }
+        .ResourceSpans => match n { 1 => holds("resource", .Resource), 2 => lists("scopeSpans", .ScopeSpans), _ => .None }
+        .ResourceMetrics => match n { 1 => holds("resource", .Resource), 2 => lists("scopeMetrics", .ScopeMetrics), _ => .None }
+        .ScopeLogs => match n { 1 => holds("scope", .Scope), 2 => lists("logRecords", .Log), _ => .None }
+        .ScopeSpans => match n { 1 => holds("scope", .Scope), 2 => lists("spans", .Span), _ => .None }
+        .ScopeMetrics => match n { 1 => holds("scope", .Scope), 2 => lists("metrics", .Metric), _ => .None }
+        .Resource => match n { 1 => lists("attributes", .KeyValue), _ => .None }
+        .Scope => match n { 1 => plain_field("name", .Text), _ => .None }
+        .KeyValue => match n { 1 => plain_field("key", .Text), 2 => holds("value", .Any), _ => .None }
+        .Any => match n {
+            1 => plain_field("stringValue", .Text)
+            2 => plain_field("boolValue", .Bool)
+            3 => plain_field("intValue", .Int64)
+            4 => plain_field("doubleValue", .Double)
+            5 => holds("arrayValue", .Array)
+            6 => holds("kvlistValue", .KvList)
+            7 => plain_field("bytesValue", .Base64)
+            _ => .None
+        }
+        .Array => match n { 1 => lists("values", .Any), _ => .None }
+        .KvList => match n { 1 => lists("values", .KeyValue), _ => .None }
+        .Log => match n {
+            1 => plain_field("timeUnixNano", .Fixed64)
+            2 => plain_field("severityNumber", .Varint)
+            3 => plain_field("severityText", .Text)
+            5 => holds("body", .Any)
+            6 => lists("attributes", .KeyValue)
+            9 => plain_field("traceId", .Hex)
+            10 => plain_field("spanId", .Hex)
+            11 => plain_field("observedTimeUnixNano", .Fixed64)
+            12 => plain_field("eventName", .Text)
+            _ => .None
+        }
+        .Span => match n {
+            1 => plain_field("traceId", .Hex)
+            2 => plain_field("spanId", .Hex)
+            4 => plain_field("parentSpanId", .Hex)
+            5 => plain_field("name", .Text)
+            6 => plain_field("kind", .Varint)
+            7 => plain_field("startTimeUnixNano", .Fixed64)
+            8 => plain_field("endTimeUnixNano", .Fixed64)
+            9 => lists("attributes", .KeyValue)
+            11 => lists("events", .Event)
+            13 => lists("links", .Link)
+            15 => holds("status", .Status)
+            _ => .None
+        }
+        .Event => match n { 1 => plain_field("timeUnixNano", .Fixed64), 2 => plain_field("name", .Text), 3 => lists("attributes", .KeyValue), _ => .None }
+        .Link => match n { 1 => plain_field("traceId", .Hex), 2 => plain_field("spanId", .Hex), _ => .None }
+        .Status => match n { 2 => plain_field("message", .Text), 3 => plain_field("code", .Varint), _ => .None }
+        .Metric => match n {
+            1 => plain_field("name", .Text)
+            3 => plain_field("unit", .Text)
+            5 => holds("gauge", .Gauge)
+            7 => holds("sum", .Sum)
+            9 => holds("histogram", .Histogram)
+            10 => holds("exponentialHistogram", .Exponential)
+            11 => holds("summary", .Summary)
+            _ => .None
+        }
+        .Gauge => match n { 1 => lists("dataPoints", .Number), _ => .None }
+        .Sum => match n { 1 => lists("dataPoints", .Number), 2 => plain_field("aggregationTemporality", .Varint), 3 => plain_field("isMonotonic", .Bool), _ => .None }
+        .Histogram => match n { 1 => lists("dataPoints", .HistogramPoint), 2 => plain_field("aggregationTemporality", .Varint), _ => .None }
+        .Exponential => match n { 1 => lists("dataPoints", .ExponentialPoint), 2 => plain_field("aggregationTemporality", .Varint), _ => .None }
+        .Summary => match n { 1 => lists("dataPoints", .SummaryPoint), _ => .None }
+        .Number => match n { 3 => plain_field("timeUnixNano", .Fixed64), 4 => plain_field("asDouble", .Double), 6 => plain_field("asInt", .Signed64), 7 => lists("attributes", .KeyValue), _ => .None }
+        .HistogramPoint => match n {
+            3 => plain_field("timeUnixNano", .Fixed64)
+            4 => plain_field("count", .Fixed64)
+            5 => plain_field("sum", .Double)
+            6 => plain_field("bucketCounts", .ManyFixed64)
+            7 => plain_field("explicitBounds", .ManyDouble)
+            9 => lists("attributes", .KeyValue)
+            11 => plain_field("min", .Double)
+            12 => plain_field("max", .Double)
+            _ => .None
+        }
+        .ExponentialPoint => match n {
+            1 => lists("attributes", .KeyValue)
+            3 => plain_field("timeUnixNano", .Fixed64)
+            4 => plain_field("count", .Fixed64)
+            5 => plain_field("sum", .Double)
+            6 => plain_field("scale", .Zigzag)
+            7 => plain_field("zeroCount", .Fixed64)
+            8 => holds("positive", .Buckets)
+            9 => holds("negative", .Buckets)
+            12 => plain_field("min", .Double)
+            13 => plain_field("max", .Double)
+            _ => .None
+        }
+        .SummaryPoint => match n { 3 => plain_field("timeUnixNano", .Fixed64), 4 => plain_field("count", .Fixed64), 5 => plain_field("sum", .Double), 6 => lists("quantileValues", .Quantile), 7 => lists("attributes", .KeyValue), _ => .None }
+        .Buckets => match n { 1 => plain_field("offset", .Zigzag), 2 => plain_field("bucketCounts", .ManyVarint), _ => .None }
+        .Quantile => match n { 1 => plain_field("quantile", .Double), 2 => plain_field("value", .Double), _ => .None }
+    }
+}
+
+/// JSON has no word for infinity. OTLP writes it as text.
+priv fn double_json(x: f64) -> str { if x.is_nan() { "\"NaN\"" } else if x.is_infinite() { if x > 0.0 { "\"Infinity\"" } else { "\"-Infinity\"" } } else { show_num(x) } }
+
+/// The same message in OTLP's JSON, so that there is only one place that knows what it means.
+priv fn message_json(data: [u8], move from: proto.Reader, shape: WireShape, mut out: str) fails { proto.Error } {
+    let r = from
+    // The name of each field, whether it is a list, and what it holds.
+    let fields: Vec<(str, bool, str)> = []
+    while r.next(data)? is .Some(f) {
+        let .Some(k) = field_of(shape, f.number()) else { continue }
+        let v = ""
+        match k.form {
+            .Text => v = std.json.encode(std.text.from_utf8_lossy(r.bytes_view(data, f)?))
+            .Hex => v = "\"${std.enc.hex_str(r.bytes_view(data, f)?)}\""
+            .Base64 => v = "\"${std.enc.base64_str(r.bytes_view(data, f)?, .Standard)}\""
+            .Bool => v = if r.bool(data, f)? { "true" } else { "false" }
+            .Varint => v = "${r.uint64(data, f)?}"
+            .Int64 => v = "\"${r.int64(data, f)?}\""
+            .Zigzag => v = "${r.sint32(data, f)?}"
+            .Fixed64 => v = "\"${r.fixed64(data, f)?}\""
+            .Signed64 => v = "\"${r.sfixed64(data, f)?}\""
+            .Double => v = double_json(r.double(data, f)?)
+            .ManyVarint => {
+                let xs: Vec<u64> = []
+                r.read_repeated_uint64(data, f, mut xs)?
+                v = std.text.join(["\"$x\"" for x in xs], ",")
+            }
+            .ManyFixed64 => {
+                let xs: Vec<u64> = []
+                r.read_repeated_fixed64(data, f, mut xs)?
+                v = std.text.join(["\"$x\"" for x in xs], ",")
+            }
+            .ManyDouble => {
+                let xs: Vec<f64> = []
+                r.read_repeated_double(data, f, mut xs)?
+                v = std.text.join([double_json(x) for x in xs], ",")
+            }
+            .One | .Many => message_json(data, r.child(data, f)?, k.shape, mut v)?
+        }
+        let list = k.form == .Many || k.form == .ManyVarint || k.form == .ManyFixed64 || k.form == .ManyDouble
+        let at = fields.len()
+        for i in 0..fields.len() { if fields[i].0 == k.name { at = i } }
+        if at == fields.len() {
+            fields.push((k.name.clone(), list, move v))
+        } else if list {
+            if fields[at].2.len() > 0 && v.len() > 0 { fields[at].2.push(",") }
+            fields[at].2.push(v)
+        } else { fields[at].2 = v }
+    }
+    out.push("{")
+    for i in 0..fields.len() {
+        if i > 0 { out.push(",") }
+        out.push("\"${fields[i].0}\":${if fields[i].1 { "[" } else { "" }}")
+        out.push(fields[i].2)
+        if fields[i].1 { out.push("]") }
+    }
+    out.push("}")
+}
+
+/// A request in protobuf as OTLP's JSON, or nothing if it isn't one.
+pub fn otlp_json(data: [u8], kind: Signal) -> Option<str> {
+    let limits = proto.Options { max_message_bytes: MAX_JSON, max_depth: 40, max_fields: 20_000_000, max_unknown_bytes: 0, discard_unknown: true }
+    let done: Option<str> = try {
+        let out = ""
+        message_json(data, proto.Reader.new(data, limits)?, match kind { .Logs => .Logs, .Spans => .Spans, .Metrics => .Metrics }, mut out)?
+        out
+    }
+    done
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Values
+
+/// The name under which an attribute is kept. Some names mean something else in the table.
+pub fn signal_key(k: str) -> str { if role_of(k) != .Keep || k == "$$session_id" || k.starts_with(".") { "_$k" } else { k.clone() } }
+
+/// A whole number that may be between quotes, as OTLP writes numbers of 64 bits.
+priv fn digits_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let raw = if c.kind()? is .Str { c.as_str()? } else if c.kind()? is .Number { std.text.from_utf8_lossy(c.raw()?) } else { return "" }
+    let b = std.bytes.of_str(raw)
+    if b.len() == 0 || b.len() > 20 { return "" }
+    for i in 0..b.len() { if (b[i] < '0' || b[i] > '9') && !(i == 0 && b[i] == '-' && b.len() > 1) { return "" } }
+    raw
+}
+
+priv fn whole_of(c: std.json.Cursor) -> u64 fails { std.json.Bad } { std.num.parse_u64(digits_of(c)?) ?? 0 }
+
+/// A number that JSON and this table can hold, or nothing.
+priv fn double_of(c: std.json.Cursor) -> str fails { std.json.Bad } { if c.kind()? is .Number { std.text.from_utf8_lossy(c.raw()?) } else { "" } }
+
+/// An id of a trace or a span. One with only zeros means that there is none.
+priv fn id_of(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if !(c.kind()? is .Str) { return "" }
+    let s = c.as_str()?.ascii_lower_str()
+    let any = false
+    for b in std.bytes.of_str(s) {
+        if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'f') { return "" }
+        if b != '0' { any = true }
+    }
+    if any && s.len() <= 32 { s } else { "" }
+}
+
+/// An `AnyValue` as plain JSON, or nothing.
+priv fn any_json(c: std.json.Cursor, depth: u64) -> str fails { std.json.Bad } {
+    if depth > DEEPEST || !(c.kind()? is .Object) { return "" }
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let v = f.value
+        let sort = v.kind()?
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "stringValue" | "bytesValue" if sort is .Str => return std.text.from_utf8_lossy(v.raw()?)
+            "boolValue" if sort is .Bool => return std.text.from_utf8_lossy(v.raw()?)
+            "intValue" => {
+                let n = digits_of(v)?
+                // Past 2^53 a number in JSON loses its last digits.
+                return if n.len() > 15 { "\"$n\"" } else { n }
+            }
+            "doubleValue" => return double_of(v)?
+            "arrayValue" if sort is .Object => {
+                let out: Vec<str> = []
+                if v.opt_field("values")? is .Some(list) && list.kind()? is .Array {
+                    let items = list
+                    while items.next_elem()? is .Some(e) {
+                        let x = any_json(e, depth + 1)?
+                        out.push(if x.len() == 0 { "null" } else { x })
+                    }
+                }
+                return "[${std.text.join(out, ",")}]"
+            }
+            "kvlistValue" if sort is .Object => {
+                let flat: Vec<(str, str)> = []
+                if v.opt_field("values")? is .Some(list) { read_attributes(list, "", depth + 1, mut flat)? }
+                return "{${std.text.join(["${std.json.encode(k)}:$x" for (k, x) in flat], ",")}}"
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// A list of attributes, with names such as `http.request.method`. An attribute with attributes in it becomes several.
+priv fn read_attributes(list: std.json.Cursor, before: str, depth: u64, mut out: Vec<(str, str)>) fails { std.json.Bad } {
+    if depth > DEEPEST || !(list.kind()? is .Array) { return }
+    let items = list
+    while items.next_elem()? is .Some(e) {
+        if out.len() >= MOST_ATTRIBUTES { return }
+        if !(e.kind()? is .Object) { continue }
+        let .Some(key) = e.opt_field("key")? else { continue }
+        let .Some(v) = e.opt_field("value")? else { continue }
+        if !(key.kind()? is .Str) || !(v.kind()? is .Object) { continue }
+        let name = "$before${cut_name(key.as_str()?)}"
+        if name.len() == 0 { continue }
+        if v.opt_field("kvlistValue")? is .Some(inner) && inner.kind()? is .Object {
+            if inner.opt_field("values")? is .Some(more) { read_attributes(more, "$name.", depth + 1, mut out)? }
+            continue
+        }
+        let x = any_json(v, depth)?
+        if x.len() > 0 { out.push((name, x)) }
+    }
+}
+
+priv fn cut_name(s: str) -> str { if s.len() <= 200 { s.clone() } else { s[0..std.bytes.utf8_safe_prefix_len(s, 200)].clone() } }
+
+// ---------------------------------------------------------------------------------------------------------
+// RowList
+
+/// Where a record comes from: the app, and the library in it.
+priv struct Sender { service: str = "", hash: u64 = 0, more: Vec<(str, str)> = [] }
+
+/// The properties of one row. Of two with the same name, an attribute steps aside.
+priv struct RowText { out: str = "{", names: Set<str> = Set.new() }
+
+priv fn RowText.put(mut l: RowText, name: str, json: str) {
+    if json.len() == 0 { return }
+    let key = signal_key(name)
+    if l.names.contains(key) { key = "attributes.$key" }
+    if l.names.contains(key) { return }
+    if l.out.len() > 1 { l.out.push(",") }
+    l.out.push("${std.json.encode(key)}:$json")
+    let _ = l.names.insert(key)
+}
+
+priv fn RowText.text(mut l: RowText, name: str, s: str) { if s.len() > 0 { l.put(name, std.json.encode(s)) } }
+
+priv fn RowText.all(mut l: RowText, list: [(str, str)]) { for (k, v) in list { l.put(k, v) } }
+
+/// RowList on their way to the table, in lists that aren't too large.
+priv struct RowList { now: i64, done: Vec<str> = [], open: str = "", n: u64 = 0, count: u64 = 0 }
+
+/// Adds a row. Its id comes from what it says, so a request that is sent again brings the same ids.
+priv fn RowList.add(mut r: RowList, kind: str, move line: RowText, ms: u64, raw: [u8], seed: u64) {
+    let id: [u8; 16] = [0; 16]
+    let a = std.hash.wyhash(raw, seed)
+    let b = std.hash.wyhash(raw, std.hash.mix64(seed ^ 0x5eed))
+    for i in 0..8u64 {
+        id[i] = (a >> (i * 8)).to_u8()
+        id[i + 8] = (b >> (i * 8)).to_u8()
+    }
+    let uuid = std.bytes.Bytes.with_capacity(36)
+    push_uuid(mut uuid, id)
+    r.open.push("${if r.n > 0 { "," } else { "[" }}{\"event\":\"$kind\",\"distinct_id\":\"-\",\"uuid\":\"${std.bytes.Bytes.into_str_lossy(move uuid)}\",\"timestamp\":${if ms < 100_000_000_000 { r.now.to_u64() } else { ms }},\"properties\":")
+    r.open.push(line.out)
+    r.open.push("}}")
+    r.n += 1
+    r.count += 1
+    if r.n >= BATCH_ROWS || r.open.len() >= BATCH_BYTES { r.close() }
+}
+
+priv fn RowList.close(mut r: RowList) {
+    if r.n == 0 { return }
+    r.open.push("]")
+    r.done.push(std.mem.replace(mut r.open, ""))
+    r.n = 0
+}
+
+pub struct Records { pub count: u64, pub batches: Vec<str> }
+
+/// The rows in a request, or nothing if it isn't one.
+pub fn read_otlp(json: [u8], kind: Signal, now: i64) -> Option<Records> {
+    let (outer, middle, inner): (str, str, str) = match kind { .Logs => ("resourceLogs", "scopeLogs", "logRecords"), .Spans => ("resourceSpans", "scopeSpans", "spans"), .Metrics => ("resourceMetrics", "scopeMetrics", "metrics") }
+    let rows = RowList { now }
+    let done: Option<()> = try {
+        let c = std.json.Cursor.new(json)
+        if !(c.kind()? is .Object) { return .None }
+        // A cursor only reads as far as it has to, so this is where a request that was cut off shows.
+        let end = c
+        end.skip_value()?
+        if std.bytes.trim_ascii(json[std.num.min(end.offset(), json.len())..]).len() > 0 { return .None }
+        if c.opt_field(outer)? is .Some(list) && list.kind()? is .Array {
+            let resources = list
+            while resources.next_elem()? is .Some(r) {
+                if !(r.kind()? is .Object) { continue }
+                let from = Sender {}
+                if r.opt_field("resource")? is .Some(about) && about.kind()? is .Object { read_resource(about, mut from)? }
+                let .Some(scopes) = r.opt_field(middle)? else { continue }
+                if !(scopes.kind()? is .Array) { continue }
+                let each = scopes
+                while each.next_elem()? is .Some(s) {
+                    if !(s.kind()? is .Object) { continue }
+                    let scope = ""
+                    if s.opt_field("scope")? is .Some(x) && x.kind()? is .Object && x.opt_field("name")? is .Some(n) && n.kind()? is .Str { scope = n.as_str()? }
+                    let .Some(records) = s.opt_field(inner)? else { continue }
+                    if !(records.kind()? is .Array) { continue }
+                    let all = records
+                    let i: u64 = 0
+                    while all.next_elem()? is .Some(e) {
+                        i += 1
+                        if !(e.kind()? is .Object) { continue }
+                        match kind {
+                            .Logs => read_log_record(e, from, scope, i, mut rows)?
+                            .Spans => read_span(e, from, scope, mut rows)?
+                            .Metrics => read_metric(e, from, scope, i, mut rows)?
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if done is .None { return .None }
+    rows.close()
+    .Some(Records { count: rows.count, batches: rows.done })
+}
+
+priv fn read_resource(c: std.json.Cursor, mut from: Sender) fails { std.json.Bad } {
+    from.hash = std.hash.wyhash(c.raw()?, 3)
+    let all: Vec<(str, str)> = []
+    if c.opt_field("attributes")? is .Some(list) { read_attributes(list, "", 0, mut all)? }
+    for (k, v) in all {
+        if k == "service.name" { from.service = plain(v) } else { from.more.push(("resource.$k", v.clone())) }
+    }
+}
+
+/// One of the six levels. OpenTelemetry has four numbers for each, and apps have many words.
+pub fn severity_of(number: u64, text: str) -> str {
+    if number >= 1 && number <= 24 { return ["TRACE", "DEBUG", "INFO", "WARN", "ERROR", "FATAL"][(number - 1) / 4].clone() }
+    let s = text.trim().ascii_upper_str()
+    match s {
+        "WARNING" => "WARN"
+        "ERR" => "ERROR"
+        "INFORMATION" | "NOTICE" => "INFO"
+        "CRITICAL" | "CRIT" | "ALERT" | "EMERGENCY" | "EMERG" | "PANIC" => "FATAL"
+        _ => s.clone()
+    }
+}
+
+priv fn read_log_record(c: std.json.Cursor, from: Sender, scope: str, place: u64, mut rows: RowList) fails { std.json.Bad } {
+    let l = RowText {}
+    let (number, text, body, trace, span, name): (u64, str, str, str, str, str) = (0, "", "", "", "", "")
+    let (at, seen): (u64, u64) = (0, 0)
+    let more: Vec<(str, str)> = []
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let v = f.value
+        let sort = v.kind()?
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "timeUnixNano" => at = whole_of(v)? / 1_000_000
+            "observedTimeUnixNano" => seen = whole_of(v)? / 1_000_000
+            "severityNumber" => number = whole_of(v)?
+            "severityText" if sort is .Str => text = v.as_str()?
+            "body" => body = any_json(v, 0)?
+            "traceId" => trace = id_of(v)?
+            "spanId" => span = id_of(v)?
+            "eventName" if sort is .Str => name = v.as_str()?
+            "attributes" => read_attributes(v, "", 0, mut more)?
+            _ => {}
+        }
+    }
+    l.text("service", from.service)
+    l.text("severity", severity_of(number, text))
+    l.put("body", body)
+    l.text("name", name)
+    l.text("trace_id", trace)
+    l.text("span_id", span)
+    l.text("scope", scope)
+    l.all(more)
+    l.all(from.more)
+    rows.add(LOG_ROW, move l, if at > 0 { at } else { seen }, c.raw()?, from.hash ^ place)
+}
+
+priv fn read_span(c: std.json.Cursor, from: Sender, scope: str, mut rows: RowList) fails { std.json.Bad } {
+    let l = RowText {}
+    let (trace, span, parent, name, status, said): (str, str, str, str, str, str) = ("", "", "", "", "unset", "")
+    let (kind, start, end): (u64, u64, u64) = (0, 0, 0)
+    let more: Vec<(str, str)> = []
+    let events: Vec<str> = []
+    let links: Vec<str> = []
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let v = f.value
+        let sort = v.kind()?
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "traceId" => trace = id_of(v)?
+            "spanId" => span = id_of(v)?
+            "parentSpanId" => parent = id_of(v)?
+            "name" if sort is .Str => name = v.as_str()?
+            "kind" => kind = whole_of(v)?
+            "startTimeUnixNano" => start = whole_of(v)?
+            "endTimeUnixNano" => end = whole_of(v)?
+            "attributes" => read_attributes(v, "", 0, mut more)?
+            "status" if sort is .Object => {
+                if v.opt_field("code")? is .Some(x) { status = match whole_of(x)? { 1 => "ok", 2 => "error", _ => "unset" } }
+                if v.opt_field("message")? is .Some(x) && x.kind()? is .Str { said = x.as_str()? }
+            }
+            "events" if sort is .Array => {
+                let list = v
+                while events.len() < 200 && list.next_elem()? is .Some(e) { if e.kind()? is .Object { events.push(span_event(e)?) } }
+            }
+            "links" if sort is .Array => {
+                let list = v
+                while links.len() < 200 && list.next_elem()? is .Some(e) {
+                    if e.kind()? is .Object && e.opt_field("traceId")? is .Some(t) { links.push("{\"trace_id\":\"${id_of(t)?}\",\"span_id\":\"${if e.opt_field("spanId")? is .Some(s) { id_of(s)? } else { "" }}\"}") }
+                }
+            }
+            _ => {}
+        }
+    }
+    // A span that can't be found in a trace is of no use.
+    if trace.len() == 0 || span.len() == 0 { return }
+    l.text("service", from.service)
+    l.text("name", name)
+    l.text("kind", match kind { 1 => "internal", 2 => "server", 3 => "client", 4 => "producer", 5 => "consumer", _ => "" })
+    l.text("trace_id", trace)
+    l.text("span_id", span)
+    l.text("parent_span_id", parent)
+    // In microseconds, which fits in a number.
+    l.put("start_us", "${start / 1000}")
+    l.put("duration_ms", show_num((if end > start { end - start } else { 0 }).to_f64() / 1_000_000.0))
+    l.text("status", status)
+    l.text("status_message", said)
+    if events.len() > 0 { l.put("events", "[${std.text.join(events, ",")}]") }
+    if links.len() > 0 { l.put("links", "[${std.text.join(links, ",")}]") }
+    l.text("scope", scope)
+    l.all(more)
+    l.all(from.more)
+    rows.add(SPAN_ROW, move l, start / 1_000_000, "$trace$span$kind", from.hash)
+}
+
+priv fn span_event(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let l = RowText {}
+    if c.opt_field("name")? is .Some(n) && n.kind()? is .Str { l.text("name", n.as_str()?) }
+    if c.opt_field("timeUnixNano")? is .Some(t) { l.put("at_us", "${whole_of(t)? / 1000}") }
+    let more: Vec<(str, str)> = []
+    if c.opt_field("attributes")? is .Some(a) { read_attributes(a, "", 0, mut more)? }
+    l.all(more)
+    "${l.out}}"
+}
+
+priv fn read_metric(c: std.json.Cursor, from: Sender, scope: str, place: u64, mut rows: RowList) fails { std.json.Bad } {
+    let name = if c.opt_field("name")? is .Some(x) && x.kind()? is .Str { x.as_str()? } else { return }
+    let unit = if c.opt_field("unit")? is .Some(x) && x.kind()? is .Str { x.as_str()? } else { "" }
+    for (field, kind) in [("gauge", "gauge"), ("sum", "sum"), ("histogram", "histogram"), ("exponentialHistogram", "histogram"), ("summary", "summary")] {
+        let .Some(data) = c.opt_field(field)? else { continue }
+        if !(data.kind()? is .Object) { continue }
+        let kept = if data.opt_field("aggregationTemporality")? is .Some(t) { match whole_of(t)? { 1 => "delta", 2 => "cumulative", _ => "" } } else { "" }
+        // A sum that only grows is a counter. One that can go down is the same as a gauge.
+        let grows = if data.opt_field("isMonotonic")? is .Some(m) && m.kind()? is .Bool { m.as_bool()? } else { false }
+        let .Some(list) = data.opt_field("dataPoints")? else { continue }
+        if !(list.kind()? is .Array) { continue }
+        let points = list
+        let i: u64 = 0
+        while points.next_elem()? is .Some(p) {
+            i += 1
+            if !(p.kind()? is .Object) { continue }
+            let l = RowText {}
+            l.text("service", from.service)
+            l.text("name", name)
+            l.text("type", if kind == "sum" && grows { "counter" } else { kind })
+            l.text("unit", unit)
+            l.text("temporality", kept)
+            read_point(p, from, name, mut l, scope, place * 1_000_000 + i, mut rows)?
+        }
+    }
+}
+
+priv fn read_point(p: std.json.Cursor, from: Sender, name: str, mut l: RowText, scope: str, place: u64, mut rows: RowList) fails { std.json.Bad } {
+    let at: u64 = 0
+    let more: Vec<(str, str)> = []
+    let series = std.hash.wyhash(name, from.hash)
+    let (bounds, counts, scaled): (str, str, Vec<str>) = ("", "", [])
+    let fields = p
+    while fields.next_field()? is .Some(f) {
+        let v = f.value
+        let sort = v.kind()?
+        match std.bytes.to_str(f.key_raw) ?? "" {
+            "timeUnixNano" => at = whole_of(v)? / 1_000_000
+            "asDouble" => l.put("value", double_of(v)?)
+            "asInt" => l.put("value", digits_of(v)?)
+            "count" => l.put("count", digits_of(v)?)
+            "sum" => l.put("sum", double_of(v)?)
+            "min" => l.put("min", double_of(v)?)
+            "max" => l.put("max", double_of(v)?)
+            "explicitBounds" if sort is .Array => bounds = std.text.from_utf8_lossy(v.raw()?)
+            "bucketCounts" if sort is .Array => counts = std.text.from_utf8_lossy(v.raw()?).replace("\"", "")
+            "scale" | "zeroCount" | "positive" | "negative" => scaled.push("\"${std.text.from_utf8_lossy(f.key_raw)}\":${std.text.from_utf8_lossy(v.raw()?)}")
+            "quantileValues" if sort is .Array => l.put("quantiles", std.text.from_utf8_lossy(v.raw()?))
+            "attributes" => {
+                read_attributes(v, "", 0, mut more)?
+                series = std.hash.wyhash(v.raw()?, series)
+            }
+            _ => {}
+        }
+    }
+    if counts.len() > 2 { l.put("buckets", "{\"bounds\":${if bounds.len() > 0 { bounds } else { "[]" }},\"counts\":$counts}") } else if scaled.len() > 0 { l.put("buckets", "{${std.text.join(scaled, ",")}}") }
+    // Points with the same attributes from the same app belong to one line.
+    l.put("series", "\"${std.enc.hex_str(std.hash.blake3("$series")[0..8])}\"")
+    l.text("scope", scope)
+    l.all(more)
+    l.all(from.more)
+    rows.add(METRIC_ROW, std.mem.replace(mut l, RowText {}), at, p.raw()?, series ^ place)
+}

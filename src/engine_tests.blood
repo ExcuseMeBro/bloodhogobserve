@@ -92,7 +92,7 @@ test "answers, from memory and from files" {
                 ("SELECT browser FROM events", "I don't know the column browser. A property is written as properties.browser.")
                 ("SELECT event, count() FROM events", "event has to be in GROUP BY, or inside a function such as count() or max().")
                 ("SELECT count() FROM events WHERE count() > 1", "A condition on a total, such as count() > 5, belongs in HAVING.")
-                ("SELECT count() FROM visits", "I don't know the table visits. There are events, sessions and persons.")
+                ("SELECT count() FROM visits", "I don't know the table visits. There are events, sessions, persons, logs, spans and metrics.")
                 ("SELECT x FROM (SELECT count() AS n FROM events)", "The question inside has no column x. It has n.")
             ]
             for (sql, want) in cases {

@@ -1,0 +1,124 @@
+namespace bloodstat
+
+priv fn html_of(path: str, key: str) -> (u16, str) needs { http.App } {
+    let r = http.call(.Get, path, "Cookie: $COOKIE${cookie_value(key)}\r\n")
+    (r.status, match r.body { .Text(t) => t.clone(), .Bytes(b) => std.text.from_utf8_lossy(b), _ => "" })
+}
+
+priv fn kv(key: str, v: str) -> str { "{\"key\":${std.json.encode(key)},\"value\":{\"stringValue\":${std.json.encode(v)}}}" }
+
+priv fn put(json: str, kind: Signal, now: i64) needs { Signals } {
+    let .Some(r) = read_otlp(json, kind, now) else { assert false; return }
+    for b in r.batches { let _: Option<Added> = try Signals.add(b, now) }
+}
+
+const TRACE: str = "5b8efff798038103d269b633813fc60c"
+
+test "the pages about servers show what came in, and hostile text stays text" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+        let now: i64 = 1_798_711_200_000
+        std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
+        let s = Desk.read()
+        for p in ["/logs", "/traces", "/metrics"] { assert html_of(p, s.key).1.contains("OTEL_EXPORTER_OTLP_ENDPOINT") }
+        let evil = "<script>alert(1)</script>'\\\"--"
+        let from = "\"resource\":{\"attributes\":[${kv("service.name", evil)}]}"
+        let at = "${(now - 60_000) * 1_000_000}"
+        put("{\"resourceLogs\":[{$from,\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"$at\",\"severityText\":${std.json.encode(evil)},\"body\":{\"stringValue\":${std.json.encode(evil)}},\"traceId\":\"$TRACE\",\"spanId\":\"eee19b7ec3c1b174\",\"attributes\":[${kv(evil, evil)}]},{\"timeUnixNano\":\"$at\",\"severityNumber\":17,\"body\":{\"stringValue\":\"100% garlic_free\"}}]}]}]}", .Logs, now)
+        put("{\"resourceSpans\":[{$from,\"scopeSpans\":[{\"spans\":[{\"traceId\":\"$TRACE\",\"spanId\":\"eee19b7ec3c1b174\",\"name\":${std.json.encode(evil)},\"kind\":2,\"startTimeUnixNano\":\"$at\",\"endTimeUnixNano\":\"${(now - 59_950) * 1_000_000}\",\"status\":{\"code\":2,\"message\":${std.json.encode(evil)}},\"attributes\":[${kv(evil, evil)}],\"events\":[{\"name\":${std.json.encode(evil)},\"timeUnixNano\":\"$at\",\"attributes\":[${kv(evil, evil)}]}]}]}]}]}", .Spans, now)
+        put("{\"resourceMetrics\":[{$from,\"scopeMetrics\":[{\"metrics\":[{\"name\":${std.json.encode(evil)},\"unit\":${std.json.encode(evil)},\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"$at\",\"asDouble\":7,\"attributes\":[${kv(evil, evil)}]},{\"timeUnixNano\":\"$at\",\"asDouble\":9,\"attributes\":[${kv(evil, "b")}]}]}}]}]}]}", .Metrics, now)
+        assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"paid\",\"distinct_id\":\"ada\",\"properties\":{\"trace_id\":\"$TRACE\"}}").status == 200
+        let id = ask_signals("SELECT uuid FROM logs WHERE trace_id IS NOT NULL", now)?.rows[0][0].show()
+        let e = encode(evil)
+        for p in ["/logs", "/logs?q=$e&service=$e&level=$e", "/log?id=$id&at=${now - 60_000}", "/traces", "/traces?q=$e&service=$e&slower=$e&failed=$e", "/traces/one?id=$TRACE&span=$e", "/metrics", "/metrics?name=$e&by=$e", "/metrics?name=$e&by=service&service=$e", "/metrics?name=nothing", "/logs?range=$e", "/logs?before=$e"] {
+            let (status, html) = html_of(p, s.key)
+            if status != 200 || html.contains("<script>alert") { let _ = dbg(p.clone()) }
+            assert status == 200 && !html.contains("<script>alert")
+        }
+        // Each way of looking finds what it should, and no more. A percent sign is just a percent sign.
+        assert html_of("/logs?q=100%25", s.key).1.contains("garlic_free") && html_of("/logs?q=c_f", s.key).1.contains("garlic_free")
+        assert !html_of("/logs?q=1%25free", s.key).1.contains("garlic_free") && !html_of("/logs?q=garlic_gree", s.key).1.contains("garlic_free")
+        assert html_of("/logs?level=ERROR", s.key).1.contains("garlic_free") && !html_of("/logs?level=INFO", s.key).1.contains("garlic_free")
+        // The trace has its span, its log and who it was for, and the event and the log lead to it.
+        let (_, whole_trace) = html_of("/traces/one?id=$TRACE", s.key)
+        assert whole_trace.contains("50 ms") && whole_trace.contains("What was written down") && whole_trace.contains("Who it was for") && whole_trace.contains("ada")
+        let event_id = ask("SELECT uuid FROM events", now)?.rows[0][0].show()
+        assert html_of("/event?id=$event_id&at=${now / 1000}", s.key).1.contains("/traces/one?id=$TRACE")
+        assert html_of("/log?id=$id&at=${now - 60_000}", s.key).1.contains("/traces/one?id=$TRACE")
+        for p in ["/log", "/log?id=x&at=1", "/log?id=$e&at=-9e99", "/traces/one", "/traces/one?id=$e"] { assert html_of(p, s.key).0 == 404 }
+        // Agents hear about them too.
+        let r = http.call(.Post, "/mcp", "Authorization: Bearer ${s.key}\r\nContent-Type: application/json\r\n", "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"properties\",\"arguments\":{}}}")
+        let said = match r.body { .Text(t) => t.clone(), _ => "" }
+        assert r.status == 200 && said.contains("gauge") && said.contains("span_id")
+    }
+}
+
+test "a list of logs goes on where the page before it ended" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+        let now: i64 = 1_798_711_200_000
+        std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
+        let s = Desk.read()
+        // Many in the same millisecond, so that the time alone can't say where a page ended.
+        let records: Vec<str> = ["{\"timeUnixNano\":\"${(now - 1000 - (i / 90).to_i64()) * 1_000_000}\",\"body\":{\"stringValue\":\"line-$i.\"}}" for i in 0..250u64]
+        put("{\"resourceLogs\":[{\"scopeLogs\":[{\"logRecords\":[${std.text.join(records, ",")}]}]}]}", .Logs, now)
+        let seen: Vec<u64> = Vec.filled(250, 0)
+        let path = "/logs"
+        let pages: u64 = 0
+        while path.len() > 0 && pages < 9 {
+            let (_, html) = html_of(path, s.key)
+            for i in 0..250u64 { if html.contains("line-$i.") { seen[i] += 1 } }
+            pages += 1
+            let parts = html.split("&amp;before=")
+            path = if parts.len() == 2 { "/logs?range=24h&before=${parts[1].split("\"")[0]}" } else { "" }
+        }
+        assert pages == 3 && seen.all({ n => n == 1 })
+    }
+}
+
+test "the steps of a trace are in order, whatever their parents say" {
+    assert in_order([]) == []
+    // b and d are steps in a, c is a step in b, x has a parent that never came.
+    assert in_order([("a", ""), ("b", "a"), ("x", "gone"), ("c", "b"), ("d", "a")]) == [(0, 0), (1, 1), (3, 2), (4, 1), (2, 0)]
+    // Each other's parent, its own parent, and the same id twice: every one shows once.
+    for odd in [[("a", "b"), ("b", "a"), ("c", "c")], [("a", ""), ("a", "a"), ("b", "a")]] {
+        let places: Vec<u64> = [x.0 for x in in_order(odd)]
+        places.sort_by { a, b => a.cmp(b) }
+        assert places == [0, 1, 2]
+    }
+}
+
+test "a counter that starts again hasn't gone down" {
+    let r = [Measure { since: 0, at: 1, series: "a", group: "", value: 10.0, count: 1.0 }, Measure { since: 0, at: 1, series: "b", group: "", value: 500.0, count: 1.0 }, Measure { since: 0, at: 2, series: "a", group: "", value: 15.0, count: 3.0 }, Measure { since: 0, at: 3, series: "a", group: "", value: 4.0, count: 1.0 }, Measure { since: 0, at: 3, series: "b", group: "", value: 500.0, count: 1.0 }]
+    assert [(g.series.clone(), g.since, g.value, g.count) for g in grown(r)] == [("a", 1, 5.0, 2.0), ("a", 2, 4.0, 1.0), ("b", 1, 0.0, 0.0)]
+}
+
+test "a day of the made-up servers has all three, and the same on every run" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
+        let end: i64 = 1_798_711_200_000
+        for _ in 0..2u64 { provide { Visitors.Here(end) } { make_servers(end) } }
+        assert ask_signals("SELECT uniq(trace_id), countIf(status = 'error') > 20, uniq(service) FROM spans", end)?.rows[0][0].num() == .Some(3000.0)
+        assert ask_signals("SELECT count() FROM metrics", end)?.rows[0][0].num() == .Some(8640.0)
+        let failed = ask_signals("SELECT countIf(status = 'error' AND name = 'charge') FROM spans", end)?.rows[0][0].num() ?? 0.0
+        assert failed > 5.0 && ask("SELECT uniq(properties.trace_id) FROM events WHERE event = 'checkout failed'", end)?.rows[0][0].num() == .Some(failed)
+    }
+}
+
+const TEN_PAST: i64 = 1_798_711_800_000
+
+/// So many times 20 minutes before ten past, as OpenTelemetry writes it.
+priv fn ten_past(ago: i64) -> str { "${(TEN_PAST - ago * 1_200_000) * 1_000_000}" }
+
+test "a counter is shown per second, and a reading that is missing isn't zero" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Signals.Disk("/d") } {
+        // At ten past, with points of half an hour. One reading every 20 minutes, 1,200 more each time, is one per second.
+        let now = TEN_PAST
+        let jobs: Vec<str> = ["{\"timeUnixNano\":\"${ten_past(i)}\",\"asInt\":\"${(100 - i) * 1200}\"}" for i in 0i64..80]
+        put("{\"resourceMetrics\":[{\"scopeMetrics\":[{\"metrics\":[{\"name\":\"jobs\",\"sum\":{\"isMonotonic\":true,\"aggregationTemporality\":2,\"dataPoints\":[${std.text.join(jobs, ",")}]}},{\"name\":\"heat\",\"gauge\":{\"dataPoints\":[{\"timeUnixNano\":\"${ten_past(30)}\",\"asInt\":\"20\"},{\"timeUnixNano\":\"${ten_past(9)}\",\"asInt\":\"30\"}]}}]}]}]}", .Metrics, now)
+        let w = window_of(Ask { post: false, path: "/metrics", now, query: "", home: "" }, "24h")
+        let jobs_line = draw_metric(w, "jobs", "", "", "counter", "1", "cumulative")
+        assert jobs_line.unit == "per second" && jobs_line.lines.len() == 1
+        for v in jobs_line.lines[0].1 { assert std.f64.abs(v - 1.0) < 0.001 }
+        let heat = draw_metric(w, "heat", "", "", "gauge", "Cel", "").lines[0].1.clone()
+        let some: Vec<f64> = [v for v in heat if v > 0.0]
+        assert some.len() == 15 && some[0] == 20.0 && some[13] == 20.0 && some[14] == 30.0
+    }
+}

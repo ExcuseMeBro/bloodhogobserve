@@ -1,0 +1,187 @@
+/// Logs, spans and metrics have a table of their own, in the folder `signals`. It is the same kind of table as that of
+/// the events, so they are as fast and as safe, and a busy server doesn't count as a visitor.
+namespace bloodstat
+
+pub shareable service Signals {
+    /// Adds rows in the form that `read_otlp` makes, all or none.
+    fn add(rows: str, now: i64) -> Added fails { AddError }
+    fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look
+    fn sync() fails { std.sys.IoError }
+    fn rest() fails { std.sys.IoError, BadPart }
+    fn flush() fails { std.sys.IoError, BadPart }
+    fn forget(before: i64) -> u64 fails { std.sys.IoError }
+    fn oldest() -> i64
+    fn properties() -> Vec<(str, u64)>
+    fn totals() -> Totals
+    fn seed() -> u64
+}
+
+/// Nobody: a server isn't a person.
+pub layer People.Nobody: People {
+    fn person(_hash: u64) -> u32 { 0 }
+    fn session(_hash: u64) -> u32 { 0 }
+    fn join(_id: u32, _person: u32, _force: bool) {}
+    fn counts() -> (u64, u64) { (1, 1) }
+    fn merged() -> Vec<(u32, u32)> { [] }
+    fn settled() -> Option<Vec<(u32, u32)>> { .None }
+    fn find(_hash: u64) -> Option<u32> { .None }
+    fn owner(_hash: u64) -> Option<u32> { .None }
+    fn save() fails { std.sys.IoError } {}
+}
+
+/// A folder from before there were any.
+pub layer Signals.None: Signals {
+    fn add(_rows: str, _now: i64) -> Added fails { AddError } { fail AddError.Upload(.Malformed) }
+    fn look(_keys: [str], _from: i64, _to: i64, _extras: Extras) -> Look { Look { hot: [], plans: [] } }
+    fn sync() fails { std.sys.IoError } {}
+    fn rest() fails { std.sys.IoError, BadPart } {}
+    fn flush() fails { std.sys.IoError, BadPart } {}
+    fn forget(_before: i64) -> u64 fails { std.sys.IoError } { 0 }
+    fn oldest() -> i64 { 0 }
+    fn properties() -> Vec<(str, u64)> { [] }
+    fn totals() -> Totals { Totals {} }
+    fn seed() -> u64 { 0 }
+}
+
+/// Lets the engine read signals as if they were events.
+pub layer Store.OfSignals: Store needs { Signals } {
+    fn add(_body: [u8], _a: Arrival, _want_ids: bool) -> Added fails { AddError } { fail AddError.Upload(.Malformed) }
+    fn look(keys: [str], from: i64, to: i64, extras: Extras) -> Look { Signals.look(keys, from, to, extras) }
+    fn sync() fails { std.sys.IoError } {}
+    fn settled(_shard: u64, _gen: u64) -> u64 { 0 }
+    fn log_sent(_name: str, _size: u64, _closed: bool) -> bool fails { std.sys.IoError } { false }
+    fn remember() fails { std.sys.IoError } {}
+    fn rest() fails { std.sys.IoError, BadPart } {}
+    fn flush() fails { std.sys.IoError, BadPart } {}
+    fn forget(_before: i64) -> u64 fails { std.sys.IoError } { 0 }
+    fn oldest() -> i64 { Signals.oldest() }
+    fn properties() -> Vec<(str, u64)> { Signals.properties() }
+    fn totals() -> Totals { Signals.totals() }
+    fn seed() -> u64 { Signals.seed() }
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// Questions
+
+/// The tables, what their rows are called, and what `SELECT *` shows.
+const SIGNAL_TABLES: [(str, str, str); 3] = [
+    ("logs", LOG_ROW, "severity service body trace_id"),
+    ("spans", SPAN_ROW, "service name kind duration_ms status trace_id span_id parent_span_id"),
+    ("metrics", METRIC_ROW, "service name type value unit"),
+]
+
+/// Columns that hold JSON. In all others a dot is a part of the name, as in `http.request.method`.
+const WITH_JSON: [str; 5] = ["body", "events", "links", "buckets", "quantiles"]
+
+/// Answers a question about events or about signals.
+pub fn ask_any(sql: str, now: i64) -> Answer needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let q = parse_sql(sql) catch { e => fail AskError.Sql(e) }
+    let (signals, events) = sides_of(q)
+    if signals && events { fail wrong("One question can't read events together with logs, spans or metrics. Ask two, and compare them by trace_id.") }
+    if signals { answer_signals(q, now)? } else { answer(q, now)? }
+}
+
+/// Answers a question about logs, spans or metrics.
+pub fn ask_signals(sql: str, now: i64) -> Answer needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    answer_signals(parse_sql(sql) catch { e => fail AskError.Sql(e) }, now)?
+}
+
+priv fn answer_signals(q: Query, now: i64) -> Answer needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { AskError } {
+    let real = signal_query(q) catch { e => fail AskError.Sql(e) }
+    provide { People.Nobody, Store.OfSignals } { answer(real, now)? }
+}
+
+priv fn signal_table(name: str) -> Option<(str, str, str)> {
+    for t in SIGNAL_TABLES { if t.0 == name { return .Some(t.clone()) } }
+    .None
+}
+
+/// Whether a question reads signals, and whether it reads events.
+priv fn sides_of(q: Query) -> (bool, bool) {
+    let (signals, events) = match q.from {
+        .Events => (false, true)
+        .Nothing => (false, false)
+        .Table(name) => if signal_table(name) is .Some(_) { (true, false) } else { (false, true) }
+        .Sub(inner) => sides_of(inner.view())
+    }
+    for x in q.inside {
+        let (s, e) = match x { .Ask(inner) => sides_of(inner.view()), .Cohort(_) => (false, true) }
+        signals = signals || s
+        events = events || e
+    }
+    (signals, events)
+}
+
+/// The same question in the words of the table that signals are in.
+priv fn signal_query(q: Query) -> Query fails { SqlError } {
+    let out = q.clone()
+    let inside: Vec<Inside> = []
+    for x in q.inside { inside.push(match x { .Ask(inner) => .Ask(Box.new(signal_query(inner.view())?)), .Cohort(_) => fail SqlError { why: "There are no cohorts of logs, spans or metrics." } }) }
+    out.inside = inside
+    if q.from is .Sub(inner) { out.from = .Sub(Box.new(signal_query(inner.view())?)) }
+    let .Table(name) = q.from else { return out }
+    let .Some((table, row, shown)) = signal_table(name) else { return out }
+    let items: Vec<Item> = []
+    for it in q.items {
+        if it.expr is .Star {
+            items.push(Item { expr: .Field(.Time), name: "timestamp" })
+            for c in shown.split(" ") { items.push(Item { expr: .Prop(c.clone()), name: c.clone() }) }
+            items.push(Item { expr: .Prop("*"), name: "properties" })
+        } else {
+            // In `any(unit) AS unit`, the unit inside is the column.
+            let others: Vec<Item> = [x.clone() for x in q.items if x.name != it.name]
+            items.push(Item { expr: signal_expr(it.expr, others, table)?, name: it.name.clone() })
+        }
+    }
+    out.items = items
+    let only: Expr = .Call { f: .Eq, args: [.Field(.Event), .Lit(.Text(row.clone()))] }
+    out.filter = .Some(if q.filter is .Some(f) { .Call { f: .And, args: [only, signal_expr(f, q.items, table)?] } } else { only })
+    let groups: Vec<Expr> = []
+    for g in q.groups { groups.push(signal_expr(g, q.items, table)?) }
+    out.groups = groups
+    if q.having is .Some(h) { out.having = .Some(signal_expr(h, q.items, table)?) }
+    let order: Vec<(Expr, bool)> = []
+    for (e, down) in q.order { order.push((signal_expr(e, q.items, table)?, down)) }
+    out.order = order
+    out.from = .Events
+    out
+}
+
+/// The full name of an attribute: `http.request.method` comes in as a value in a value in a value.
+priv fn dotted(e: Expr, items: [Item], table: str) -> Option<str> {
+    match e {
+        .Name(n) => if is_alias(n, items) { .None } else { .Some(n.clone()) }
+        .Prop(k) => if k == "*" { .None } else { .Some(k.clone()) }
+        .Field(f) => match f { .Event => .Some("event"), .DistinctId => .Some("distinct_id"), .Person => .Some("person_id"), .Session => .Some("session_id"), _ => .None }
+        .Call { f: .Json, args } => {
+            if args.len() != 2 { return .None }
+            let .Lit(.Text(k)) = args[1] else { return .None }
+            if args[0] is .Name(n) && n == table { return .Some(k.clone()) }
+            let .Some(before) = dotted(args[0], items, table) else { return .None }
+            if is_one_of(WITH_JSON, before) { .None } else { .Some("$before.$k") }
+        }
+        _ => .None
+    }
+}
+
+priv fn is_alias(n: str, items: [Item]) -> bool { items.any({ it => it.name == n && !(it.expr is .Name(m) && m == n) }) }
+
+priv fn signal_expr(e: Expr, items: [Item], table: str) -> Expr fails { SqlError } {
+    if dotted(e, items, table) is .Some(name) { return .Prop(signal_key(name)) }
+    match e {
+        .PersonProp(_) => fail SqlError { why: "Logs, spans and metrics have no person. They do have service, trace_id and their attributes." }
+        .Call { f, args } => {
+            let out: Vec<Expr> = []
+            for x in args { out.push(signal_expr(x, items, table)?) }
+            .Call { f, args: out }
+        }
+        .Agg { f, args, only, param } => {
+            let a: Vec<Expr> = []
+            for x in args { a.push(signal_expr(x, items, table)?) }
+            let o: Vec<Expr> = []
+            for x in only { o.push(signal_expr(x, items, table)?) }
+            .Agg { f, args: a, only: o, param }
+        }
+        _ => e.clone()
+    }
+}

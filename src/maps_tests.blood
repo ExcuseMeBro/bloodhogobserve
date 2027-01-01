@@ -22,7 +22,7 @@ priv fn start_upload(me: str, chunk: str, hash: str, more: str) -> str needs { h
 }
 
 test "a map goes in as PostHog's tools send it, and errors come out with the developer's names" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         // PostHog's tools want a key that starts with phx_.
@@ -107,7 +107,7 @@ test "uploads that make no sense, and a server that stopped halfway" {
         std.sys.Fs.write("/d/maps/${map_id("b")}.now", sent)?
         std.sys.Fs.write("/d/maps/${map_id("c")}.now", [1, 2, 3])?
         std.sys.Fs.write("/d/maps/${map_id("d")}.map", [1, 2, 3])?
-        provide { Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Front } {
+        provide { Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
             Maps.work(5)
             for chunk in ["a", "b"] { assert Maps.trace(chunk, 1, 42, false, false, 5) is .Ok(o) && o.name == "priceOf" && o.line == 6 }
             assert Maps.trace("c", 1, 42, false, false, 5) is .Err(why) && why.starts_with("The source map can't be used.")

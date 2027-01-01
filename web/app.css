@@ -291,6 +291,30 @@ legend { font-weight: 700; font-size: 16px; padding: 0; margin-bottom: 8px }
 .depth { position: absolute; left: 0; right: 0; border-top: 1.5px dashed #2b0b2e; pointer-events: none }
 .depth b { position: absolute; right: 8px; top: 6px; background: #2b0b2e; color: #fff; border-radius: 6px; padding: 2px 9px; font-size: 13px; font-weight: 600 }
 
+/* The steps of a trace, each where it was in time */
+.steps-in-time { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line) }
+.steps-in-time li { border-bottom: 1px solid var(--line) }
+.steps-in-time summary { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr) 76px; gap: 16px; align-items: center; padding: 7px 0; cursor: pointer; list-style: none }
+.steps-in-time summary::-webkit-details-marker { display: none }
+.steps-in-time summary:hover { background: var(--raised) }
+.steps-in-time summary:focus-visible { outline: 2px solid var(--blood); outline-offset: -2px; border-radius: 4px }
+.steps-in-time .what { padding-left: calc(var(--d, 0) * 16px); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.steps-in-time small { color: var(--soft); font-size: 13px; margin-left: 6px }
+.steps-in-time summary > b { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap }
+.steps-in-time .bar { position: relative; height: 10px; overflow: hidden; border-radius: 5px; background: var(--raised) }
+.steps-in-time .bar i { position: absolute; top: 0; bottom: 0; min-width: 3px; border-radius: 5px; background: var(--c1) }
+.steps-in-time .s1 i { background: var(--c2) }
+.steps-in-time .s2 i { background: var(--c3) }
+.steps-in-time .s3 i { background: var(--c4) }
+.steps-in-time .s4 i { background: var(--soft) }
+.steps-in-time .bad i { background: var(--blood) }
+.steps-in-time .more { padding: 6px 0 18px 16px; display: grid; gap: 12px }
+.logs td:not(.said) { white-space: nowrap; max-width: 220px; overflow: hidden; text-overflow: ellipsis }
+.logs .said { max-width: none; width: 100% }
+.logs code { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+.table .took { background: linear-gradient(var(--blood), var(--blood)) 100% 100% / var(--w, 0) 2px no-repeat; min-width: 96px }
+.metric-names { max-height: 70vh; overflow-y: auto }
+
 .gate { display: grid; place-items: center; grid-column: 1 / -1; padding: 24px }
 .gate form { width: min(380px, 100%); display: grid; gap: 14px; justify-items: start }
 .gate .mark { color: var(--ink); padding: 0 0 8px }
@@ -317,5 +341,8 @@ legend { font-weight: 700; font-size: 16px; padding: 0; margin-bottom: 8px }
   .heats .pages { max-height: 172px; overflow-y: auto }
   .heats .ranges { flex-wrap: wrap }
   .table .t { white-space: normal }
+  .steps-in-time summary { grid-template-columns: minmax(0, 1fr) auto; gap: 5px 12px }
+  .steps-in-time .bar { grid-row: 2; grid-column: 1 / -1 }
+  .metric-names { max-height: 172px }
 }
 @media (prefers-reduced-motion: reduce) { *, ::view-transition-group(*) { animation: none !important; transition: none !important } }
