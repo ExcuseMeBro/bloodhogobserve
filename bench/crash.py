@@ -1,7 +1,7 @@
 """Kills the server while events pour in, starts it again, and checks that every event it said yes to is there, once. The same goes
 for the places that people clicked, except for those of the last second:
 python3 bench/crash.py ./bloodstat [times]"""
-import http.client, json, os, random, re, shutil, signal, subprocess, sys, tempfile, threading, time, uuid
+import http.client, json, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time, uuid
 port, folder, times = int(os.environ.get('PORT', 7873)), tempfile.mkdtemp(), int((sys.argv[2:] or [5])[0])
 def start():
     p = subprocess.Popen([sys.argv[1], '--data', folder + '/data', '--port', str(port)], stdout=open(folder + '/out', 'w'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODSTAT_KEY': 'key_crash'})
@@ -33,4 +33,15 @@ c = http.client.HTTPConnection('127.0.0.1', port); c.request('GET', '/api/heatma
 gone = [s for _, s in clicked if s not in heat]; double = [s for s, n in heat.items() if n != 1]
 lost = [b for b in accepted if found.get(b) != 400]; torn = [b for b, k in found.items() if k != 400]
 print(f'{times} crashes. {sent:,} events sent, {yes:,} accepted, {n:,} found. Accepted and lost: {len(lost)}. Counted twice: {n - ids}. Half a request: {len(torn)}. {len(clicked):,} clicks older than a second, {len(gone)} lost, {len(double)} counted twice.')
-p.terminate(); p.wait(); shutil.rmtree(folder); sys.exit(bool(lost or torn or n != ids or gone or double))
+p.terminate(); p.wait()
+# Linux may keep the port of a killed program for a moment. The next one waits for it, but not forever.
+def taken(seconds):
+    with open(folder + '/out', 'w') as out, socket.create_server(('127.0.0.1', port)) as other:
+        p = subprocess.Popen([sys.argv[1], '--data', folder + '/data', '--port', str(port)], stdout=out, stderr=subprocess.STDOUT)
+        try: p.wait(seconds)
+        except subprocess.TimeoutExpired: pass
+    return p
+p = taken(1.5); time.sleep(1); waits = p.poll() is None and 'is counting' in open(folder + '/out').read(); p.kill(); p.wait()
+p = taken(20); says = p.poll() == 1 and 'Something else is using that port' in open(folder + '/out').read(); p.kill(); p.wait()
+print(f'A port that is free a moment later: {"fine" if waits else "FAIL"}. A port that stays taken: {"fine" if says else "FAIL"}.')
+shutil.rmtree(folder); sys.exit(not waits or not says or bool(lost or torn or n != ids or gone or double))
