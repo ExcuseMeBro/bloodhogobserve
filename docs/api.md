@@ -67,7 +67,7 @@ In SQL, an error is `properties.$issue`. In the API that is the `fingerprint` of
 
 ## Differences from PostHog
 
-- **Not in Bloodstat:** actions, alerts, workflows and the data warehouse.
+- **Not in Bloodstat:** actions, alerts over the API (there are [alerts in Telegram](alerts.md)), workflows and the data warehouse.
 - **Not yet:** deleting one person. With `--keep`, everything older than some days is deleted.
 - **One of each:** one project, one key and one dashboard. The key reads and changes everything, and has no scopes.
 - **Less SQL:** there are no joins and no `WITH`.

@@ -49,7 +49,7 @@ test "what OpenTelemetry's own library writes can be asked about" {
 }
 
 test "signals come in by the front door, and need the token" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(WIRE_MS.to_u64() * 1_000_000))
         let s = Desk.read()
         let log = "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"api\"}}]},\"scopeLogs\":[{\"logRecords\":[{\"timeUnixNano\":\"1798711200123000000\",\"severityText\":\"warning\",\"body\":{\"stringValue\":\"slow\"}},{\"timeUnixNano\":\"1798711200123000000\",\"severityText\":\"warning\",\"body\":{\"stringValue\":\"slow\"}}]}]}]}"

@@ -35,6 +35,10 @@ The addresses are `/v1/logs`, `/v1/traces` and `/v1/metrics`. They take protobuf
 
 To see who a trace was for, put its id in the event: `posthog.capture("checkout failed", { trace_id })`. Then the event leads to the trace, and the trace to the person.
 
+## Hear about it
+
+An [alert](alerts.md) looks at errors in logs, failed requests, slow requests or any question in SQL, and writes to you in Telegram.
+
 ## Ask about them
 
 On the page **SQL**, with the [API](api.md#sql), in the terminal, and through [your coding agent](ai-agents.md):
@@ -67,4 +71,4 @@ One question can read events, or logs, spans and metrics, but not both. Ask two,
 
 ## What isn't there
 
-There are no alerts, no PromQL, and no OTLP over gRPC on port 4317, so choose `http/protobuf`. It runs on one machine and keeps its data on its own disk. If you need a cluster or storage in S3, use something like [OpenObserve](https://openobserve.ai).
+There is no PromQL, and no OTLP over gRPC on port 4317, so choose `http/protobuf`. It runs on one machine and keeps its data on its own disk. If you need a cluster or storage in S3, use something like [OpenObserve](https://openobserve.ai).

@@ -13,7 +13,7 @@ priv fn given(all: Fields, key: str) -> str {
 }
 
 test "flags: who asks, where from, and what they had before" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -68,7 +68,7 @@ test "flags: who asks, where from, and what they had before" {
 }
 
 test "cohorts: fixed lists, and what still needs one" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -102,7 +102,7 @@ test "cohorts: fixed lists, and what still needs one" {
 }
 
 test "experiments: who counts, and their flag" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -160,7 +160,7 @@ test "experiments: who counts, and their flag" {
 }
 
 test "surveys: for whom, how often, and until when" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -201,7 +201,7 @@ test "surveys: for whom, how often, and until when" {
 }
 
 test "forms only change what they show" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = signed_in(s.key)
@@ -242,7 +242,7 @@ test "forms only change what they show" {
 }
 
 test "a new server says how to start, and what can't be saved says why" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         for p in ["/", "/heatmaps", "/heatmaps?range=30d"] { assert body_of(http.call(.Get, p, signed_in(s.key))).contains("href=\"/setup\"") }
@@ -270,7 +270,7 @@ priv fn says_no(path: str, key: str, body: str, why: str) -> bool needs { http.A
 }
 
 test "flags that need others, parts of an app, and mistakes that would give a flag to everybody" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -310,7 +310,7 @@ test "flags that need others, parts of an app, and mistakes that would give a fl
 }
 
 test "cohorts by what people did, and lists that stay as they are" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -365,7 +365,7 @@ test "cohorts by what people did, and lists that stay as they are" {
 }
 
 test "experiments: how long somebody has, and what comes from PostHog" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -411,7 +411,7 @@ test "experiments: how long somebody has, and what comes from PostHog" {
 }
 
 test "what isn't sent stays, and nothing is for everybody by accident" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -464,7 +464,7 @@ test "what isn't sent stays, and nothing is for everybody by accident" {
 }
 
 test "a mistake in a name is refused, and not left out" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"
@@ -653,7 +653,7 @@ test "a mistake in a name is refused, and not left out" {
 priv fn s_flags() -> Vec<(Thing, Fields)> needs { Desk } { Desk.read().of_kind("flag") }
 
 test "a form with something missing in it isn't saved, and keeps what somebody typed" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = signed_in(s.key)
@@ -695,7 +695,7 @@ test "a form with something missing in it isn't saved, and keeps what somebody t
 }
 
 test "what somebody changes in a whole answer counts, and what they didn't change stays" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         std.sys.Clock.Test.advance(std.time.nanos(1_798_711_200_000_000_000))
         let s = Desk.read()
         let me = "Authorization: Bearer ${s.key}\r\n"

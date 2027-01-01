@@ -1,0 +1,194 @@
+/// The pages on which you say what is wrong, and whom to tell.
+namespace bloodstat
+
+/// What an alert can look at, the way people say it. Failed requests can be counted in two ways, on one page.
+const ALERT_KINDS: [(str, str); 6] = [("errors", "App errors"), ("logs", "Errors in logs"), ("failed", "Failed requests"), ("slow", "Slow requests"), ("events", "An event"), ("sql", "SQL")]
+const ALERT_TIMES: [(str, str); 7] = [("5", "5 minutes"), ("15", "15 minutes"), ("30", "30 minutes"), ("60", "hour"), ("360", "6 hours"), ("720", "12 hours"), ("1440", "day")]
+
+priv fn on_page(title: str, body: str) -> http.Response needs { Store } { page(title, "/alerts", body) }
+
+/// What an alert is doing now.
+priv fn alert_state(a: Alert, r: Option<AlertReading>, now: i64) -> str {
+    if !a.on { return state_mark("off") }
+    if r is .Some(x) && x.why.len() > 0 { return "<span class=\"wrong\">${esc(clip(x.why, 200))}</span>" }
+    if a.since == 0 { return "<span class=\"state\"><i></i>Fine</span>" }
+    "<span class=\"state on\"><i></i>${if a.calm > 0 { "Nearly over" } else { "Bleeding" }}, began ${ago(now - a.since)}</span>"
+}
+
+pub fn alerts_page(ask: Ask, why: str) -> http.Response needs { Alerts, Store } {
+    let b = Alerts.read()
+    let f = Alerts.found()
+    let rows = ""
+    for a in b.alerts {
+        let r: Option<AlertReading> = .None
+        for x in f.readings { if x.id == a.id { r = .Some(x.clone()) } }
+        let now = if a.on && r is .Some(x) && x.value is .Some(v) { esc(a.say(v)) } else { "" }
+        rows.push("<tr data-to=\"/alert?id=${a.id}\"><td><a href=\"/alert?id=${a.id}\"><b>${esc(a.name)}</b></a><br><span class=\"soft\">${esc(a.rule())}</span></td><td>${alert_state(a, r, ask.now)}</td><td class=\"wide\">$now</td></tr>")
+    }
+    let list = if rows.len() == 0 { "<div class=\"stack\" style=\"max-width:560px\"><p>An alert looks at a number every half minute: errors, slow requests, orders, or anything you can ask in SQL. When it goes over your limit, or under it, you get a message in Telegram. You get another one when it is over.</p><p><a class=\"button\" href=\"/alert\">Make the first one</a></p></div>" } else { "<div class=\"scroll\"><table class=\"table\"><thead><tr><th>Alert</th><th>State</th><th class=\"wide\">Now</th></tr></thead><tbody>$rows</tbody></table></div>" }
+    let button = if rows.len() == 0 { "" } else { "<a class=\"button\" href=\"/alert\">New alert</a>" }
+    on_page("Alerts", "<div class=\"top\"><h1>Alerts</h1>$button</div><div class=\"pair wide\">$list<section class=\"stack\" style=\"gap:14px\"><header style=\"margin:0\"><h2>Telegram</h2></header>${telegram_part(ask, b, f, why)}</section></div>")
+}
+
+priv fn refresh(seconds: u64) -> str { "<meta http-equiv=\"refresh\" content=\"$seconds;url=/alerts\">" }
+
+/// From nothing to a chat, one step at a time.
+priv fn telegram_part(ask: Ask, b: AlertBook, f: Found, why: str) -> str needs { Alerts } {
+    let waits = f.tried != b.version
+    let trouble = if why.len() > 0 { wrong_line(why) } else if !waits && f.trouble.len() > 0 { wrong_line("${f.trouble}.") } else { "" }
+    let off = do_button("", "off", "Disconnect", true)
+    if b.token.len() == 0 || (b.bot.len() == 0 && trouble.len() > 0) {
+        return "<ol class=\"plain\"><li>Write <b>/newbot</b> to <a href=\"https://t.me/BotFather\" rel=\"noreferrer\"><b>@BotFather</b></a> in Telegram, and choose a name.</li><li>It gives you a token. Paste it here.</li></ol>$trouble<form method=\"post\" class=\"stack\" style=\"gap:10px\"><input name=\"token\" type=\"password\" required autocomplete=\"off\" placeholder=\"123456789:AAE…\" aria-label=\"The token of your bot\"><div><button name=\"do\" value=\"token\">Connect</button></div></form><p class=\"soft\">The token stays in the data folder on this server.</p>"
+    }
+    if b.bot.len() == 0 { return "<p>Asking Telegram who this bot is …</p>$off${refresh(2)}" }
+    let bot = "<a href=\"https://t.me/${encode(b.bot)}\" rel=\"noreferrer\"><b>@${esc(b.bot)}</b></a>"
+    if b.chat.len() == 0 {
+        if ask.get("by") == "hand" || why.len() > 0 { return "$trouble<form method=\"post\" class=\"stack\" style=\"gap:10px\"><label class=\"field\">The id of a chat, or the @name of a channel<input name=\"chat\" required autofocus placeholder=\"-1001234567890\"></label><div class=\"line\"><button name=\"do\" value=\"chat\">Use this chat</button><a class=\"button quiet\" href=\"/alerts\">Back</a></div></form>" }
+        Alerts.look(ask.now)
+        let chats = ""
+        for c in f.chats { chats.push("<li><div class=\"row\"><span>${esc(c.name)}</span><form method=\"post\"><input type=\"hidden\" name=\"chat\" value=\"${esc(c.id)}\"><button name=\"do\" value=\"chat\" style=\"padding:3px 12px\">Use</button></form></div></li>") }
+        return "<p>Open $bot and press <b>Start</b>, or add it to a group. Then choose the chat here.</p>$trouble${if chats.len() > 0 { "<ol class=\"rows\">$chats</ol>" } else { "<p class=\"soft\">Waiting for a first message …</p>" }}<div class=\"line\"><a class=\"button quiet\" href=\"/alerts?by=hand\">Type an id</a>$off</div>${refresh(4)}"
+    }
+    let state = if b.notes.len() == 0 { "" } else if trouble.len() > 0 { "$trouble<p class=\"soft\">${if b.notes.len() == 1 { "1 message waits" } else { "${b.notes.len()} messages wait" }}, and will be sent as soon as it works again.</p>" } else { "<p class=\"soft\">A message is on its way …</p>${refresh(2)}" }
+    "<p>Alerts go to <b>${esc(b.chat_name)}</b>, from $bot.</p>$state<div class=\"line\">${do_button("", "test", "Send a test", true)}${do_button("", "other", "Another chat", true)}$off</div>"
+}
+
+pub fn change_alerts_page(req: http.Request, ask: Ask) -> http.Response needs { Alerts, Store } {
+    let what = form_value(req, "do")
+    let token = form_value(req, "token").trim().clone()
+    let chat = form_value(req, "chat").trim().clone()
+    if what == "token" && !is_bot_token(token) { return with_status(alerts_page(ask, "This isn't the token of a bot. It looks like 123456789:AAE…"), 400) }
+    if what == "chat" && !is_chat(chat) { return with_status(alerts_page(ask, "This isn't a chat. An id is a number, and a channel has an @name."), 400) }
+    let name = chat.clone()
+    for c in Alerts.found().chats { if c.id == chat { name = c.name.clone() } }
+    let done: Option<()> = try change_alerts({ mut b =>
+        b.home = ask.home.clone()
+        match what {
+            "token" | "off" => {
+                b.token = if what == "off" { "" } else { token.clone() }
+                b.bot = ""
+                b.chat = ""
+                b.notes = []
+            }
+            "other" => {
+                b.chat = ""
+                b.notes = []
+            }
+            "chat" | "test" => {
+                if what == "chat" {
+                    b.chat = chat.clone()
+                    b.chat_name = name.clone()
+                    b.notes = []
+                }
+                if b.chat.len() == 0 { return false }
+                b.notes.push(AlertNote { text: "🩸 Bloodstat can reach you here. This is where alerts come in.", at: ask.now })
+            }
+            _ => return false
+        }
+        true
+    })
+    if done is .None { http.Response.status(503) } else { see_other("/alerts") }
+}
+
+/// The kinds as tabs. Each has a form of its own, so that it only asks for what it needs.
+priv fn kind_tabs(chosen: str) -> str {
+    let out = "<div class=\"ranges\" style=\"flex-wrap:wrap\">"
+    for (kind, name) in ALERT_KINDS { out.push("<a href=\"/alert?what=$kind\"${if kind == chosen { " aria-current=\"true\"" } else { "" }}>$name</a>") }
+    "$out</div>"
+}
+
+/// Names to choose from, for a field in which somebody can also type another one.
+priv fn names_known(names: Vec<str>) -> str { "<datalist id=\"names\">${std.text.join(["<option value=\"${esc(n)}\">" for n in names], "")}</datalist>" }
+
+priv fn signal_services(from: str, now: i64) -> Vec<str> needs { Signals, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    [r[0].show() for r in signals_table("SELECT service, count() AS n FROM $from WHERE timestamp > now() - INTERVAL 7 DAY AND service IS NOT NULL GROUP BY service ORDER BY n DESC LIMIT 100", now).rows]
+}
+
+pub fn alert_page(ask: Ask, sent: Option<Alert>, why: str) -> http.Response needs { Alerts, Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let id = ask.get("id")
+    let b = Alerts.read()
+    let saved: Option<Alert> = .None
+    for x in b.alerts { if "${x.id}" == id { saved = .Some(x.clone()) } }
+    if id.len() > 0 && saved is .None { return with_status(on_page("Alert", "<h1>This alert isn't here</h1>"), 404) }
+    let a = sent ?? saved ?? Alert { what: if ALERT_KINDS.any({ k => k.0 == ask.get("what") }) { ask.get("what") } else { "errors" }, than: if ask.get("what") == "slow" { 1000.0 } else { 10.0 }, of: ask.get("of") }
+    let tab = if a.what == "share" { "failed" } else { a.what.clone() }
+    let asks = match tab {
+        "logs" | "failed" | "slow" => "<label class=\"field\">Service<input name=\"of\" list=\"names\" value=\"${esc(a.of)}\" placeholder=\"All services\"></label>${names_known(signal_services(if tab == "logs" { "logs" } else { "spans" }, ask.now))}"
+        "events" => "<label class=\"field\">Event<input name=\"of\" list=\"names\" required value=\"${esc(a.of)}\" placeholder=\"order paid\"></label>${names_known([r[0].show() for r in table("SELECT event, count() AS n FROM events WHERE timestamp > now() - INTERVAL 7 DAY GROUP BY event ORDER BY n DESC LIMIT 100", ask.now).rows])}"
+        "sql" => "<label class=\"field\">A question with one number as its answer<textarea name=\"of\" required spellcheck=\"false\" placeholder=\"SELECT count() FROM events WHERE event = 'order paid' AND timestamp > now() - INTERVAL 1 HOUR\">${esc(a.of)}</textarea></label>"
+        _ => ""
+    }
+    let unit = match tab {
+        "failed" => "<select name=\"what\" aria-label=\"Counted how\">${choices([("failed", "failed requests"), ("share", "% of the requests")], a.what)}</select>"
+        "slow" => "ms for the slowest 5%"
+        "events" => "times"
+        "sql" => ""
+        _ => "errors"
+    }
+    let times: Vec<(str, str)> = [(t.0.clone(), t.1.clone()) for t in ALERT_TIMES]
+    if !times.any({ t => t.0 == "${a.minutes}" }) { times.push(("${a.minutes}", stretch(a.minutes))) }
+    let span = if tab == "sql" { "" } else { "<span>in the last</span><select name=\"minutes\" aria-label=\"In the last\">${choices(times, "${a.minutes}")}</select>" }
+    let now = if a.what == "events" && a.of.len() == 0 || tab == "sql" && a.of.len() == 0 { "" } else { match a.value(ask.now) { .Ok(.Some(v)) => "<p class=\"soft\">Now: ${esc(a.say(v))}${if tab == "sql" { "" } else { ", in the last ${stretch(a.minutes)}" }}.</p>", .Ok(.None) => "<p class=\"soft\">Now: nothing to count.</p>", .Err(_) => "" } }
+    let form = "<form method=\"post\" class=\"make\"><input type=\"hidden\" name=\"id\" value=\"${esc(id)}\">${if tab == "failed" { "" } else { "<input type=\"hidden\" name=\"what\" value=\"$tab\">" }}${wrong_line(why)}<label class=\"field\">Name<input name=\"name\" required maxlength=\"100\" value=\"${esc(a.name)}\" placeholder=\"${match tab { "events" => "Nobody orders", "slow" => "The shop is slow", "failed" => "Checkout fails", _ => "Too many errors" }}\"></label>$asks<fieldset><legend>Tell me at</legend><div class=\"line\"><select name=\"less\" aria-label=\"More or less\">${choices([("", "more than"), ("1", "less than")], if a.less { "1" } else { "" })}</select><input name=\"than\" type=\"number\" step=\"any\" required value=\"${show_num(a.than)}\" aria-label=\"Limit\"> $unit $span</div>$now</fieldset><div class=\"line\"><button name=\"do\" value=\"save\">${if id.len() == 0 { "Make this alert" } else { "Save" }}</button></div></form>"
+    let nobody = if b.chat.len() == 0 { "<p>No chat gets your alerts yet. <a href=\"/alerts\"><b>Connect Telegram</b></a></p>" } else { "" }
+    let .Some(old) = saved else { return on_page("New alert", "<div class=\"top\"><h1>New alert</h1></div><div class=\"stack\">${kind_tabs(tab)}$form$nobody</div>") }
+    let r: Option<AlertReading> = .None
+    for x in Alerts.found().readings { if x.id == old.id { r = .Some(x.clone()) } }
+    let see = if old.what == "sql" { "" } else { "<p><a class=\"button quiet\" href=\"${esc(old.page())}\">See what it counts</a></p>" }
+    on_page(old.name, "<div class=\"top\"><h1>${esc(old.name)}</h1>${alert_state(old, r, ask.now)}${do_button(id, if old.on { "pause" } else { "on" }, if old.on { "Turn off" } else { "Turn on" }, old.on)}</div><div class=\"pair wide\">$form<div class=\"stack\"><p>${esc(old.rule())}.</p>$see$nobody${delete_button(id, "You get no more messages about it.")}</div></div>")
+}
+
+pub fn change_alert_page(req: http.Request, ask: Ask) -> http.Response needs { Alerts, Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let what = form_value(req, "do")
+    let id = form_value(req, "id")
+    // The form goes to the address of the page it is on, and the page shows the alert that was sent.
+    let here = Ask { post: false, path: ask.path.clone(), query: if id.len() > 0 { "id=${encode(id)}" } else { "" }, now: ask.now, home: ask.home.clone() }
+    let a = Alert {}
+    if what == "save" {
+        let than = typed_number(form_value(req, "than"))
+        let minutes = std.num.parse_u64(form_value(req, "minutes")) ?? 5
+        a = Alert { name: form_value(req, "name").trim().clone(), what: form_value(req, "what"), of: form_value(req, "of").trim().clone(), less: form_value(req, "less").len() > 0, than: than ?? 0.0, minutes, changed: ask.now }
+        let why = ""
+        if a.what != "share" && !ALERT_KINDS.any({ k => k.0 == a.what }) { return http.Response.status(400) }
+        if a.what == "errors" { a.of = "" }
+        if a.name.len() == 0 || a.name.len() > 400 { why = "Give it a name, of at most 100 characters." } else if than is .None { why = "Say at which number you want to know." } else if minutes == 0 || minutes > 1440 { why = "It can look back for at most a day." } else if a.what == "events" && a.of.len() == 0 { why = "Say which event it is about." } else if a.of.len() > (if a.what == "sql" { 10_000u64 } else { 400 }) { why = "That is too long." } else if a.value(ask.now) is .Err(x) { why = x.clone() }
+        if why.len() > 0 { return with_status(alert_page(here, .Some(a), why), 400) }
+    }
+    let gone = false
+    let done: Option<()> = try change_alerts({ mut b =>
+        b.home = ask.home.clone()
+        if what == "save" && id.len() == 0 {
+            b.last += 1
+            let new = a.clone()
+            new.id = b.last
+            b.alerts.push(new)
+            return true
+        }
+        let .Some(i) = b.alerts.find_index({ x => "${x.id}" == id }) else {
+            gone = true
+            return false
+        }
+        match what {
+            // It begins again, because what was wrong by the old rule says nothing about the new one.
+            "save" => {
+                let new = a.clone()
+                new.id = b.alerts[i].id
+                new.on = b.alerts[i].on
+                b.alerts[i] = new
+            }
+            "on" | "pause" => {
+                b.alerts[i].on = what == "on"
+                b.alerts[i].since = 0
+                b.alerts[i].calm = 0
+            }
+            "delete" => { let _ = b.alerts.try_remove(i) }
+            _ => return false
+        }
+        // Two changes in the same millisecond are two changes.
+        if what != "delete" { b.alerts[i].changed = std.num.max(ask.now, b.alerts[i].changed + 1) }
+        true
+    })
+    if done is .None { return http.Response.status(503) }
+    if gone { return http.Response.status(404) }
+    see_other(if what == "pause" || what == "on" { "/alert?id=${encode(id)}" } else { "/alerts" })
+}

@@ -4,11 +4,11 @@ namespace bloodstat
 priv fn wordmark() -> str { "<svg viewBox=\"3 -69 433 71\" role=\"img\" aria-label=\"Bloodstat\"><path d=\"$NAME_PATH\"/></svg>" }
 
 /// The pages in the menu, with a little room between groups: what happens, who does it, what you try out, what your servers do, and what breaks or costs money.
-const MENU: [(str, str); 22] = [
+const MENU: [(str, str); 23] = [
     ("/", "Overview"), ("/events", "Events"), ("/funnels", "Funnels"), ("/retention", "Retention"), ("/heatmaps", "Heatmaps"), ("/replays", "Replays"), ("", ""),
     ("/people", "People"), ("/cohorts", "Cohorts"), ("", ""), ("/feature-flags", "Flags"), ("/experiments", "Experiments"), ("/surveys", "Surveys"), ("", ""),
     ("/logs", "Logs"), ("/traces", "Traces"), ("/metrics", "Metrics"), ("", ""),
-    ("/errors", "Errors"), ("/ai", "AI"), ("/sql", "SQL"), ("/setup", "Set up"),
+    ("/errors", "Errors"), ("/alerts", "Alerts"), ("/ai", "AI"), ("/sql", "SQL"), ("/setup", "Set up"),
 ]
 
 priv fn page(title: str, here: str, body: str) -> http.Response needs { Store } {
@@ -41,7 +41,7 @@ pub fn login_page(wrong: bool) -> http.Response {
     whole("Sign in", "<div class=\"gate\"><form method=\"post\"><div class=\"mark\"><img src=\"/icon.svg\" alt=\"\">${wordmark()}</div><label for=\"key\">Your key. The server printed it when it started, and it is in <code>settings.json</code>.</label><input id=\"key\" name=\"key\" type=\"password\" autocomplete=\"current-password\" autofocus required>${if wrong { "<p class=\"wrong\">That isn't the key.</p>" } else { "" }}<button>Sign in</button></form></div>")
 }
 
-pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Alerts, Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     match ask.path {
         "/" => overview(ask)
         "/events" => events_page(ask)
@@ -73,6 +73,8 @@ pub fn page_answer(req: http.Request, ask: Ask) -> http.Response needs { Signals
         "/metrics" => metrics_page(ask)
         "/errors" => errors_page(ask)
         "/error" => if ask.post { settle_error(req, ask) } else { error_page(ask) }
+        "/alerts" => if ask.post { change_alerts_page(req, ask) } else { alerts_page(ask, "") }
+        "/alert" => if ask.post { change_alert_page(req, ask) } else { alert_page(ask, .None, "") }
         "/event" => event_page(ask)
         "/sql" => sql_page(ask)
         "/chart" => if ask.post { change_charts(req) } else { http.Response.status(405) }

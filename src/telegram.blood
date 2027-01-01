@@ -1,0 +1,88 @@
+/// Messages to Telegram, over the API that Telegram has for bots. The token of the bot is a part of the address there, so no
+/// address may ever show up in a message about what went wrong.
+namespace bloodstat
+
+pub const TELEGRAM: str = "https://api.telegram.org"
+/// Telegram takes 4,096 characters. Counted in bytes that is always less text, and never more.
+pub const MESSAGE_MAX: u64 = 3500
+
+/// Somebody, a group or a channel that a bot can write to.
+@derive(Eq)
+pub struct TelegramChat { pub id: str, pub name: str }
+
+/// What Telegram didn't do. `wait`: it wants no requests for so many seconds. `moved`: the group has another id from now on.
+pub struct TelegramTrouble { pub why: str, pub wait: u64 = 0, pub moved: str = "" }
+
+priv fn only_has(s: str, more: str) -> bool {
+    for b in std.bytes.of_str(s) { if !(b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || more.contains(std.text.from_utf8_lossy([b]))) { return false } }
+    true
+}
+
+/// Whether this can be the token of a bot: a number, a colon and a secret. It goes into an address, so nothing else may be in it.
+pub fn is_bot_token(s: str) -> bool {
+    let parts = s.split(":")
+    parts.len() == 2 && parts[0].len() > 0 && (std.num.parse_u64(parts[0]) ?? 0) > 0 && parts[1].len() >= 20 && s.len() <= 200 && only_has(parts[1], "_-")
+}
+
+/// Whether this can be a chat: its number, which is below zero for a group, or the public name of a channel.
+pub fn is_chat(s: str) -> bool {
+    if s.starts_with("@") { return s.len() > 4 && s.len() <= 64 && only_has(s[1..], "_") }
+    let n: i64 = std.num.parse_i64(s) ?? 0
+    n != 0 && "$n" == s
+}
+
+/// Asks Telegram for something, and gives the JSON of what it answers.
+priv fn telegram(api: str, token: str, what: str, body: str) -> str needs { http.Client } fails { TelegramTrouble } {
+    let req = http.ClientRequest.post("$api/bot$token/$what").with_json_body(body).with_timeout(http.ClientTimeout { connect_ms: 5_000, headers_ms: 10_000, total_ms: 15_000, idle_ms: 10_000 })
+    let r: http.ClientResponse = http.Client.execute(req) catch { e => fail TelegramTrouble { why: line_trouble(e) } }
+    let f = Fields.read(std.text.from_utf8_lossy(r.bytes())) ?? Fields {}
+    if r.is_ok() && f.yes("ok") { return f.raw("result") }
+    let more = Fields.read(f.raw("parameters")) ?? Fields {}
+    let wait = std.num.max(round_off(more.num("retry_after") ?? 0.0, 86_400.0), 0).to_u64()
+    let why = match r.status {
+        401 | 404 => "Telegram doesn't know this bot. Copy the token from @BotFather again"
+        409 => "Another program reads the messages of this bot. Make a new bot, or type the id of the chat yourself"
+        429 => "Telegram wants a pause of $wait seconds"
+        s => if f.text("description").len() > 0 { "Telegram says: ${clip(f.text("description"), 300)}" } else { "Telegram answered with status $s" }
+    }
+    fail TelegramTrouble { why, wait, moved: more.raw("migrate_to_chat_id") }
+}
+
+/// What is wrong with the line to Telegram. What the library says can have the address in it, so that stays out.
+priv fn line_trouble(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Dns { .. } => "The address of Telegram can't be found. Is this server online?"
+            .Timeout { .. } => "Telegram didn't answer in time"
+            .Tls { kind: what, .. } => "There is no safe connection to Telegram (${std.text.show(what)})"
+            _ => "Telegram can't be reached"
+        }
+        .Response { .. } => "Telegram's answer made no sense"
+    }
+}
+
+/// The name of a bot, without the @.
+pub fn bot_name(api: str, token: str) -> str needs { http.Client } fails { TelegramTrouble } { (Fields.read(telegram(api, token, "getMe", "{}")?) ?? Fields {}).text("username") }
+
+/// Who wrote to a bot lately or added it to a group, the last one first.
+pub fn bot_chats(api: str, token: str) -> Vec<TelegramChat> needs { http.Client } fails { TelegramTrouble } {
+    let out: Vec<TelegramChat> = []
+    let all = list_of(telegram(api, token, "getUpdates", "{\"timeout\":0}")?)
+    for k in 0..all.len() {
+        let update = Fields.read(all[all.len() - 1 - k]) ?? Fields {}
+        for kind in ["message", "channel_post", "my_chat_member"] {
+            let chat = Fields.read((Fields.read(update.raw(kind)) ?? Fields {}).raw("chat")) ?? Fields {}
+            let id = chat.raw("id")
+            if !is_chat(id) || out.len() >= 10 || out.any({ c => c.id == id }) { continue }
+            let name = if chat.text("title").len() > 0 { chat.text("title") } else { "${chat.text("first_name")} ${chat.text("last_name")}".trim().clone() }
+            out.push(TelegramChat { id, name: clip(if name.len() > 0 { name } else { "Chat ${chat.raw("id")}" }, 120) })
+        }
+    }
+    out
+}
+
+/// Sends plain text. Nothing in it can become a link or markup by accident.
+pub fn send_telegram(api: str, token: str, chat: str, text: str) needs { http.Client } fails { TelegramTrouble } {
+    let to = if chat.starts_with("@") { js(chat) } else { chat.clone() }
+    let _ = telegram(api, token, "sendMessage", "{\"chat_id\":$to,\"text\":${js(text)},\"link_preview_options\":{\"is_disabled\":true}}")?
+}

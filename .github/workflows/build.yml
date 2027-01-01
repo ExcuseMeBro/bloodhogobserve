@@ -58,7 +58,7 @@ jobs:
         if: runner.os == 'Linux'
         run: docker run --rm -v "$PWD:/b:ro" ubuntu:22.04 /b/bloodstat --version
       - name: Try it
-        run: sh bench/try.sh ./bloodstat && python3 bench/copies.py ./bloodstat && python3 bench/odd.py ./bloodstat && python3 bench/crash.py ./bloodstat 4
+        run: sh bench/try.sh ./bloodstat && python3 bench/copies.py ./bloodstat && python3 bench/odd.py ./bloodstat && python3 bench/crash.py ./bloodstat 4 && python3 bench/alerts.py ./bloodstat
       - name: Let PostHog's own SDKs do everything in the table of the README
         if: matrix.name == 'linux-x64'
         run: npm ci --prefix tools && node bench/parity.mjs ./bloodstat

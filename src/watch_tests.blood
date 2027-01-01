@@ -15,7 +15,7 @@ priv fn put(json: str, kind: Signal, now: i64) needs { Signals } {
 const TRACE: str = "5b8efff798038103d269b633813fc60c"
 
 test "the pages about servers show what came in, and hostile text stays text" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         let now: i64 = 1_798_711_200_000
         std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
         let s = Desk.read()
@@ -53,7 +53,7 @@ test "the pages about servers show what came in, and hostile text stays text" {
 }
 
 test "a list of logs goes on where the page before it ended" {
-    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Front } {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
         let now: i64 = 1_798_711_200_000
         std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
         let s = Desk.read()

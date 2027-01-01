@@ -17,12 +17,12 @@ pub fn Ask.get(a: Ask, key: str) -> str { std.url.query_param(a.query, key) ?? "
 
 pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
 
-pub layer Front: http.App needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+pub layer Front: http.App needs { Alerts, Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/health", 1)? }
     fn handle(mut req: http.Request) -> http.Response { open_door(req) }
 }
 
-priv fn open_door(req: http.Request) -> http.Response needs { Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+priv fn open_door(req: http.Request) -> http.Response needs { Alerts, Signals, Maps, Store, People, Desk, Replays, Heat, Crowd, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let path = std.text.from_utf8_lossy(req.path())
     let method = req.method()
     if signal_route(path) is .Some(kind) {

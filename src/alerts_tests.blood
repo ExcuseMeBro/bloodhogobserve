@@ -1,0 +1,148 @@
+namespace bloodstat
+
+const BOT: str = "123456789:AAExample_token-that-is-long-enough"
+const MIN: i64 = 60_000
+
+priv fn press(path: str, key: str, body: str) -> u16 needs { http.App } { http.call(.Post, path, "Cookie: $COOKIE${cookie_value(key)}\r\n", body).status }
+
+priv fn value_at(now: i64, a: Alert) -> f64 needs { Signals, Store, People, Desk, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } { match a.value(now) { .Ok(.Some(v)) => v, .Ok(.None) => -1.0, .Err(_) => -2.0 } }
+priv fn from_service(name: str) -> str { "\"resource\":{\"attributes\":[${kv("service.name", name)}]}" }
+priv fn log_line(now: i64, ago: i64, level: u64) -> str { "{\"timeUnixNano\":\"${(now - ago) * 1_000_000}\",\"severityNumber\":$level,\"body\":{\"stringValue\":\"x\"}}" }
+
+test "an alert tells once when it gets wrong, and once when it is over" {
+    let a = Alert { than: 10.0 }
+    assert a.step(.Some(10.0), 1000) == .None && a.step(.None, 2000) == .None && a.since == 0
+    assert a.step(.Some(11.0), 3000) == .Some(true) && a.step(.Some(50.0), 4000) == .None
+    // Close to the limit it goes up and down. That is one alert, and not many.
+    assert a.step(.Some(9.0), 5000) == .None && a.step(.Some(11.0), 6000) == .None && a.step(.Some(9.0), 7000) == .None
+    assert a.step(.Some(9.0), 7000 + 5 * MIN - 1) == .None && a.step(.Some(9.0), 7000 + 5 * MIN) == .Some(false)
+    assert a.since == 0 && a.step(.Some(11.0), 900_000) == .Some(true)
+    // Too little: none at all is less than one.
+    let few = Alert { than: 1.0, less: true }
+    assert few.step(.Some(1.0), 1000) == .None && few.step(.Some(0.0), 2000) == .Some(true)
+}
+
+test "what can be a token and a chat" {
+    assert is_bot_token(BOT)
+    for bad in ["", "123", "123:short", "abc:AAExample_token-that-is-long-enough", "$BOT/x", "$BOT?", "$BOT:1", "123456789:AAExample token that is long enough", "$BOT\r\nX: y"] { assert !is_bot_token(bad) }
+    for good in ["12345", "-1001234567890", "@garlic_news"] { assert is_chat(good) }
+    for bad in ["", "0", "+5", "05", "1.5", "@a", "@garlic news", "12,\"x\":1", "garlic"] { assert !is_chat(bad) }
+}
+
+test "notes go together in one message, as many as fit" {
+    let notes: Vec<AlertNote> = [AlertNote { text: "one", at: 0 }, AlertNote { text: "two", at: 600_000 }]
+    let (text, n) = bundle(notes, 600_000)
+    assert n == 2 && text == "one\nThis was 10 minutes ago.\n\ntwo"
+    let long = ""
+    for _ in 0..2000u64 { long.push("🩸") }
+    let (first, k) = bundle([AlertNote { text: long.clone(), at: 0 }, AlertNote { text: "two", at: 0 }], 0)
+    assert k == 1 && first.len() <= MESSAGE_MAX + 3 && first.starts_with("🩸")
+}
+
+test "from a token to a message in Telegram" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front, http.Client.Stub(.empty()) } {
+        let now: i64 = 1_798_711_200_000
+        std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
+        let s = Desk.read()
+        let w = Watcher { started: now - 60 * MIN }
+        w.turn(now)
+        assert html_of("/alerts", s.key).1.contains("@BotFather") && press("/alerts", s.key, "do=token&token=nonsense") == 400
+        assert press("/alerts", s.key, "do=token&token=${encode(BOT)}") == 303
+        // Telegram is away, and then it is back.
+        w.turn(now + 1000)
+        assert Alerts.found().trouble.len() > 0 && html_of("/alerts", s.key).1.contains("class=\"wrong\"")
+        http.ClientStubCtrl.on_post("/bot$BOT/getMe", 200, "{\"ok\":true,\"result\":{\"id\":1,\"is_bot\":true,\"username\":\"garlic_bot\"}}")
+        http.ClientStubCtrl.on_post("/bot$BOT/getUpdates", 200, "{\"ok\":true,\"result\":[{\"update_id\":1,\"message\":{\"chat\":{\"id\":77,\"first_name\":\"Ada\",\"type\":\"private\"}}},{\"update_id\":2,\"my_chat_member\":{\"chat\":{\"id\":-1009,\"title\":\"<b>Hunters\",\"type\":\"supergroup\"}}},{\"update_id\":3,\"message\":{\"chat\":{\"id\":77,\"first_name\":\"Ada\"}}}]}")
+        http.ClientStubCtrl.on_post("/bot$BOT/sendMessage", 200, "{\"ok\":true,\"result\":{}}")
+        w.turn(now + 2000)
+        assert Alerts.read().bot.len() == 0
+        w.turn(now + 7000)
+        assert Alerts.read().bot == "garlic_bot" && Alerts.found().trouble.len() == 0
+        // Messages are only read while somebody has the page open.
+        w.turn(now + 8000)
+        assert Alerts.found().chats.len() == 0
+        assert html_of("/alerts", s.key).1.contains("@garlic_bot")
+        w.turn(now + 9000)
+        assert [c.name.clone() for c in Alerts.found().chats] == ["Ada", "<b>Hunters"]
+        let (_, html) = html_of("/alerts", s.key)
+        assert html.contains("&lt;b&gt;Hunters") && !html.contains("<b>Hunters")
+        assert press("/alerts", s.key, "do=chat&chat=7+7") == 400 && press("/alerts", s.key, "do=chat&chat=-1009") == 303
+        assert Alerts.read().chat_name == "<b>Hunters" && Alerts.read().notes.len() == 1
+        w.turn(now + 10_000)
+        assert Alerts.read().notes.len() == 0
+        // The token is in the file, and on no page.
+        for p in ["/alerts", "/alert", "/setup"] { assert !html_of(p, s.key).1.contains("AAExample") }
+        assert std.text.from_utf8_lossy(std.sys.Fs.read("/d/alerts.json")?).contains(BOT)
+        assert !std.text.from_utf8_lossy(std.sys.Fs.read("/d/settings.json")?).contains(BOT)
+
+        // Three orders are needed in an hour, and there is one.
+        assert press("/alert", s.key, "do=save&name=Nobody+orders&what=events&of=paid&less=1&than=3&minutes=60") == 303
+        assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"paid\",\"distinct_id\":\"ada\"}").status == 200
+        w.turn(now + 41_000)
+        let (_, list) = html_of("/alerts", s.key)
+        assert Alerts.read().alerts[0].since == now + 41_000 && Alerts.read().notes.len() == 0 && list.contains("Bleeding") && list.contains("1 time paid")
+        // Telegram wants a pause. The message waits, also when the program starts again.
+        change_alerts({ mut b =>
+            b.notes.push(AlertNote { text: "later", at: now })
+            true
+        })?
+        provide { http.Client.Stub(.empty()) } {
+            http.ClientStubCtrl.on_post("/bot$BOT/sendMessage", 429, "{\"ok\":false,\"error_code\":429,\"parameters\":{\"retry_after\":60}}")
+            w.turn(now + 42_000)
+        }
+        assert Alerts.found().trouble.contains("60 seconds") && Alerts.read().notes.len() == 1
+        provide { Alerts.Disk("/d") } { assert Alerts.read().notes[0].text == "later" && Alerts.read().alerts[0].since == now + 41_000 }
+        // It is over when there are enough for five minutes.
+        for _ in 0..2u64 { assert http.call(.Post, "/e/", "", "{\"api_key\":\"${s.token}\",\"event\":\"paid\",\"distinct_id\":\"ada\"}").status == 200 }
+        w.turn(now + 71_500)
+        provide { http.Client.Stub(.empty()) } { w.turn(now + 71_500 + 5 * MIN) }
+        let b = Alerts.read()
+        assert b.alerts[0].since == 0 && b.notes.len() == 2 && b.notes[1].text == "✅ Nobody orders\nIt is over, after 31 s. 3 times paid."
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Alerts: ") && !std.sys.Stdio.Capture.stderr_text()?.contains("AAExample")
+        // Both go in one message when Telegram is back.
+        w.turn(now + 71_500 + 6 * MIN)
+        assert Alerts.read().notes.len() == 0
+        assert press("/alerts", s.key, "do=off") == 303 && Alerts.read().token.len() == 0 && Alerts.read().notes.len() == 0
+    }
+}
+
+test "what alerts count, and what the form refuses" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed, std.sys.Clock.Test, std.tasks.PoolTasks, People.Memory, Store.Disk("/d", false), Desk.Disk("/d"), Replays.Disk("/d"), Heat.Disk("/d"), Maps.Disk("/d"), Crowd.Here, Signals.Disk("/d"), Alerts.Disk("/d"), Front } {
+        let now: i64 = 1_798_711_200_000
+        std.sys.Clock.Test.advance(std.time.nanos(now.to_u64() * 1_000_000))
+        let s = Desk.read()
+        // Nothing came in: that is zero errors, and no time or share at all.
+        assert value_at(now, Alert { what: "logs" }) == 0.0 && value_at(now, Alert { what: "slow" }) == -1.0 && value_at(now, Alert { what: "share" }) == -1.0
+        put("{\"resourceLogs\":[{${from_service("shop")},\"scopeLogs\":[{\"logRecords\":[${log_line(now, MIN, 17)},${log_line(now, 2 * MIN, 21)},${log_line(now, MIN, 13)},${log_line(now, 6 * MIN, 17)}]}]},{${from_service("bank")},\"scopeLogs\":[{\"logRecords\":[${log_line(now, MIN, 17)}]}]}]}", .Logs, now)
+        assert value_at(now, Alert { what: "logs" }) == 3.0 && value_at(now, Alert { what: "logs", of: "shop" }) == 2.0 && value_at(now, Alert { what: "logs", of: "shop", minutes: 15 }) == 3.0
+        // Ten requests, of which three failed, take 10 to 100 ms. A failed step in one of them isn't a request.
+        let spans = ["{\"traceId\":\"$TRACE\",\"spanId\":\"eee19b7ec3c1b1${i + 10}\",\"name\":\"GET\",\"kind\":2,\"startTimeUnixNano\":\"${(now - MIN) * 1_000_000}\",\"endTimeUnixNano\":\"${(now - MIN + 10 * i.to_i64() + 10) * 1_000_000}\",\"status\":{\"code\":${if i < 3 { "2" } else { "1" }}}}" for i in 0..10u64]
+        spans.push("{\"traceId\":\"$TRACE\",\"spanId\":\"eee19b7ec3c1b199\",\"parentSpanId\":\"eee19b7ec3c1b110\",\"name\":\"SELECT\",\"kind\":3,\"startTimeUnixNano\":\"${(now - MIN) * 1_000_000}\",\"endTimeUnixNano\":\"${(now + MIN) * 1_000_000}\",\"status\":{\"code\":2}}")
+        put("{\"resourceSpans\":[{${from_service("shop")},\"scopeSpans\":[{\"spans\":[${std.text.join(spans, ",")}]}]}]}", .Spans, now)
+        assert value_at(now, Alert { what: "failed" }) == 3.0 && value_at(now, Alert { what: "share", of: "shop" }) == 30.0 && value_at(now, Alert { what: "share", of: "bank" }) == -1.0
+        let slow = value_at(now, Alert { what: "slow" })
+        assert slow >= 90.0 && slow <= 100.0
+        assert value_at(now, Alert { what: "sql", of: "SELECT 42" }) == 42.0 && value_at(now, Alert { what: "sql", of: "SELECT 'x'" }) == -2.0 && value_at(now, Alert { what: "sql", of: "SELEKT" }) == -2.0
+
+        let evil = encode("<script>alert(1)</script>'\\\"--")
+        for bad in ["name=&what=errors&than=1", "name=a&what=nonsense&than=1", "name=a&what=errors&than=", "name=a&what=errors&than=x", "name=a&what=errors&than=1&minutes=9999", "name=a&what=events&than=1", "name=$evil&what=sql&than=1&of=$evil"] { assert press("/alert", s.key, "do=save&$bad") == 400 }
+        assert Alerts.read().alerts.len() == 0
+        for kind in ["logs", "failed", "share", "slow", "events"] { assert press("/alert", s.key, "do=save&name=$evil&what=$kind&of=$evil&than=1&minutes=15") == 303 }
+        for p in ["/alerts", "/alert", "/alert?what=logs", "/alert?what=failed", "/alert?what=slow", "/alert?what=events&of=$evil", "/alert?what=sql", "/alert?what=$evil", "/alert?id=1", "/alert?id=3", "/alert?id=5"] {
+            let (status, html) = html_of(p, s.key)
+            if status != 200 || html.contains("<script>alert") { let _ = dbg(p.clone()) }
+            assert status == 200 && !html.contains("<script>alert")
+        }
+        assert html_of("/alert?id=99", s.key).0 == 404 && press("/alert", s.key, "do=save&id=99&name=a&what=errors&than=1") == 404
+        // A change begins again. One that is off looks at nothing, and a number that was used isn't used again.
+        change_alerts({ mut b =>
+            b.alerts[0].since = 5
+            true
+        })?
+        assert press("/alert", s.key, "do=save&id=1&name=a&what=logs&than=7&minutes=5") == 303
+        assert Alerts.read().alerts[0].since == 0 && Alerts.read().alerts[0].than == 7.0 && Alerts.read().alerts[0].id == 1
+        assert press("/alert", s.key, "do=pause&id=1") == 303 && !Alerts.read().alerts[0].on
+        assert press("/alert", s.key, "do=delete&id=5") == 303 && press("/alert", s.key, "do=save&name=b&what=errors&than=1") == 303
+        assert Alerts.read().alerts[4].id == 6
+    }
+}
