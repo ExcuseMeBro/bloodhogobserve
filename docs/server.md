@@ -4,9 +4,10 @@ Bloodstat is one program that keeps everything in one folder. It needs no databa
 
 ## 1. Install
 
-[Build it](build.md), and put it where programs are:
+Download it, and put it where programs are. You can also [build it](build.md).
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/ExcuseMeBro/bloodhogobserve/main/install.sh | sh
 sudo mv bloodstat /usr/local/bin/
 ```
 
@@ -51,7 +52,7 @@ Now open `https://stats.yourcompany.com/login?key=key_…` with your key. If the
 
 ## With Docker
 
-The image takes the program from a [release](https://github.com/ExcuseMeBro/bloodhogobserve/releases), so this works once there is one.
+The image takes the program from a [release](https://github.com/ExcuseMeBro/bloodhogobserve/releases).
 
 ```bash
 docker build -t bloodstat https://github.com/ExcuseMeBro/bloodhogobserve.git

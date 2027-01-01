@@ -63,20 +63,14 @@ Visitors, funnels, retention, cohorts, heatmaps and replays of real visits. [Loo
 
 ## Start
 
-You need [Blood](https://blood-lang.org) 0.0.28 and Clang 18 or newer. This is for a Mac with Homebrew. For Linux, see [the build guide](docs/build.md).
+For a Mac with Apple silicon, and Linux on x64 or arm64. This puts the program in the folder you are in:
 
 ```bash
-brew install llvm lld
-curl -fsSLo install-blood.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.28/tools/install/install.sh
-sh install-blood.sh --version 0.0.28 && export PATH="$HOME/.blood/bin:$PATH"
-
-git clone https://github.com/ExcuseMeBro/bloodhogobserve.git && cd bloodhogobserve
-export BLOOD_CC=$(brew --prefix llvm)/bin/clang
-blood build -o bloodstat --opt z --lto full
+curl -fsSL https://raw.githubusercontent.com/ExcuseMeBro/bloodhogobserve/main/install.sh | sh
 ./bloodstat demo
 ```
 
-It prints a link. Open it to look around in a shop for vampire hunters, with 300,000 events and a day of logs, traces and metrics. To count your own, run `./bloodstat`. The program is called `bloodstat`, like the project it comes from.
+It prints a link. Open it to look around in a shop for vampire hunters, with 300,000 events and a day of logs, traces and metrics. To count your own, run `./bloodstat`. The program is called `bloodstat`, like the project it comes from. You can also take a file from the [releases](https://github.com/ExcuseMeBro/bloodhogobserve/releases), [use Docker](docs/server.md#with-docker), or [build it yourself](docs/build.md).
 
 **Your app,** with the PostHog SDK it has:
 
